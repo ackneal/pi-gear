@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { setupExtension } from "../index.ts";
-import { childArgs } from "../subagents/runtime/process.ts";
-import { researcherProfile } from "../subagents/agents/researcher/profile.ts";
-import { FIRECRAWL_RESEARCHER_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../subagents/agents/researcher/prompt.ts";
-import { reviewerProfile } from "../subagents/agents/reviewer/profile.ts";
-import { workerProfile } from "../subagents/agents/worker/profile.ts";
+import { childArgs } from "../team/process.ts";
+import { researcherProfile } from "../agents/researcher/profile.ts";
+import { FIRECRAWL_RESEARCHER_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../agents/researcher/prompt.ts";
+import { reviewerProfile } from "../agents/reviewer/profile.ts";
+import { workerProfile } from "../agents/worker/profile.ts";
 import type { Runtime } from "pi-rostrix";
 
 const agentDir = mkdtempSync(join(tmpdir(), "gear-extension-loader-"));
@@ -23,7 +23,7 @@ after(() => {
 });
 
 for (const { profile, extension, expectedServers } of [
-  { profile: researcherProfile, extension: new URL("../subagents/agents/researcher/extension.ts", import.meta.url), expectedServers: ["exa", "gh_grep"] },
+  { profile: researcherProfile, extension: new URL("../agents/researcher/extension.ts", import.meta.url), expectedServers: ["exa", "gh_grep"] },
   { profile: workerProfile, extension: new URL("../index.ts", import.meta.url), expectedServers: [] },
   { profile: reviewerProfile, extension: new URL("../index.ts", import.meta.url), expectedServers: [] },
 ]) {
@@ -105,7 +105,7 @@ test("Pi's extension loader loads gear with its package aliases", async () => {
 
 test("Pi's extension loader registers researcher native MCP servers", async () => {
   const root = fileURLToPath(new URL("../", import.meta.url));
-  const entry = fileURLToPath(new URL("../subagents/agents/researcher/extension.ts", import.meta.url));
+  const entry = fileURLToPath(new URL("../agents/researcher/extension.ts", import.meta.url));
   const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
   const { loadExtensions } = await import(loaderUrl.href);
 
@@ -154,7 +154,7 @@ for (const enabled of [false, true]) {
     });
     const root = fileURLToPath(new URL("../", import.meta.url));
     const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
-    const childEntry = fileURLToPath(new URL("../subagents/agents/researcher/extension.ts", import.meta.url));
+    const childEntry = fileURLToPath(new URL("../agents/researcher/extension.ts", import.meta.url));
     const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
     const { loadExtensions } = await import(loaderUrl.href);
 
@@ -190,7 +190,7 @@ test("researcher child removes stale Firecrawl prompt instructions if the key di
     else process.env.PI_GEAR_CHILD = previousChild;
   });
   const root = fileURLToPath(new URL("../", import.meta.url));
-  const entry = new URL("../subagents/agents/researcher/extension.ts", import.meta.url);
+  const entry = new URL("../agents/researcher/extension.ts", import.meta.url);
   const paths = childArgs(researcherProfile, "test", entry).flatMap((arg, index, args) => arg === "--extension" ? [args[index + 1]!] : []);
   const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
   const { loadExtensions } = await import(loaderUrl.href);

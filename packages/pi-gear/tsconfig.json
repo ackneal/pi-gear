@@ -5,13 +5,14 @@
   },
   "include": [
     "index.ts",
+    "agents/**/*.ts",
     "commands/**/*.ts",
     "context/**/*.ts",
     "config/**/*.ts",
     "execution/**/*.ts",
     "capabilities/**/*.ts",
     "lifecycle/**/*.ts",
-    "subagents/**/*.ts",
+    "team/**/*.ts",
     "ui/**/*.ts",
     "workspace/**/*.ts"
   ]

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { TaskSnapshot } from "../../subagents/runtime/types.ts";
+import type { TaskSnapshot } from "../../team/types.ts";
 import { expandedActivity } from "./activity.ts";
 import type { Theme } from "./format.ts";
 

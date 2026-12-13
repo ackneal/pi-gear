@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { MemberTurnTracker } from "../../subagents/member-turn-tracker.ts";
-import type { MemberTurnSnapshot, SwarmStatusSnapshot } from "../../subagents/swarm.ts";
+import { MemberTurnTracker } from "../../team/member-turn-tracker.ts";
+import type { MemberTurnSnapshot, SwarmStatusSnapshot } from "../../team/swarm.ts";
 import type { Theme } from "./format.ts";
 import {
   BoardAssignResultComponent,

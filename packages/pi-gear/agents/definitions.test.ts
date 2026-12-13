@@ -43,7 +43,7 @@ test("Gear profiles are valid and can be registered and resolved by Rostrix", ()
   assert.match(resolvedResearcher.systemPrompt ?? "", /only the delegated question/);
   assert.equal(resolvedResearcher.appendPrompt, undefined);
   assert.equal(resolvedResearcher.contextFiles?.inherit, "user");
-  assert.equal(resolvedResearcher.skills?.inherit, "none");
+  assert.equal(resolvedResearcher.skills?.inherit, "user");
   assert.deepEqual([...resolvedResearcher.supervision.wakeOn], ["completed", "failed", "stalled"]);
   assert.equal(resolvedResearcher.extensions?.inherit, "user");
 });

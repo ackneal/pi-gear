@@ -5,7 +5,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
 import type { BoardPost, WorkflowAdvanceResult, WorkflowSnapshot } from "pi-rostrix";
-import type { MemberTurnSnapshot, SessionSwarm, SwarmStatusSnapshot } from "../../subagents/swarm.ts";
+import type { MemberTurnSnapshot, SessionSwarm, SwarmStatusSnapshot } from "../../team/swarm.ts";
 import { padOutput } from "../tools/padding.ts";
 import { expandedActivity } from "./activity.ts";
 import {
@@ -17,7 +17,7 @@ import {
 } from "./format.ts";
 import { Spinner, spinnerFrameAt } from "./spinner.ts";
 import { formatSwarmBoardReport } from "./report.ts";
-import { parseTeammateRole } from "../../subagents/workflows.ts";
+import { parseTeammateRole } from "../../team/workflows.ts";
 
 type ToolRenderContext = {
   invalidate?: () => void;

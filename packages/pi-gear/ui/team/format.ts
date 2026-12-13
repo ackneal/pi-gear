@@ -6,7 +6,7 @@ import type {
   SubagentPresentation,
   WorkflowMemberStatus,
   WorkflowStageStatus,
-} from "../../subagents/runtime/types.ts";
+} from "../../team/types.ts";
 import type { TaskViewSnapshot } from "./types.ts";
 import { readableProvider, usefulText } from "./text-policy.ts";
 

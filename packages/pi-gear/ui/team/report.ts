@@ -1,4 +1,4 @@
-import type { SwarmStatusSnapshot } from "../../subagents/swarm.ts";
+import type { SwarmStatusSnapshot } from "../../team/swarm.ts";
 import { formatUsage } from "./format.ts";
 
 const MEMBER_ICON = {
