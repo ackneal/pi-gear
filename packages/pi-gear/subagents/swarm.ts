@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import type { AgentSessionEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   TeamRun,
   type BoardDelivery,
@@ -12,16 +13,25 @@ import {
   type WorkflowSnapshot,
 } from "pi-rostrix";
 import {
+  MemberTurnTracker,
+  mergeUsageSnapshots,
+  type MemberTurnSnapshot,
+} from "./member-turn-tracker.ts";
+import type { TaskSnapshot } from "./runtime/types.ts";
+import {
   createGearWorkflow,
   isTeammateId,
   parseTeammateRole,
   type TeammateRole,
 } from "./workflows.ts";
 
+export type { MemberTurnSnapshot };
+
 export interface SwarmMemberInfo {
   readonly id: string;
   readonly role: TeammateRole | "coordinator";
   readonly status: TeamMemberStatus;
+  readonly usage?: TaskSnapshot["usage"];
 }
 
 export interface SwarmStatusSnapshot {
@@ -41,6 +51,7 @@ export interface SessionSwarmOptions {
     role: TeammateRole,
     run: TeamRun,
     signal: AbortSignal,
+    onEvent?: (event: AgentSessionEvent) => void,
   ) => Promise<RetainedMemberSession>;
 }
 
@@ -51,9 +62,16 @@ export class SessionSwarm {
   private readonly maxConcurrency: number;
   private readonly openMember: SessionSwarmOptions["openMember"];
   private readonly listeners = new Set<(snapshot: SwarmStatusSnapshot) => void>();
+  private readonly turnListeners = new Set<() => void>();
   private readonly piSubscriptions: Array<() => void> = [];
   private readonly pendingHostDeliveries: BoardDelivery[] = [];
   private sessions = new Map<string, Promise<RetainedMemberSession>>();
+  private activeTurnByMember = new Map<string, MemberTurnTracker>();
+  private turnTrackersById = new Map<string, MemberTurnTracker>();
+  private settledTurnsById = new Map<string, MemberTurnSnapshot>();
+  private turnIdByPostMember = new Map<string, string>();
+  private runningPeerTurnIds = new Set<string>();
+  private memberUsage = new Map<string, NonNullable<TaskSnapshot["usage"]>>();
   private runController = new AbortController();
   private run!: TeamRun;
   private unsubscribeRun: (() => void) | undefined;
@@ -86,11 +104,15 @@ export class SessionSwarm {
 
   status(): SwarmStatusSnapshot {
     const team: TeamSnapshot = this.run.snapshot();
-    const members: SwarmMemberInfo[] = team.members.map((id) => ({
-      id,
-      role: parseTeammateRole(id) ?? "worker",
-      status: team.memberStates[id] ?? "waiting",
-    }));
+    const members: SwarmMemberInfo[] = team.members.map((id) => {
+      const usage = this.memberUsage.get(id);
+      return {
+        id,
+        role: parseTeammateRole(id) ?? "worker",
+        status: team.memberStates[id] ?? "waiting",
+        ...(usage ? { usage } : {}),
+      };
+    });
 
     return {
       runId: team.id,
@@ -101,9 +123,31 @@ export class SessionSwarm {
     };
   }
 
+  activeTurns(): readonly MemberTurnSnapshot[] {
+    return [...this.activeTurnByMember.values()].map((tracker) => tracker.snapshot());
+  }
+
+  getTurn(turnId: string): MemberTurnSnapshot | undefined {
+    return this.turnTrackersById.get(turnId)?.snapshot() ?? this.settledTurnsById.get(turnId);
+  }
+
+  getTurnForPost(sequence: number, member: string): MemberTurnSnapshot | undefined {
+    const turnId = this.turnIdByPostMember.get(`${sequence}:${member}`);
+    return turnId ? this.getTurn(turnId) : undefined;
+  }
+
+  hasRunningPeerTurns(): boolean {
+    return this.runningPeerTurnIds.size > 0;
+  }
+
   subscribe(listener: (snapshot: SwarmStatusSnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  subscribeTurns(listener: () => void): () => void {
+    this.turnListeners.add(listener);
+    return () => { this.turnListeners.delete(listener); };
   }
 
   startWorkflow(
@@ -152,6 +196,12 @@ export class SessionSwarm {
     this.pendingHostDeliveries.length = 0;
 
     this.sessions = new Map();
+    this.activeTurnByMember = new Map();
+    this.turnTrackersById = new Map();
+    this.settledTurnsById = new Map();
+    this.turnIdByPostMember = new Map();
+    this.runningPeerTurnIds = new Set();
+    this.memberUsage = new Map();
     this.runController = new AbortController();
     this.createRun(goal?.trim() || DEFAULT_SESSION_GOAL);
 
@@ -159,6 +209,7 @@ export class SessionSwarm {
     oldRun.close();
     await closeSessions(oldSessions);
     const snapshot = this.status();
+    this.emitTurns();
     this.emit();
     return snapshot;
   }
@@ -171,7 +222,14 @@ export class SessionSwarm {
     for (const unsub of this.piSubscriptions) unsub();
     this.piSubscriptions.length = 0;
     this.pendingHostDeliveries.length = 0;
+    this.activeTurnByMember.clear();
+    this.turnTrackersById.clear();
+    this.settledTurnsById.clear();
+    this.turnIdByPostMember.clear();
+    this.runningPeerTurnIds.clear();
+    this.memberUsage.clear();
     this.listeners.clear();
+    this.turnListeners.clear();
 
     this.runController.abort();
     this.run.close();
@@ -237,13 +295,52 @@ export class SessionSwarm {
     const role = parseTeammateRole(member);
     if (!role || role === "coordinator") return;
 
+    const activeTurns = this.activeTurnByMember;
+    const turnTrackers = this.turnTrackersById;
+    const settledTurns = this.settledTurnsById;
+    const turnByPostMember = this.turnIdByPostMember;
+    const runningPeerTurns = this.runningPeerTurnIds;
+    const turnId = randomUUID();
+    const isPeerHandoff = !deliveries.some((delivery) => delivery.post.author === "coordinator");
+    const task = formatTurnTask(deliveries);
+    const requestDetail = formatTurnDetail(deliveries);
+    const tracker = new MemberTurnTracker({
+      turnId,
+      member,
+      role,
+      task,
+      ...(requestDetail ? { requestDetail } : {}),
+      onUpdate: () => {
+        if (this.activeTurnByMember === activeTurns && activeTurns.get(member) === tracker) {
+          this.emitTurns();
+        }
+      },
+    });
+    activeTurns.set(member, tracker);
+    turnTrackers.set(turnId, tracker);
+    for (const delivery of deliveries) {
+      turnByPostMember.set(`${delivery.post.sequence}:${member}`, turnId);
+    }
+    if (isPeerHandoff) {
+      runningPeerTurns.add(turnId);
+      if (!this.disposed && this.run === run) {
+        this.publishMemberTurnCard(tracker.snapshot());
+      }
+    }
+    this.emitTurns();
+
+    const startSeq = run.listPosts({ limit: 1 })[0]?.sequence ?? 0;
+    let settled: MemberTurnSnapshot | undefined;
+
     try {
       turnSignal.throwIfAborted();
       let opening = sessions.get(member);
       if (!opening) {
         opening = Promise.resolve().then(() => {
           turnSignal.throwIfAborted();
-          return this.openMember(member, role, run, runSignal);
+          return this.openMember(member, role, run, runSignal, (event) => {
+            activeTurns.get(member)?.handleEvent(event);
+          });
         });
         sessions.set(member, opening);
         void opening.catch(() => {
@@ -264,16 +361,36 @@ export class SessionSwarm {
       } finally {
         turnSignal.removeEventListener("abort", onAbort);
       }
+
+      const replySummary = findMemberTurnReply(run, member, startSeq);
+      settled = tracker.complete(replySummary);
     } catch (error) {
-      if (turnSignal.aborted || run.snapshot().status === "closed" || run.memberState(member) === "retired") return;
-      try {
-        run.post(member, {
-          summary: `${member} turn failed`,
-          detail: String(error).slice(0, 4_000),
-          assign: ["coordinator"],
-        });
-      } catch {
-        // Ignore if run closed or member retired concurrently.
+      const aborted = turnSignal.aborted || run.snapshot().status === "closed" || run.memberState(member) === "retired";
+      settled = tracker.fail(aborted ? "Cancelled" : String(error), aborted);
+      if (!aborted) {
+        try {
+          run.post(member, {
+            summary: `${member} turn failed`,
+            detail: String(error).slice(0, 4_000),
+            assign: ["coordinator"],
+          });
+        } catch {
+          // Ignore if run closed or member retired concurrently.
+        }
+      }
+    } finally {
+      if (activeTurns.get(member) === tracker) activeTurns.delete(member);
+      turnTrackers.delete(turnId);
+      runningPeerTurns.delete(turnId);
+      if (settled) settledTurns.set(turnId, settled);
+      const turnUsage = settled?.run.usage;
+      if (turnUsage && this.run === run) {
+        const merged = mergeUsageSnapshots(this.memberUsage.get(member), turnUsage);
+        if (merged) this.memberUsage.set(member, merged);
+      }
+      if (this.activeTurnByMember === activeTurns) this.emitTurns();
+      if (settled && !this.disposed && this.run === run) {
+        this.emit();
       }
     }
   }
@@ -326,6 +443,34 @@ export class SessionSwarm {
     }
   }
 
+  private publishMemberTurnCard(turn: MemberTurnSnapshot): void {
+    if (!this.pi) return;
+    try {
+      this.pi.sendMessage(
+        {
+          customType: "gear:member_turn",
+          content: "",
+          display: true,
+          details: turn,
+        },
+        { triggerTurn: false },
+      );
+    } catch {
+      // Display notification must not break turn completion.
+    }
+  }
+
+  private emitTurns(): void {
+    if (this.turnListeners.size === 0) return;
+    for (const listener of [...this.turnListeners]) {
+      try {
+        listener();
+      } catch {
+        // Observer failures must not break swarm updates.
+      }
+    }
+  }
+
   private emit(): void {
     if (this.listeners.size === 0) return;
     const snapshot = this.status();
@@ -337,6 +482,27 @@ export class SessionSwarm {
       }
     }
   }
+}
+
+function formatTurnTask(deliveries: readonly BoardDelivery[]): string {
+  const summaries = deliveries.map((d) => d.post.summary.trim()).filter(Boolean);
+  if (summaries.length === 0) return "Board assignment";
+  return summaries.length === 1 ? summaries[0]! : `${summaries[0]} (+${summaries.length - 1} more)`;
+}
+
+function formatTurnDetail(deliveries: readonly BoardDelivery[]): string | undefined {
+  const parts = deliveries
+    .map((d) => d.detail?.trim() || d.post.summary.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join("\n\n---\n\n") : undefined;
+}
+
+function findMemberTurnReply(run: TeamRun, member: string, afterSequence: number): string | undefined {
+  const posts = run.listPosts({ limit: 10 });
+  const latest = posts.find((post) => post.sequence > afterSequence && post.author === member);
+  if (!latest) return undefined;
+  const detail = latest.detailRef ? run.readDetail(latest.detailRef) : undefined;
+  return detail ? `${latest.summary}\n\n${detail}` : latest.summary;
 }
 
 const MAX_NOTIFICATION_DETAIL_CHARS = 1_200;

@@ -7,7 +7,7 @@ import { parseTeammateRole, type TeammateRole } from "./workflows.ts";
 
 function createFakePi() {
   const handlers = new Map<string, Array<() => void>>();
-  const sent: Array<{ message: { customType: string; content: string }; options: unknown }> = [];
+  const sent: Array<{ message: { customType: string; content: string; details?: unknown }; options: unknown }> = [];
   const pi = {
     on(event: string, fn: () => void) {
       const list = handlers.get(event) ?? [];
@@ -18,7 +18,7 @@ function createFakePi() {
         if (index !== -1) list.splice(index, 1);
       };
     },
-    sendMessage(message: { customType: string; content: string }, options: unknown) {
+    sendMessage(message: { customType: string; content: string; details?: unknown }, options: unknown) {
       sent.push({ message, options });
     },
   } as unknown as ExtensionAPI;
@@ -97,12 +97,19 @@ test("SessionSwarm lazily provisions parallel teammates, reuses retained session
   assert.equal(promptCounts.get("worker-2"), 1);
   assert.equal(promptCounts.get("reviewer"), 1);
 
-  // Notifications queued while parent was busy, then flushed on agent_settled
-  assert.equal(fakePi.sent.length, 0);
+  // Coordinator-assigned turns are indexed by (post.sequence, member) for inline board rendering;
+  // only peer-to-peer handoffs (worker-1 -> reviewer -> worker-1) emit standalone gear:member_turn cards at start.
+  const turnCards = () => fakePi.sent.filter((item) => item.message.customType === "gear:member_turn");
+  const notifications = () => fakePi.sent.filter((item) => item.message.customType === "gear:team_notifications");
+  assert.equal(turnCards().length, 2);
+  assert.equal((turnCards()[0]!.message.details as { run: { status: string } }).run.status, "running");
+  assert.equal(swarm.getTurn((turnCards()[0]!.message.details as { turnId: string }).turnId)?.run.status, "success");
+  assert.equal(swarm.getTurnForPost(1, "worker-1")?.run.status, "success");
+  assert.equal(swarm.getTurnForPost(2, "worker-2")?.run.status, "success");
+  assert.equal(notifications().length, 0);
   fakePi.emit("agent_settled");
-  assert.equal(fakePi.sent.length, 1);
-  assert.equal(fakePi.sent[0]?.message.customType, "gear:team_notifications");
-  const payload = JSON.parse(fakePi.sent[0]!.message.content) as { deliveries: Array<{ author: string; summary: string }> };
+  assert.equal(notifications().length, 1);
+  const payload = JSON.parse(notifications()[0]!.message.content) as { deliveries: Array<{ author: string; summary: string }> };
   assert.equal(payload.deliveries.length, 2);
 
   // Retiring worker-1 closes only worker-1

@@ -1,30 +1,11 @@
 import type { SwarmStatusSnapshot } from "../../subagents/swarm.ts";
+import { formatUsage } from "./format.ts";
 
 const MEMBER_ICON = {
   active: "●",
   waiting: "○",
   retired: "×",
 } as const;
-
-export function formatSwarmStatusLine(snapshot: SwarmStatusSnapshot): string | undefined {
-  const teammates = snapshot.members.filter((member) => member.id !== "coordinator");
-  const workflow = snapshot.workflow;
-  if (teammates.length === 0 && !workflow) return undefined;
-
-  const parts: string[] = [];
-  if (workflow) {
-    const stageText = workflow.status === "completed" ? "done" : (workflow.currentStage ?? "active");
-    parts.push(`Team [${workflow.workflowId}: ${stageText}]`);
-  } else {
-    parts.push("Team");
-  }
-
-  for (const member of teammates) {
-    parts.push(`${member.id} ${MEMBER_ICON[member.status]}`);
-  }
-
-  return parts.join(" · ");
-}
 
 export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
   const lines: string[] = [];
@@ -37,7 +18,10 @@ export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
     lines.push(`Team: ${snapshot.goal}`);
   }
 
-  const members = snapshot.members.map((member) => `${member.id} ${MEMBER_ICON[member.status]} ${member.status}`);
+  const members = snapshot.members.map((member) => {
+    const usage = formatUsage(member.usage);
+    return `${member.id} ${MEMBER_ICON[member.status]} ${member.status}${usage ? ` (${usage})` : ""}`;
+  });
   lines.push(`Members: ${members.join(", ")}`);
 
   if (snapshot.recentPosts.length === 0) {

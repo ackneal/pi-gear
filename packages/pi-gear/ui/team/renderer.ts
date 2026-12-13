@@ -1,0 +1,505 @@
+import type {
+  AgentToolResult,
+  MessageRenderOptions,
+  ToolRenderResultOptions,
+} from "@earendil-works/pi-coding-agent";
+import { Text, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
+import type { BoardPost, WorkflowAdvanceResult, WorkflowSnapshot } from "pi-rostrix";
+import type { MemberTurnSnapshot, SessionSwarm, SwarmStatusSnapshot } from "../../subagents/swarm.ts";
+import { padOutput } from "../tools/padding.ts";
+import { expandedActivity } from "./activity.ts";
+import {
+  collapsed,
+  expandedDetails,
+  formatUsage,
+  STATUS_ICON,
+  type Theme,
+} from "./format.ts";
+import { Spinner, spinnerFrameAt } from "./spinner.ts";
+import { formatSwarmBoardReport } from "./report.ts";
+import { parseTeammateRole } from "../../subagents/workflows.ts";
+
+type ToolRenderContext = {
+  invalidate?: () => void;
+  args?: Record<string, unknown>;
+  lastComponent?: unknown;
+  isError?: boolean;
+};
+
+type SwarmTurnSource = Pick<SessionSwarm, "getTurn" | "getTurnForPost" | "hasRunningPeerTurns" | "subscribeTurns" | "currentRun">;
+
+const MEMBER_ICON = {
+  active: "●",
+  waiting: "○",
+  retired: "×",
+} as const;
+
+const WORKFLOW_STAGE_ICON = {
+  completed: "✓",
+  active: "●",
+  pending: "○",
+} as const;
+
+function oneLine(text: string, max = 100): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+function firstText(result: AgentToolResult<unknown>, fallback: string): string {
+  const entry = result.content.find((part) => part.type === "text");
+  return entry && "text" in entry && typeof entry.text === "string" && entry.text.trim()
+    ? entry.text
+    : fallback;
+}
+
+function shortRef(ref: string): string {
+  return ref.length > 12 ? `${ref.slice(0, 8)}…` : ref;
+}
+
+function indentBlock(text: string, theme: Theme, color: "muted" | "text" | "toolOutput" = "text"): string {
+  return text
+    .split("\n")
+    .map((line) => `  ${theme.fg(color, line)}`)
+    .join("\n");
+}
+
+function renderWrappedText(text: string, width: number, indentSecondary = false): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  if (!indentSecondary) return wrapTextWithAnsi(text, safeWidth);
+  const indent = " ".repeat(Math.min(2, Math.max(0, safeWidth - 1)));
+  return text.split("\n").flatMap((line, index) =>
+    index === 0
+      ? wrapTextWithAnsi(line, safeWidth)
+      : wrapTextWithAnsi(line.replace(/\t/g, "   "), Math.max(1, safeWidth - indent.length)).map((part) => indent + part),
+  );
+}
+
+export function emptyRenderCall(): Component {
+  return {
+    render: () => [],
+    invalidate: () => {},
+  };
+}
+
+function formatTurnCardLines(
+  turn: MemberTurnSnapshot,
+  expanded: boolean,
+  theme: Theme,
+  width: number,
+  icon: string,
+  now: number,
+  unknown = false,
+): string[] {
+  const safeWidth = Math.max(1, Math.floor(width));
+  const metadata = { id: turn.member, label: turn.role };
+  const head = collapsed(
+    turn.run,
+    metadata,
+    theme,
+    icon,
+    now,
+    expanded ? undefined : turn.task,
+    unknown,
+  );
+  if (!expanded) {
+    return renderWrappedText(head, safeWidth);
+  }
+
+  const requestText = turn.requestDetail ?? turn.task;
+  const body = head
+    + (requestText ? `\n${requestText.split("\n").map((line) => theme.fg("muted", line)).join("\n")}` : "")
+    + expandedActivity(turn.run, theme, Math.max(1, safeWidth - 2))
+    + expandedDetails(turn.run, theme, Math.max(1, safeWidth - 2));
+  return renderWrappedText(body, safeWidth, true);
+}
+
+/**
+ * Zero-height widget that drives TUI redraws while peer-to-peer teammate turns
+ * (emitted as gear:member_turn messages) are running in the conversation stream.
+ */
+export class PeerTurnRedrawDriver implements Component {
+  private readonly tui: TUI;
+  private readonly swarm: Pick<SessionSwarm, "hasRunningPeerTurns" | "subscribeTurns">;
+  private readonly spinner: Spinner;
+  private readonly unsubscribe: () => void;
+
+  constructor(swarm: Pick<SessionSwarm, "hasRunningPeerTurns" | "subscribeTurns">, tui: TUI) {
+    this.tui = tui;
+    this.swarm = swarm;
+    this.spinner = new Spinner(() => this.tui.requestRender());
+    this.unsubscribe = swarm.subscribeTurns(() => {
+      this.syncSpinner();
+      this.tui.requestRender();
+    });
+    this.syncSpinner();
+  }
+
+  render(): string[] {
+    return [];
+  }
+
+  invalidate(): void {}
+
+  dispose(): void {
+    this.unsubscribe();
+    this.spinner.dispose();
+  }
+
+  private syncSpinner(): void {
+    if (this.swarm.hasRunningPeerTurns()) {
+      this.spinner.start();
+    } else {
+      this.spinner.stop();
+    }
+  }
+}
+
+export class BoardAssignResultComponent implements Component {
+  private readonly invalidateView: () => void;
+  private readonly swarm: SwarmTurnSource;
+  private readonly spinner: Spinner;
+  private readonly cachedTurns = new Map<string, MemberTurnSnapshot>();
+  private unsubscribe: (() => void) | undefined;
+  private post!: BoardPost;
+  private teammates: readonly string[] = [];
+  private options: ToolRenderResultOptions = { expanded: false, isPartial: false };
+  private theme!: Theme;
+  private active = false;
+
+  constructor(invalidateView: () => void, swarm: SwarmTurnSource) {
+    this.invalidateView = invalidateView;
+    this.swarm = swarm;
+    this.spinner = new Spinner(() => this.invalidateView());
+  }
+
+  update(post: BoardPost, teammates: readonly string[], options: ToolRenderResultOptions, theme: Theme): void {
+    this.post = post;
+    this.teammates = teammates;
+    this.options = options;
+    this.theme = theme;
+    this.refresh();
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(1, Math.floor(width));
+    const hasAnyTurn = this.teammates.some((member) => this.cachedTurns.has(member));
+    if (!hasAnyTurn && !this.active) {
+      return renderWrappedText(formatBoardPostHeader(this.post, this.post.assign, this.post.summary, this.theme), safeWidth);
+    }
+
+    const lines: string[] = [];
+    for (const member of this.teammates) {
+      const turn = this.cachedTurns.get(member);
+      if (turn) {
+        const running = turn.run.status === "running";
+        const icon = running ? this.spinner.frame : STATUS_ICON[turn.run.status];
+        const now = running ? Date.now() : (turn.run.finishedAt ?? Date.now());
+        lines.push(...formatTurnCardLines(turn, this.options.expanded, this.theme, safeWidth, icon, now));
+      } else {
+        const role = parseTeammateRole(member) ?? "worker";
+        const head = collapsed(undefined, { id: member, label: role }, this.theme, this.spinner.frame, Date.now(), this.post.summary);
+        lines.push(...renderWrappedText(head, safeWidth));
+      }
+    }
+    return lines;
+  }
+
+  invalidate(): void {}
+
+  dispose(): void {
+    this.releaseSubscription();
+    this.spinner.dispose();
+  }
+
+  private refresh(): void {
+    const postInCurrentRun = this.swarm.currentRun().listPosts({ limit: 500 }).some((item) => item.sequence === this.post.sequence);
+    let anyActive = false;
+
+    for (const member of this.teammates) {
+      const live = this.swarm.getTurnForPost(this.post.sequence, member);
+      if (live) {
+        this.cachedTurns.set(member, live);
+        if (live.run.status === "running") anyActive = true;
+      } else {
+        const cached = this.cachedTurns.get(member);
+        if (cached) {
+          if (cached.run.status === "running") {
+            if (postInCurrentRun) anyActive = true;
+          }
+        } else if (postInCurrentRun) {
+          anyActive = true;
+        }
+      }
+    }
+
+    this.active = anyActive;
+    if (anyActive) {
+      if (!this.unsubscribe) {
+        this.unsubscribe = this.swarm.subscribeTurns(() => {
+          this.refresh();
+          this.invalidateView();
+        });
+      }
+      this.spinner.start();
+    } else {
+      this.releaseSubscription();
+      this.spinner.stop();
+    }
+  }
+
+  private releaseSubscription(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+}
+
+export function renderMemberTurnMessage(
+  message: { readonly details?: MemberTurnSnapshot; readonly content?: unknown },
+  options: MessageRenderOptions,
+  theme: Theme,
+  swarm?: Pick<SessionSwarm, "getTurn">,
+): Component | undefined {
+  const details = message.details;
+  if (!details) return undefined;
+
+  const component: Component = {
+    render(width: number) {
+      const live = swarm?.getTurn(details.turnId);
+      const turn = live ?? details;
+      const isRunning = turn.run.status === "running";
+      const isLiveRunning = isRunning && live !== undefined;
+      const isHistoricalUnknown = isRunning && live === undefined;
+      const icon = isLiveRunning
+        ? spinnerFrameAt()
+        : isHistoricalUnknown
+          ? STATUS_ICON.unknown
+          : STATUS_ICON[turn.run.status];
+      const now = isLiveRunning
+        ? Date.now()
+        : (turn.run.finishedAt ?? turn.run.startedAt);
+      return formatTurnCardLines(turn, options.expanded, theme, width, icon, now, isHistoricalUnknown);
+    },
+    invalidate() {},
+  };
+  return padOutput(component);
+}
+
+function formatWorkflowChain(workflow: WorkflowSnapshot, theme: Theme): string {
+  return workflow.stages
+    .map((stage) => {
+      const icon = WORKFLOW_STAGE_ICON[stage.status];
+      const text = `${stage.label} ${icon}`;
+      return stage.status === "completed"
+        ? theme.fg("success", text)
+        : stage.status === "active"
+          ? theme.fg("accent", text)
+          : theme.fg("muted", text);
+    })
+    .join(theme.fg("dim", " → "));
+}
+
+function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme): string {
+  const lines: string[] = [];
+  if (snapshot.workflow) {
+    lines.push(`${theme.fg("muted", "Workflow")} ${theme.bold(theme.fg("text", snapshot.workflow.workflowId))} ${theme.fg("muted", `— ${snapshot.workflow.goal}`)}`);
+    lines.push(`  ${formatWorkflowChain(snapshot.workflow, theme)}`);
+  } else {
+    lines.push(`${theme.fg("muted", "Goal")} ${theme.fg("text", snapshot.goal)}`);
+  }
+
+  lines.push(theme.fg("muted", "Members"));
+  for (const member of snapshot.members) {
+    const iconColor = member.status === "active" ? "accent" : member.status === "retired" ? "dim" : "muted";
+    const usage = formatUsage(member.usage);
+    const usageSuffix = usage ? theme.fg("muted", ` · ${usage}`) : "";
+    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)} ${theme.fg("muted", member.status)}${usageSuffix}`);
+  }
+
+  if (snapshot.recentPosts.length > 0) {
+    lines.push(theme.fg("muted", "Recent posts"));
+    for (const post of snapshot.recentPosts) {
+      const targets = post.assign.length > 0 ? theme.fg("accent", ` → ${post.assign.join(", ")}`) : "";
+      const refTag = post.detailRef ? theme.fg("dim", ` [${shortRef(post.detailRef)}]`) : "";
+      lines.push(`  ${theme.fg("dim", `#${post.sequence}`)} ${theme.fg("text", post.author)}${targets} ${theme.fg("muted", `· ${oneLine(post.summary, 80)}`)}${refTag}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function renderTeamReportMessage(
+  message: { readonly details?: SwarmStatusSnapshot; readonly content?: unknown },
+  _options: MessageRenderOptions,
+  theme: Theme,
+): Component {
+  const text = message.details
+    ? formatTeamSnapshotExpanded(message.details, theme)
+    : typeof message.content === "string"
+      ? theme.fg("text", message.content)
+      : formatSwarmBoardReport(message.details as never);
+  return padOutput(new Text(text, 0, 0));
+}
+
+function formatBoardPostHeader(post: BoardPost | undefined, assign: readonly string[], summary: string, theme: Theme): string {
+  const seq = post ? `#${post.sequence}` : "";
+  const targetStr = assign.length > 0 ? ` ${theme.fg("accent", `→ ${assign.join(", ")}`)}` : "";
+  return `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", `Board ${seq}`.trim()))}${targetStr}${summary ? theme.fg("muted", ` · ${oneLine(summary, 90)}`) : ""}`;
+}
+
+export function renderBoardPostResult(
+  result: AgentToolResult<unknown>,
+  options: ToolRenderResultOptions,
+  theme: Theme,
+  context: ToolRenderContext,
+  swarm?: SwarmTurnSource,
+): Component {
+  if (context.isError) {
+    const err = oneLine(firstText(result, "Board post failed"));
+    return padOutput(new Text(`${theme.fg("error", "✗")} ${theme.bold(theme.fg("toolTitle", "Board"))} ${theme.fg("error", err)}`, 0, 0));
+  }
+
+  const post = result.details && typeof result.details === "object" && "sequence" in result.details
+    ? (result.details as BoardPost)
+    : undefined;
+  const assign = post?.assign ?? (Array.isArray(context.args?.assign) ? context.args.assign.map(String) : []);
+  const teammates = assign.filter((member) => member !== "coordinator");
+  if (post && swarm && teammates.length > 0) {
+    const component = context.lastComponent instanceof BoardAssignResultComponent
+      ? context.lastComponent
+      : new BoardAssignResultComponent(() => context.invalidate?.(), swarm);
+    component.update(post, teammates, options, theme);
+    return padOutput(component);
+  }
+
+  const summary = post?.summary ?? (typeof context.args?.summary === "string" ? context.args.summary : "");
+  const header = formatBoardPostHeader(post, assign, summary, theme);
+
+  if (!options.expanded) {
+    return padOutput(new Text(header, 0, 0));
+  }
+
+  const lines = [header];
+  const detail = typeof context.args?.detail === "string" ? context.args.detail.trim() : "";
+  if (detail) lines.push(indentBlock(detail, theme, "toolOutput"));
+  const meta: string[] = [];
+  if (post?.replyTo !== undefined) meta.push(`replyTo #${post.replyTo}`);
+  if (post?.detailRef) meta.push(`ref ${post.detailRef}`);
+  if (post?.refs && post.refs.length > 0) meta.push(`refs: ${post.refs.join(", ")}`);
+  if (meta.length > 0) lines.push(`  ${theme.fg("dim", meta.join(" · "))}`);
+
+  return padOutput(new Text(lines.join("\n"), 0, 0));
+}
+
+export function renderBoardListResult(
+  result: AgentToolResult<readonly BoardPost[]>,
+  options: ToolRenderResultOptions,
+  theme: Theme,
+  context: ToolRenderContext,
+): Component {
+  if (context.isError) {
+    const err = oneLine(firstText(result, "Board list failed"));
+    return padOutput(new Text(`${theme.fg("error", "✗")} ${theme.bold(theme.fg("toolTitle", "Board list"))} ${theme.fg("error", err)}`, 0, 0));
+  }
+
+  const posts = Array.isArray(result.details) ? result.details : [];
+  const countLabel = posts.length === 0 ? "empty" : `${posts.length} ${posts.length === 1 ? "post" : "posts"}`;
+  const header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Board list"))} ${theme.fg("muted", `· ${countLabel}`)}`;
+
+  if (!options.expanded || posts.length === 0) {
+    return padOutput(new Text(header, 0, 0));
+  }
+
+  const lines = [header];
+  for (const post of posts) {
+    const targets = post.assign.length > 0 ? theme.fg("accent", ` → ${post.assign.join(", ")}`) : "";
+    const refTag = post.detailRef ? theme.fg("dim", ` [${shortRef(post.detailRef)}]`) : "";
+    lines.push(`  ${theme.fg("dim", `#${post.sequence}`)} ${theme.fg("text", post.author)}${targets} ${theme.fg("muted", `· ${oneLine(post.summary, 80)}`)}${refTag}`);
+  }
+  return padOutput(new Text(lines.join("\n"), 0, 0));
+}
+
+export function renderBoardReadResult(
+  result: AgentToolResult<{ ref: string }>,
+  options: ToolRenderResultOptions,
+  theme: Theme,
+  context: ToolRenderContext,
+): Component {
+  if (context.isError) {
+    const err = oneLine(firstText(result, "Board read failed"));
+    return padOutput(new Text(`${theme.fg("error", "✗")} ${theme.bold(theme.fg("toolTitle", "Board read"))} ${theme.fg("error", err)}`, 0, 0));
+  }
+
+  const text = firstText(result, "");
+  const ref = result.details?.ref ?? (typeof context.args?.ref === "string" ? context.args.ref : "");
+  const header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Board read"))} ${theme.fg("muted", `· ${shortRef(ref)} (${text.length} chars)`)}`;
+
+  if (!options.expanded || !text) {
+    return padOutput(new Text(header, 0, 0));
+  }
+
+  return padOutput(new Text(`${header}\n${indentBlock(text, theme, "toolOutput")}`, 0, 0));
+}
+
+export function renderTeamResult(
+  result: AgentToolResult<unknown>,
+  options: ToolRenderResultOptions,
+  theme: Theme,
+  context: ToolRenderContext,
+): Component {
+  const action = typeof context.args?.action === "string" ? context.args.action : "status";
+  if (context.isError) {
+    const err = oneLine(firstText(result, "Team action failed"));
+    return padOutput(new Text(`${theme.fg("error", "✗")} ${theme.bold(theme.fg("toolTitle", `Team ${action}`))} ${theme.fg("error", err)}`, 0, 0));
+  }
+
+  const details = result.details;
+  let header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", `Team ${action}`))}`;
+  let snapshot: SwarmStatusSnapshot | undefined;
+
+  if (action === "advance" && details && typeof details === "object" && "advanced" in details) {
+    const adv = details as WorkflowAdvanceResult;
+    if (adv.advanced) {
+      const last = adv.snapshot.history[adv.snapshot.history.length - 1];
+      const transition = last ? `${last.fromStage} → ${last.toStage ?? "completed"}` : (adv.snapshot.currentStage ?? "completed");
+      header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team workflow"))} ${theme.fg("muted", `· ${transition}`)}`;
+    } else {
+      header = `${theme.fg("error", "✗")} ${theme.bold(theme.fg("toolTitle", "Team workflow"))} ${theme.fg("error", `· blocked: ${oneLine(adv.reason, 80)}`)}`;
+    }
+    if (!options.expanded) return padOutput(new Text(header, 0, 0));
+    const lines = [header, `  ${formatWorkflowChain(adv.snapshot, theme)}`];
+    return padOutput(new Text(lines.join("\n"), 0, 0));
+  }
+
+  if (action === "start_workflow" && details && typeof details === "object" && "workflowId" in details) {
+    const wf = details as WorkflowSnapshot;
+    const stage = wf.status === "completed" ? "completed" : (wf.currentStage ?? "active");
+    header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team workflow"))} ${theme.fg("muted", `· ${wf.workflowId} (${stage}) · ${oneLine(wf.goal, 60)}`)}`;
+    if (!options.expanded) return padOutput(new Text(header, 0, 0));
+    return padOutput(new Text(`${header}\n  ${formatWorkflowChain(wf, theme)}`, 0, 0));
+  }
+
+  if (action === "retire" && details && typeof details === "object" && "retired" in details) {
+    const retired = (details as { retired: readonly string[]; status?: SwarmStatusSnapshot }).retired;
+    snapshot = (details as { status?: SwarmStatusSnapshot }).status;
+    header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team retire"))} ${theme.fg("muted", `· ${retired.join(", ")}`)}`;
+  } else if (details && typeof details === "object" && "runId" in details) {
+    snapshot = details as SwarmStatusSnapshot;
+    if (action === "clear_workflow") {
+      header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team workflow"))} ${theme.fg("muted", "· cleared")}`;
+    } else if (action === "reset") {
+      header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team reset"))} ${theme.fg("muted", `· ${oneLine(snapshot.goal, 70)}`)}`;
+    } else {
+      const teammates = snapshot.members.filter((m) => m.id !== "coordinator");
+      const wfText = snapshot.workflow
+        ? ` · ${snapshot.workflow.workflowId} (${snapshot.workflow.status === "completed" ? "done" : (snapshot.workflow.currentStage ?? "active")})`
+        : "";
+      header = `${theme.fg("success", "●")} ${theme.bold(theme.fg("toolTitle", "Team status"))} ${theme.fg("muted", `· ${teammates.length} ${teammates.length === 1 ? "teammate" : "teammates"}${wfText}`)}`;
+    }
+  }
+
+  if (!options.expanded || !snapshot) {
+    return padOutput(new Text(header, 0, 0));
+  }
+
+  return padOutput(new Text(`${header}\n${formatTeamSnapshotExpanded(snapshot, theme)}`, 0, 0));
+}

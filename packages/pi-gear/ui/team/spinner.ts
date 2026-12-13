@@ -1,6 +1,10 @@
 const FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const INTERVAL_MS = 100;
 
+export function spinnerFrameAt(now = Date.now()): string {
+  return FRAMES[Math.floor(Math.max(0, now) / INTERVAL_MS) % FRAMES.length] ?? FRAMES[0]!;
+}
+
 export class Spinner {
   private frameIndex = 0;
   private timer: ReturnType<typeof setInterval> | undefined;

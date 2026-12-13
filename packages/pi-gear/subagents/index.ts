@@ -8,9 +8,19 @@ import { setupExtension } from "../index.ts";
 import { setupSubagentSettings, type SubagentSettings } from "./settings.ts";
 import { openTeamMemberSession } from "./team-run.ts";
 import { createTeamBoardTools } from "./team-board-tools.ts";
-import { SessionSwarm } from "./swarm.ts";
+import { SessionSwarm, type MemberTurnSnapshot, type SwarmStatusSnapshot } from "./swarm.ts";
 import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
-import { formatSwarmBoardReport, formatSwarmStatusLine } from "../ui/subagent/swarm-status.ts";
+import { formatSwarmBoardReport } from "../ui/team/report.ts";
+import {
+  PeerTurnRedrawDriver,
+  emptyRenderCall,
+  renderBoardListResult,
+  renderBoardPostResult,
+  renderBoardReadResult,
+  renderMemberTurnMessage,
+  renderTeamReportMessage,
+  renderTeamResult,
+} from "../ui/team/renderer.ts";
 
 export const PI_GEAR_ENTRY_PATH = fileURLToPath(new URL("../index.ts", import.meta.url));
 export const TEAM_TOOLS = ["team", "team_board_post", "team_board_list", "team_board_read"] as const;
@@ -86,7 +96,7 @@ export function setupSubagents(
 
   const swarm = new SessionSwarm({
     pi,
-    openMember(member, role, run, signal) {
+    openMember(member, role, run, signal, onEvent) {
       const ctx = sessionContext;
       const cwd = ctx?.cwd ?? process.cwd();
       const modelSelection = ctx ? settings.resolve(role, ctx) : undefined;
@@ -99,30 +109,54 @@ export function setupSubagents(
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
         ...(modelSelection?.thinkingLevel ? { thinkingLevel: modelSelection.thinkingLevel } : {}),
         ...(ctx ? { modelRegistry: ctx.modelRegistry } : {}),
+        ...(onEvent ? { onEvent } : {}),
         signal,
       });
     },
   });
 
-  const syncStatus = (ctx = sessionContext) => {
-    ctx?.ui?.setStatus?.("gear:team", formatSwarmStatusLine(swarm.status()));
+  let redrawDriverMounted = false;
+  const syncRedrawDriver = (ctx = sessionContext) => {
+    const ui = ctx?.ui;
+    if (!ui?.setWidget) return;
+    const needed = swarm.hasRunningPeerTurns();
+    if (needed) {
+      if (!redrawDriverMounted) {
+        redrawDriverMounted = true;
+        ui.setWidget("gear:team", (tui) => new PeerTurnRedrawDriver(swarm, tui));
+      }
+    } else if (redrawDriverMounted) {
+      redrawDriverMounted = false;
+      ui.setWidget("gear:team", undefined);
+    }
   };
-  const unsubscribeStatus = swarm.subscribe((snapshot) => {
-    sessionContext?.ui?.setStatus?.("gear:team", formatSwarmStatusLine(snapshot));
+
+  const unsubscribeTurns = swarm.subscribeTurns(() => {
+    syncRedrawDriver(sessionContext);
   });
+
+  if (typeof pi.registerMessageRenderer === "function") {
+    pi.registerMessageRenderer<MemberTurnSnapshot>("gear:member_turn", (message, options, theme) =>
+      renderMemberTurnMessage(message, options, theme, swarm));
+    pi.registerMessageRenderer<SwarmStatusSnapshot>("gear:team", renderTeamReportMessage);
+  }
 
   let hasSessionStarted = false;
   pi.on("session_start", async (_event, ctx) => {
     if (hasSessionStarted) {
+      redrawDriverMounted = false;
       await swarm.reset();
     }
     hasSessionStarted = true;
     sessionContext = ctx;
-    syncStatus(ctx);
+    syncRedrawDriver(ctx);
   });
   pi.on("session_shutdown", async () => {
-    unsubscribeStatus();
-    sessionContext?.ui?.setStatus?.("gear:team", undefined);
+    unsubscribeTurns();
+    if (redrawDriverMounted) {
+      redrawDriverMounted = false;
+      sessionContext?.ui?.setWidget?.("gear:team", undefined);
+    }
     sessionContext = undefined;
     await swarm.dispose();
   });
@@ -134,6 +168,9 @@ export function setupSubagents(
       `Manage the session's shared team and optional workflow. Teammates are already available without starting a team: assign them directly via team_board_post using <role> or <role>-<slug> (${TEAMMATE_ROLES.join(", ")}). ` +
       `Use this tool to inspect status, attach/advance/clear a workflow (${BUILTIN_WORKFLOW_IDS.join(", ")}), retire finished teammates, or reset between unrelated tasks.`,
     parameters: teamParameters,
+    renderShell: "self",
+    renderCall: emptyRenderCall,
+    renderResult: renderTeamResult,
     async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
       sessionContext = ctx;
       switch (input.action) {
@@ -175,6 +212,9 @@ export function setupSubagents(
   const boardTools = createTeamBoardTools(() => swarm.currentRun(), "coordinator");
   pi.registerTool({
     ...boardTools.list,
+    renderShell: "self",
+    renderCall: emptyRenderCall,
+    renderResult: renderBoardListResult,
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       sessionContext = ctx;
       return boardTools.list.execute(toolCallId, params);
@@ -182,6 +222,9 @@ export function setupSubagents(
   });
   pi.registerTool({
     ...boardTools.read,
+    renderShell: "self",
+    renderCall: emptyRenderCall,
+    renderResult: renderBoardReadResult,
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       sessionContext = ctx;
       return boardTools.read.execute(toolCallId, params);
@@ -189,6 +232,9 @@ export function setupSubagents(
   });
   pi.registerTool({
     ...boardTools.post,
+    renderShell: "self",
+    renderCall: emptyRenderCall,
+    renderResult: (result, options, theme, context) => renderBoardPostResult(result, options, theme, context, swarm),
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       sessionContext = ctx;
       return boardTools.post.execute(toolCallId, params);
@@ -199,9 +245,11 @@ export function setupSubagents(
     pi.registerCommand("gear:team", {
       description: "Show the current session team status and recent board posts",
       handler: async () => {
+        const snapshot = swarm.status();
         pi.sendMessage({
           customType: "gear:team",
-          content: formatSwarmBoardReport(swarm.status()),
+          content: formatSwarmBoardReport(snapshot),
+          details: snapshot,
           display: true,
         }, { triggerTurn: false });
       },
