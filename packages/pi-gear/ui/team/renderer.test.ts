@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { TeamRun } from "pi-rostrix";
 import { MemberTurnTracker } from "../../team/member-turn-tracker.ts";
 import type { MemberTurnSnapshot, SwarmStatusSnapshot } from "../../team/swarm.ts";
 import type { Theme } from "./format.ts";
@@ -134,14 +135,15 @@ test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver sta
 });
 
 test("renderBoardPostResult renders live Agent(member) cards in place when assigning teammates", () => {
-  const post = {
-    sequence: 1,
-    author: "coordinator",
-    createdAt: 1_000,
+  const run = new TeamRun({
+    goal: "Renderer test",
+    members: ["coordinator", "researcher-1"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
     summary: "Inspect renderer",
     assign: ["researcher-1"],
-    refs: [],
-  };
+  });
   let turn: MemberTurnSnapshot = {
     turnId: "turn-inline",
     member: "researcher-1",
@@ -157,13 +159,13 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   let invalidations = 0;
   const swarmStub = {
     getTurn: () => turn,
-    getTurnForPost: (seq: number, member: string) => (seq === 1 && member === "researcher-1" ? turn : undefined),
+    getTurnForPost: (seq: number, member: string) => (seq === post.sequence && member === "researcher-1" ? turn : undefined),
     hasRunningPeerTurns: () => false,
     subscribeTurns: (fn: () => void) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
-    currentRun: () => ({ listPosts: () => [post] }) as never,
+    currentRun: () => run,
   };
 
   const comp = renderBoardPostResult(
@@ -198,6 +200,61 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   } finally {
     comp.dispose();
   }
+
+  // Historical post from a prior run (same sequence, different timestamp) ignores current run's turn and does not spin
+  const stalePost = { ...post, createdAt: post.createdAt - 10_000 };
+  const staleComp = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: stalePost },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { assign: ["researcher-1"], summary: "Inspect renderer" } },
+    swarmStub,
+  );
+  assert.ok(staleComp instanceof BoardAssignResultComponent);
+  try {
+    assert.match(staleComp.render(120).join("\n"), /● Board #1 → researcher-1 · Inspect renderer/);
+    assert.equal(listeners.size, 0);
+  } finally {
+    staleComp.dispose();
+  }
+
+  // Posts beyond page size 50 and invalid sequences do not throw
+  let post55 = post;
+  for (let i = 2; i <= 55; i++) {
+    post55 = run.post("coordinator", { summary: `Post ${i}`, assign: ["researcher-1"] });
+  }
+  const comp55 = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post55 },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { assign: ["researcher-1"], summary: "Post 55" } },
+    { ...swarmStub, getTurnForPost: (seq, member) => (seq === 55 && member === "researcher-1" ? turn : undefined) },
+  );
+  assert.ok(comp55 instanceof BoardAssignResultComponent);
+  try {
+    assert.match(comp55.render(120).join("\n"), /● Agent\(researcher-1: Inspect renderer\)/);
+  } finally {
+    comp55.dispose();
+  }
+
+  for (const badSeq of [0, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+    const badPost = { ...post, sequence: badSeq };
+    const badComp = renderBoardPostResult(
+      { content: [{ type: "text", text: "{}" }], details: badPost },
+      { expanded: false, isPartial: false },
+      plainTheme,
+      { args: { assign: ["researcher-1"], summary: "Inspect renderer" } },
+      swarmStub,
+    );
+    assert.ok(badComp instanceof BoardAssignResultComponent);
+    try {
+      assert.match(badComp.render(120).join("\n"), /● Board #.*→ researcher-1 · Inspect renderer/);
+      assert.equal(listeners.size, 0);
+    } finally {
+      badComp.dispose();
+    }
+  }
+  run.close();
 });
 
 test("board and team tool renderers produce clean single-line collapsed and structured expanded views", () => {

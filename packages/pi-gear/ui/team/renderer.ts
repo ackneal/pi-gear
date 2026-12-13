@@ -212,11 +212,16 @@ export class BoardAssignResultComponent implements Component {
   }
 
   private refresh(): void {
-    const postInCurrentRun = this.swarm.currentRun().listPosts({ limit: 500 }).some((item) => item.sequence === this.post.sequence);
+    const matched = Number.isSafeInteger(this.post.sequence)
+      && this.post.sequence >= 1
+      && Number.isSafeInteger(this.post.sequence + 1)
+      ? this.swarm.currentRun().listPosts({ before: this.post.sequence + 1, limit: 1 })[0]
+      : undefined;
+    const postInCurrentRun = matched?.sequence === this.post.sequence && matched.createdAt === this.post.createdAt;
     let anyActive = false;
 
     for (const member of this.teammates) {
-      const live = this.swarm.getTurnForPost(this.post.sequence, member);
+      const live = postInCurrentRun ? this.swarm.getTurnForPost(this.post.sequence, member) : undefined;
       if (live) {
         this.cachedTurns.set(member, live);
         if (live.run.status === "running") anyActive = true;
