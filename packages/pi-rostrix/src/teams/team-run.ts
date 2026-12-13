@@ -1,0 +1,379 @@
+import { randomUUID } from "node:crypto";
+import { MemberTurnQueue } from "./member-turn-queue.ts";
+
+export type TeamWorkState = Readonly<
+  | { status: "pending" | "active"; reason?: never; resultRef?: never }
+  | { status: "blocked"; reason: string; resultRef?: never }
+  | { status: "completed"; resultRef: string; reason?: never }
+>;
+
+export interface TeamWorkBrief {
+  readonly title: string;
+  readonly assignee?: string;
+}
+
+export type TeamWorkItem = Readonly<TeamWorkBrief & { id: string }> & TeamWorkState;
+
+export type TeamMemberStatus = "active" | "waiting" | "retired";
+
+export interface TeamRunOptions {
+  readonly goal: string;
+  readonly members: readonly string[];
+  readonly hostMember?: string;
+  readonly resolveMember?: (member: string) => boolean;
+  readonly validatePost?: (input: { readonly author: string; readonly assign: readonly string[] }) => void;
+}
+
+export interface TeamSnapshot {
+  readonly id: string;
+  readonly goal: string;
+  readonly members: readonly string[];
+  readonly hostMember?: string;
+  readonly memberStates: Readonly<Record<string, TeamMemberStatus>>;
+  readonly status: "open" | "closed";
+  readonly work: readonly TeamWorkItem[];
+}
+
+export interface BoardPostInput {
+  readonly summary: string;
+  readonly detail?: string;
+  readonly assign?: readonly string[];
+  readonly workItemId?: string;
+  readonly replyTo?: number;
+  readonly refs?: readonly string[];
+}
+
+export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "refs"> {
+  readonly sequence: number;
+  readonly author: string;
+  readonly createdAt: number;
+  readonly assign: readonly string[];
+  readonly refs: readonly string[];
+  readonly detailRef?: string;
+}
+
+export interface BoardQuery {
+  readonly before?: number;
+  readonly limit?: number;
+  readonly workItemId?: string;
+}
+
+export interface BoardDelivery {
+  readonly post: BoardPost;
+  readonly detail?: string;
+}
+
+export interface TeamExecutionOptions {
+  readonly maxConcurrency?: number;
+  readonly execute: (member: string, deliveries: readonly BoardDelivery[], signal: AbortSignal) => Promise<void>;
+  readonly notifyHost?: (delivery: BoardDelivery) => void;
+  readonly onRetire?: (member: string) => void | Promise<void>;
+}
+
+type BoardListener = (snapshot: TeamSnapshot, post?: BoardPost) => void;
+
+/** An in-memory board for one run. Only explicit assignments schedule agent turns. */
+export class TeamRun {
+  readonly id = randomUUID();
+  private readonly goal: string;
+  private readonly hostMember: string | undefined;
+  private readonly resolveMember: TeamRunOptions["resolveMember"] | undefined;
+  private readonly validatePost: TeamRunOptions["validatePost"] | undefined;
+  private readonly notifyHost: TeamExecutionOptions["notifyHost"] | undefined;
+  private readonly onRetire: TeamExecutionOptions["onRetire"] | undefined;
+  private readonly memberOrder: string[] = [];
+  private readonly memberStates = new Map<string, TeamMemberStatus>();
+  private readonly work = new Map<string, TeamWorkItem>();
+  private readonly listeners = new Set<BoardListener>();
+  private readonly posts: BoardPost[] = [];
+  private readonly details = new Map<string, string>();
+  private readonly turns?: MemberTurnQueue<BoardDelivery>;
+  private status: TeamSnapshot["status"] = "open";
+  private deliveries?: (() => void)[];
+
+  constructor({ goal, members, hostMember, resolveMember, validatePost }: TeamRunOptions, execution?: TeamExecutionOptions) {
+    if (!goal.trim()) throw new Error("A team run requires a goal");
+    if (members.length === 0 || members.some((member) => !member.trim()) || new Set(members).size !== members.length) {
+      throw new Error("A team run requires unique, non-empty member IDs");
+    }
+    if (hostMember !== undefined && !members.includes(hostMember)) {
+      throw new Error(`Host member must be in team members: ${hostMember}`);
+    }
+
+    this.goal = goal;
+    this.hostMember = hostMember;
+    this.resolveMember = resolveMember;
+    this.validatePost = validatePost;
+    this.notifyHost = execution?.notifyHost;
+    this.onRetire = execution?.onRetire;
+    for (const member of members) {
+      this.memberOrder.push(member);
+      this.memberStates.set(member, "waiting");
+    }
+    if (execution) {
+      const managedMembers = hostMember === undefined ? members : members.filter((member) => member !== hostMember);
+      this.turns = new MemberTurnQueue({
+        members: managedMembers,
+        maxConcurrency: execution.maxConcurrency ?? 4,
+        execute: execution.execute,
+        onStateChange: (member, active) => {
+          if (this.status === "closed" || this.memberStates.get(member) === "retired") return;
+          this.memberStates.set(member, active ? "active" : "waiting");
+          this.publish();
+        },
+      });
+    }
+  }
+
+  snapshot(): TeamSnapshot {
+    const memberStates = Object.freeze(Object.fromEntries(this.memberStates));
+    return Object.freeze({
+      id: this.id,
+      goal: this.goal,
+      members: Object.freeze([...this.memberOrder]),
+      ...(this.hostMember !== undefined ? { hostMember: this.hostMember } : {}),
+      memberStates,
+      status: this.status,
+      work: Object.freeze([...this.work.values()]),
+    });
+  }
+
+  memberState(member: string): TeamMemberStatus | undefined {
+    return this.memberStates.get(member);
+  }
+
+  addMember(member: string): void {
+    this.requireOpen();
+    if (!member.trim()) throw new Error("Member ID must not be empty");
+    const existing = this.memberStates.get(member);
+    if (existing === "retired") throw new Error(`Team member is retired: ${member}`);
+    if (existing !== undefined) throw new Error(`Team member already exists: ${member}`);
+
+    this.registerMember(member);
+    this.publish();
+  }
+
+  retireMember(member: string): void {
+    this.requireOpen();
+    if (member === this.hostMember) throw new Error(`Cannot retire host member: ${member}`);
+    const existing = this.memberStates.get(member);
+    if (existing === undefined) throw new Error(`Unknown team member: ${member}`);
+    if (existing === "retired") return;
+
+    this.memberStates.set(member, "retired");
+    this.turns?.retireMember(member);
+    if (this.onRetire) {
+      try {
+        const result = this.onRetire(member);
+        if (result !== undefined) void Promise.resolve(result).catch(() => {});
+      } catch {
+        // Retire cleanup failure must not prevent state transition.
+      }
+    }
+    this.publish();
+  }
+
+  /** Subscribe to future board changes. Read snapshot() for the current board. */
+  subscribe(listener: BoardListener): () => void {
+    if (this.status === "closed") return () => {};
+    const subscription: BoardListener = (snapshot, post) => listener(snapshot, post);
+    this.listeners.add(subscription);
+    return () => { this.listeners.delete(subscription); };
+  }
+
+  addWork({ title, assignee }: TeamWorkBrief): TeamWorkItem {
+    this.requireOpen();
+    if (!title.trim()) throw new Error("A work item requires a title");
+    if (assignee !== undefined) {
+      const state = this.memberStates.get(assignee);
+      if (state === "retired") throw new Error(`Team member is retired: ${assignee}`);
+      if (state === undefined) {
+        if (!this.resolveMember?.(assignee)) throw new Error(`Unknown team member: ${assignee}`);
+        this.registerMember(assignee);
+      }
+    }
+
+    return this.saveWork({ id: randomUUID(), title, ...(assignee !== undefined ? { assignee } : {}), status: "pending" });
+  }
+
+  updateWork(id: string, state: TeamWorkState): TeamWorkItem {
+    this.requireOpen();
+    const item = this.work.get(id);
+    if (!item) throw new Error(`Unknown work item: ${id}`);
+    const { title, assignee } = item;
+    const identity = { id, title, ...(assignee !== undefined ? { assignee } : {}) };
+    switch (state.status) {
+      case "blocked":
+        if (!state.reason.trim()) throw new Error("Blocked work requires a reason");
+        return this.saveWork({ ...identity, status: state.status, reason: state.reason });
+      case "completed":
+        if (!state.resultRef.trim()) throw new Error("Completed work requires a result reference");
+        return this.saveWork({ ...identity, status: state.status, resultRef: state.resultRef });
+      case "pending":
+      case "active":
+        return this.saveWork({ ...identity, status: state.status });
+      default:
+        throw new Error("Unknown work status");
+    }
+  }
+
+  /** The host binds author to the calling member; author is not tool input. */
+  post(author: string, input: BoardPostInput): BoardPost {
+    this.requireOpen();
+    const authorState = this.memberStates.get(author);
+    if (authorState === undefined) throw new Error(`Unknown team member: ${author}`);
+    if (authorState === "retired") throw new Error(`Team member is retired: ${author}`);
+
+    const { summary, detail, workItemId, replyTo } = input;
+    if (typeof summary !== "string" || !summary.trim() || summary.length > 500) throw new Error("A board summary must contain 1–500 characters");
+    if (detail !== undefined && (typeof detail !== "string" || detail.length > 4_000)) throw new Error("Board detail must be text of at most 4000 characters");
+    if (input.assign !== undefined && !Array.isArray(input.assign)) throw new Error("Board assign must be an array");
+    if (input.refs !== undefined && !Array.isArray(input.refs)) throw new Error("Board refs must be an array");
+
+    const assign = [...new Set(input.assign ?? [])];
+    const refs = [...(input.refs ?? [])];
+    if (refs.length > 8 || refs.some((ref) => typeof ref !== "string" || !ref.trim() || ref.length > 250)) throw new Error("Invalid evidence references");
+
+    const resolvedNew: string[] = [];
+    for (const member of assign) {
+      const state = this.memberStates.get(member);
+      if (state === "retired") throw new Error(`Team member is retired: ${member}`);
+      if (state === undefined) {
+        if (!member.trim() || !this.resolveMember?.(member)) throw new Error(`Unknown team member: ${member}`);
+        resolvedNew.push(member);
+      }
+    }
+    if (workItemId !== undefined && !this.work.has(workItemId)) throw new Error(`Unknown work item: ${workItemId}`);
+    if (replyTo !== undefined && (!Number.isSafeInteger(replyTo) || replyTo < 1 || replyTo > this.posts.length)) {
+      throw new Error(`Unknown reply sequence: ${replyTo}`);
+    }
+    if (this.posts.length === 500) throw new Error("The team board is full");
+
+    this.validatePost?.({ author, assign });
+
+    for (const member of resolvedNew) this.registerMember(member);
+
+    const detailRef = detail === undefined ? undefined : randomUUID();
+    const post: BoardPost = Object.freeze({
+      sequence: this.posts.length + 1, author, createdAt: Date.now(), summary,
+      assign: Object.freeze(assign), refs: Object.freeze(refs),
+      ...(workItemId !== undefined ? { workItemId } : {}),
+      ...(replyTo !== undefined ? { replyTo } : {}),
+      ...(detailRef !== undefined ? { detailRef } : {}),
+    });
+    const append = () => {
+      if (detailRef !== undefined && detail !== undefined) this.details.set(detailRef, detail);
+      this.posts.push(post);
+    };
+    const delivery = Object.freeze({ post, ...(detail !== undefined ? { detail } : {}) });
+    const managedAssign = this.hostMember === undefined ? assign : assign.filter((member) => member !== this.hostMember);
+    const shouldNotifyHost = this.hostMember !== undefined && assign.includes(this.hostMember);
+
+    if (this.turns && managedAssign.length > 0) {
+      try {
+        this.turns.enqueue(managedAssign, delivery, append, () => this.publish(post));
+      } catch (error) {
+        this.rollbackMembers(resolvedNew);
+        throw error;
+      }
+    } else {
+      append();
+      this.publish(post);
+    }
+
+    if (shouldNotifyHost && this.notifyHost) {
+      try {
+        this.notifyHost(delivery);
+      } catch {
+        // Host notification failure must not prevent returning the committed post.
+      }
+    }
+    return post;
+  }
+
+  /** Read newest first. Reuse the last sequence as the next page's exclusive cursor. */
+  listPosts({ before, limit = 20, workItemId }: BoardQuery = {}): readonly BoardPost[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error("Board page size must be between 1 and 50");
+    if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new Error("Invalid board cursor");
+
+    const page: BoardPost[] = [];
+    for (let index = Math.min(this.posts.length, before === undefined ? this.posts.length : before - 1) - 1; index >= 0; index--) {
+      const post = this.posts[index]!;
+      if (workItemId === undefined || post.workItemId === workItemId) page.push(post);
+      if (page.length === limit) break;
+    }
+    return page;
+  }
+
+  readDetail(ref: string): string | undefined {
+    return this.details.get(ref);
+  }
+
+  close(): void {
+    if (this.status === "closed") return;
+
+    this.status = "closed";
+    this.turns?.close();
+    this.publish();
+    this.listeners.clear();
+  }
+
+  private registerMember(member: string): void {
+    this.memberOrder.push(member);
+    this.memberStates.set(member, "waiting");
+    if (member !== this.hostMember) this.turns?.addMember(member);
+  }
+
+  private rollbackMembers(members: readonly string[]): void {
+    if (members.length === 0) return;
+    const toRemove = new Set(members);
+    for (let i = this.memberOrder.length - 1; i >= 0; i--) {
+      if (toRemove.has(this.memberOrder[i]!)) this.memberOrder.splice(i, 1);
+    }
+    for (const member of members) {
+      this.memberStates.delete(member);
+      if (member !== this.hostMember) this.turns?.removeMember(member);
+    }
+  }
+
+  private requireOpen(): void {
+    if (this.status === "closed") throw new Error("The team run is closed");
+  }
+
+  private saveWork(item: TeamWorkItem): TeamWorkItem {
+    Object.freeze(item);
+    this.work.set(item.id, item);
+    this.publish();
+    return item;
+  }
+
+  private publish(post?: BoardPost): void {
+    if (this.listeners.size === 0) return;
+    const snapshot = this.snapshot();
+    const listeners = [...this.listeners];
+    const deliver = () => {
+      for (const listener of listeners) {
+        try {
+          const result = listener(snapshot, post);
+          if (result !== undefined) void Promise.resolve(result).catch(() => {});
+        } catch {
+          // A failing observer must not prevent other observers from seeing the change.
+        }
+      }
+    };
+
+    if (this.deliveries) {
+      this.deliveries.push(deliver);
+      return;
+    }
+
+    // Finish notifying all subscribers before delivering a nested mutation.
+    const deliveries = [deliver];
+    this.deliveries = deliveries;
+    try {
+      for (const pending of deliveries) pending();
+    } finally {
+      delete this.deliveries;
+    }
+  }
+}

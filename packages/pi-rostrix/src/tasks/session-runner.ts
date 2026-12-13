@@ -65,10 +65,21 @@ export interface SubagentSessionOptions {
 export interface SubagentTaskResult {
   readonly status: "completed" | "failed" | "aborted";
   readonly result?: string | undefined;
+  /** Whether the last assistant message_end contained non-blank text, independent of result fallback and status. */
+  readonly hasFinalAssistantText?: boolean | undefined;
   readonly error?: string | undefined;
   readonly usage: SubagentUsage;
   readonly turns: number;
   readonly durationMs: number;
+}
+
+export interface RetainedMemberSession {
+  /** Run one SDK prompt. Observe model output and stop reasons through onEvent. */
+  prompt(text: string): Promise<void>;
+  /** Request cancellation of the active prompt without closing the session. */
+  abort(): Promise<void>;
+  /** Abort and drain any active prompt, then shut down and dispose the session. */
+  close(): Promise<void>;
 }
 
 type SubagentSession = Pick<AgentSession, "bindExtensions" | "subscribe" | "prompt" | "abort" | "dispose"> & {
@@ -165,12 +176,310 @@ export class InProcessSubagentRunner {
     this.createSession = createSession;
   }
 
+  /** Open an in-memory session. The caller must close it, even after signal cancellation. */
+  async openMemberSession(): Promise<RetainedMemberSession> {
+    const { signal, onEvent } = this._options;
+    signal?.throwIfAborted();
+
+    const { session } = await this.createConfiguredSession();
+    let unsubscribe: (() => void) | undefined;
+    let stopError: string | undefined;
+    try {
+      signal?.throwIfAborted();
+      await this.bindSession(session);
+      signal?.throwIfAborted();
+      unsubscribe = session.subscribe((event) => {
+        if (event.type === "message_end" && event.message.role === "assistant") {
+          const { stopReason, errorMessage } = event.message;
+          stopError = stopReason === "error" || stopReason === "aborted"
+            ? errorMessage?.trim() || `Member turn ${stopReason}`
+            : undefined;
+        }
+        onEvent?.(event);
+      });
+    } catch (error) {
+      await disposeSession(session);
+      throw error;
+    }
+
+    let active: Promise<void> | undefined;
+    let aborting: Promise<void> | undefined;
+    let closing: Promise<void> | undefined;
+    const abort = (): Promise<void> => {
+      if (!active) return Promise.resolve();
+      return aborting ??= Promise.resolve().then(() => session.abort());
+    };
+    const onAbort = () => { void abort().catch(() => {}); };
+
+    return {
+      async prompt(text) {
+        if (closing) throw new Error("Member session is closed");
+        if (active) throw new Error("Member prompt already in progress");
+        signal?.throwIfAborted();
+
+        stopError = undefined;
+        const checkCancellation = () => {
+          if (closing) throw new Error("Member session is closed");
+          signal?.throwIfAborted();
+          if (aborting) throw new Error("Member prompt was aborted");
+        };
+        active = Promise.resolve().then(() => {
+          checkCancellation();
+          // SDK abort can return while prompt preflight is still awaiting hooks.
+          return session.prompt(text, { expandPromptTemplates: false, preflightResult: checkCancellation });
+        });
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          await active;
+          if (stopError !== undefined) throw new Error(stopError);
+          // Cancellation can stop settlement after the last successful assistant message.
+          checkCancellation();
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+          await aborting?.catch(() => {});
+          aborting = undefined;
+          active = undefined;
+        }
+      },
+      abort,
+      close() {
+        return closing ??= Promise.resolve().then(async () => {
+          try {
+            await abort();
+          } finally {
+            await active?.catch(() => {});
+            try {
+              unsubscribe?.();
+            } finally {
+              await disposeSession(session);
+            }
+          }
+        });
+      },
+    };
+  }
+
+  private async createConfiguredSession(): ReturnType<SessionFactory> {
+    const cwd = this._options.cwd ?? (this._options.parentSession ? (this._options.parentSession as any)._cwd : process.cwd());
+    const agentDir = resolve((this._options.parentSession as any)?._agentDir ?? getAgentDir());
+
+    // Use in-memory session manager so no session JSONL files pollute the disk
+    const inMemorySessionManager = SessionManager.inMemory();
+
+    const thinkingLevel = this._options.thinkingLevel;
+    const modelStr = this._options.model ?? this._agent.model?.preferred;
+
+    let requestedModel: { providerId: string; modelId: string } | undefined;
+    if (modelStr !== undefined) {
+      const slashIdx = modelStr.indexOf("/");
+      if (slashIdx <= 0 || slashIdx === modelStr.length - 1) {
+        throw new Error(`Invalid requested model: ${modelStr}; expected provider/model`);
+      }
+      requestedModel = {
+        providerId: modelStr.slice(0, slashIdx),
+        modelId: modelStr.slice(slashIdx + 1),
+      };
+    }
+
+    const mcpServerEntries = Object.entries(this._agent.mcpServers);
+    const hasMcpServers = mcpServerEntries.length > 0;
+
+    const extensionFactories: ExtensionFactory[] = [...(this._options.extensionFactories ?? [])];
+    if (hasMcpServers) {
+      extensionFactories.push(createCodemodeExtension(), createToolSearchExtension());
+      extensionFactories.push(createMcpExtension({
+        // Only this agent's registered servers belong to the child.
+        loadConfig: () => ({ servers: [], errors: [] }),
+      }));
+    }
+
+    extensionFactories.push((childPi: ExtensionAPI) => {
+      if (hasMcpServers) {
+        for (const [name, config] of mcpServerEntries) {
+          childPi.registerMcpServer(name, config as any);
+        }
+      }
+
+      childPi.on("tool_call", async (event) => {
+        if (!isAgentToolAllowed(event.toolName, this._agent)) {
+          return { block: true, reason: `Tool ${event.toolName} is not allowed for agent ${this._agent.id}` };
+        }
+      });
+
+      childPi.on("before_agent_start", async () => {
+        const allTools = childPi.getAllTools().map((t) => t.name);
+        const targetTools = allTools.filter((toolName) =>
+          isAgentToolAllowed(toolName, this._agent),
+        );
+        childPi.setActiveTools(targetTools);
+      });
+    });
+
+    const additionalExtensionPaths = await resolveInheritedExtensionPaths({
+      cwd,
+      agentDir,
+      agent: this._agent,
+      additionalExtensionPaths: this._options.additionalExtensionPaths,
+      excludeExtensionPaths: this._options.excludeExtensionPaths,
+    });
+    const additionalSkillPaths = await resolveInheritedSkillPaths({
+      cwd,
+      agentDir,
+      agent: this._agent,
+    });
+    const additionalPromptTemplatePaths = await resolveInheritedPromptTemplatePaths({
+      cwd,
+      agentDir,
+      agent: this._agent,
+    });
+    const resolvedContextFiles = resolveContextFiles({
+      cwd,
+      agentDir,
+      contextFiles: this._agent.contextFiles,
+    });
+    const resolvedSystemPrompt = resolveSubagentSystemPrompt({
+      cwd,
+      agentDir,
+      agent: this._agent,
+    });
+    const resolvedAppendSystemPrompt = resolveSubagentAppendSystemPrompt({
+      cwd,
+      agentDir,
+      agent: this._agent,
+    });
+
+    const excludedSkillPaths = (this._agent.skills?.exclude ?? []).map((target) => canonicalizePath(cwd, target));
+    const hasSkillFilter =
+      excludedSkillPaths.length > 0 ||
+      this._agent.allowedSkills !== undefined ||
+      (this._agent.skillAllowConstraints?.length ?? 0) > 0 ||
+      this._agent.deniedSkills.length > 0;
+
+    const excludedPromptPaths = (this._agent.promptTemplates?.exclude ?? []).map((target) => canonicalizePath(cwd, target));
+    const hasPromptFilter =
+      excludedPromptPaths.length > 0 ||
+      this._agent.promptTemplates?.allow !== undefined ||
+      (this._agent.promptTemplates?.allowConstraints?.length ?? 0) > 0 ||
+      (this._agent.promptTemplates?.deny.length ?? 0) > 0;
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories,
+      ...(additionalExtensionPaths.length > 0 ? { additionalExtensionPaths } : {}),
+      ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
+      ...(additionalPromptTemplatePaths.length > 0 ? { additionalPromptTemplatePaths } : {}),
+      // Keep ambient resources isolated; only resolved inherited/explicit resources load above.
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      ...(resolvedContextFiles !== undefined ? { agentsFilesOverride: () => ({ agentsFiles: resolvedContextFiles }) } : {}),
+      ...(hasSkillFilter
+        ? {
+            skillsOverride: (base) => ({
+              ...base,
+              skills: base.skills.filter((skill) => {
+                const canonicalFile = canonicalizePath(cwd, skill.filePath);
+                const canonicalBase = canonicalizePath(cwd, skill.baseDir);
+                if (isExcludedPath(canonicalFile, excludedSkillPaths) || isExcludedPath(canonicalBase, excludedSkillPaths)) {
+                  return false;
+                }
+                return isAgentSkillAllowed(skill.name, this._agent);
+              }),
+            }),
+          }
+        : {}),
+      ...(hasPromptFilter
+        ? {
+            promptsOverride: (base) => ({
+              ...base,
+              prompts: base.prompts.filter((prompt) => {
+                const canonicalFile = canonicalizePath(cwd, prompt.filePath);
+                if (isExcludedPath(canonicalFile, excludedPromptPaths)) {
+                  return false;
+                }
+                return isAgentPromptTemplateAllowed(prompt.name, this._agent);
+              }),
+            }),
+          }
+        : {}),
+      systemPromptOverride: () => resolvedSystemPrompt,
+      appendSystemPrompt: [],
+      appendSystemPromptOverride: () => resolvedAppendSystemPrompt,
+    });
+    await resourceLoader.reload();
+
+    const extRuntime = resourceLoader.getExtensions().runtime;
+    const hasPendingProviders =
+      extRuntime.pendingProviderRegistrations.length > 0 ||
+      extRuntime.pendingNativeProviderRegistrations.length > 0 ||
+      extRuntime.pendingVirtualModelRegistrations.length > 0;
+    const isolateModelRuntime = additionalExtensionPaths.length > 0 || hasPendingProviders;
+
+    // Child extensions with their own provider lifecycles must not overwrite or close the parent's ModelRuntime.
+    let modelRuntime = isolateModelRuntime
+      ? undefined
+      : (this._options.modelRuntime ?? this._options.parentSession?.modelRuntime);
+
+    if (requestedModel !== undefined || hasPendingProviders) {
+      modelRuntime ??= await ModelRuntime.create({
+        authPath: join(agentDir, "auth.json"),
+        modelsPath: join(agentDir, "models.json"),
+      });
+    }
+
+    if (modelRuntime && hasPendingProviders) {
+      applyPendingExtensionProviders(extRuntime, modelRuntime);
+      await modelRuntime.refresh({ allowNetwork: false });
+    }
+
+    let resolvedModelInstance: ReturnType<ModelRuntime["getModel"]>;
+    if (requestedModel !== undefined) {
+      resolvedModelInstance =
+        modelRuntime!.getModel(requestedModel.providerId, requestedModel.modelId) ??
+        modelRuntime!.getPhysicalModel(requestedModel.providerId, requestedModel.modelId);
+      if (!resolvedModelInstance) {
+        throw new Error(`Unknown requested model: ${modelStr}`);
+      }
+    }
+
+    return this.createSession({
+      cwd,
+      agentDir,
+      sessionManager: inMemorySessionManager,
+      resourceLoader,
+      ...(modelRuntime ? { modelRuntime } : {}),
+      ...(resolvedModelInstance ? { model: resolvedModelInstance } : {}),
+      ...(this._options.customTools ? { customTools: this._options.customTools } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    });
+  }
+
+  private async bindSession(session: SubagentSession): Promise<void> {
+    const onNotice = this._options.onNotice;
+    await session.bindExtensions({
+      mode: "json",
+      ...(onNotice
+        ? {
+            uiContext: createSubagentUIContext(onNotice),
+            onError: (err) => {
+              const text = err.error?.trim();
+              if (text) onNotice({ level: "error", text: `${err.event}: ${text}` });
+            },
+          }
+        : {}),
+    });
+  }
+
   async run(taskPrompt: string): Promise<SubagentTaskResult> {
     const startedAt = Date.now();
     if (this._options.signal?.aborted) {
       return {
         status: "aborted",
         error: String(this._options.signal.reason ?? "Aborted"),
+        hasFinalAssistantText: false,
         usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, cost: 0 },
         turns: 0,
         durationMs: Date.now() - startedAt,
@@ -272,225 +581,20 @@ export class InProcessSubagentRunner {
       this._options.onUsage?.(next);
     };
     let latestAssistantText = "";
+    let hasFinalAssistantText = false;
     let lastAssistantError: string | undefined;
-
-    const cwd = this._options.cwd ?? (this._options.parentSession ? (this._options.parentSession as any)._cwd : process.cwd());
-    const agentDir = resolve((this._options.parentSession as any)?._agentDir ?? getAgentDir());
-
-    // Use in-memory session manager so no session JSONL files pollute the disk
-    const inMemorySessionManager = SessionManager.inMemory();
 
     let sessionResult: { session: SubagentSession } | undefined;
     try {
-      const thinkingLevel = this._options.thinkingLevel;
-      const modelStr = this._options.model ?? this._agent.model?.preferred;
-
-      let requestedModel: { providerId: string; modelId: string } | undefined;
-      if (modelStr !== undefined) {
-        const slashIdx = modelStr.indexOf("/");
-        if (slashIdx <= 0 || slashIdx === modelStr.length - 1) {
-          throw new Error(`Invalid requested model: ${modelStr}; expected provider/model`);
-        }
-        requestedModel = {
-          providerId: modelStr.slice(0, slashIdx),
-          modelId: modelStr.slice(slashIdx + 1),
-        };
-      }
-
-      const mcpServerEntries = Object.entries(this._agent.mcpServers);
-      const hasMcpServers = mcpServerEntries.length > 0;
-
-      const extensionFactories: ExtensionFactory[] = [...(this._options.extensionFactories ?? [])];
-      if (hasMcpServers) {
-        extensionFactories.push(createCodemodeExtension(), createToolSearchExtension());
-        extensionFactories.push(createMcpExtension({
-          // Only this agent's registered servers belong to the child.
-          loadConfig: () => ({ servers: [], errors: [] }),
-        }));
-      }
-
-      extensionFactories.push((childPi: ExtensionAPI) => {
-        if (hasMcpServers) {
-          for (const [name, config] of mcpServerEntries) {
-            childPi.registerMcpServer(name, config as any);
-          }
-        }
-
-        childPi.on("tool_call", async (event) => {
-          if (!isAgentToolAllowed(event.toolName, this._agent)) {
-            return { block: true, reason: `Tool ${event.toolName} is not allowed for agent ${this._agent.id}` };
-          }
-        });
-
-        childPi.on("before_agent_start", async () => {
-          const allTools = childPi.getAllTools().map((t) => t.name);
-          const targetTools = allTools.filter((toolName) =>
-            isAgentToolAllowed(toolName, this._agent),
-          );
-          childPi.setActiveTools(targetTools);
-        });
-      });
-
-      const additionalExtensionPaths = await resolveInheritedExtensionPaths({
-        cwd,
-        agentDir,
-        agent: this._agent,
-        additionalExtensionPaths: this._options.additionalExtensionPaths,
-        excludeExtensionPaths: this._options.excludeExtensionPaths,
-      });
-      const additionalSkillPaths = await resolveInheritedSkillPaths({
-        cwd,
-        agentDir,
-        agent: this._agent,
-      });
-      const additionalPromptTemplatePaths = await resolveInheritedPromptTemplatePaths({
-        cwd,
-        agentDir,
-        agent: this._agent,
-      });
-      const resolvedContextFiles = resolveContextFiles({
-        cwd,
-        agentDir,
-        contextFiles: this._agent.contextFiles,
-      });
-      const resolvedSystemPrompt = resolveSubagentSystemPrompt({
-        cwd,
-        agentDir,
-        agent: this._agent,
-      });
-      const resolvedAppendSystemPrompt = resolveSubagentAppendSystemPrompt({
-        cwd,
-        agentDir,
-        agent: this._agent,
-      });
-
-      const excludedSkillPaths = (this._agent.skills?.exclude ?? []).map((target) => canonicalizePath(cwd, target));
-      const hasSkillFilter =
-        excludedSkillPaths.length > 0 ||
-        this._agent.allowedSkills !== undefined ||
-        (this._agent.skillAllowConstraints?.length ?? 0) > 0 ||
-        this._agent.deniedSkills.length > 0;
-
-      const excludedPromptPaths = (this._agent.promptTemplates?.exclude ?? []).map((target) => canonicalizePath(cwd, target));
-      const hasPromptFilter =
-        excludedPromptPaths.length > 0 ||
-        this._agent.promptTemplates?.allow !== undefined ||
-        (this._agent.promptTemplates?.allowConstraints?.length ?? 0) > 0 ||
-        (this._agent.promptTemplates?.deny.length ?? 0) > 0;
-
-      const resourceLoader = new DefaultResourceLoader({
-        cwd,
-        agentDir,
-        extensionFactories,
-        ...(additionalExtensionPaths.length > 0 ? { additionalExtensionPaths } : {}),
-        ...(additionalSkillPaths.length > 0 ? { additionalSkillPaths } : {}),
-        ...(additionalPromptTemplatePaths.length > 0 ? { additionalPromptTemplatePaths } : {}),
-        // Keep ambient resources isolated; only resolved inherited/explicit resources load above.
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
-        ...(resolvedContextFiles !== undefined ? { agentsFilesOverride: () => ({ agentsFiles: resolvedContextFiles }) } : {}),
-        ...(hasSkillFilter
-          ? {
-              skillsOverride: (base) => ({
-                ...base,
-                skills: base.skills.filter((skill) => {
-                  const canonicalFile = canonicalizePath(cwd, skill.filePath);
-                  const canonicalBase = canonicalizePath(cwd, skill.baseDir);
-                  if (isExcludedPath(canonicalFile, excludedSkillPaths) || isExcludedPath(canonicalBase, excludedSkillPaths)) {
-                    return false;
-                  }
-                  return isAgentSkillAllowed(skill.name, this._agent);
-                }),
-              }),
-            }
-          : {}),
-        ...(hasPromptFilter
-          ? {
-              promptsOverride: (base) => ({
-                ...base,
-                prompts: base.prompts.filter((prompt) => {
-                  const canonicalFile = canonicalizePath(cwd, prompt.filePath);
-                  if (isExcludedPath(canonicalFile, excludedPromptPaths)) {
-                    return false;
-                  }
-                  return isAgentPromptTemplateAllowed(prompt.name, this._agent);
-                }),
-              }),
-            }
-          : {}),
-        systemPromptOverride: () => resolvedSystemPrompt,
-        appendSystemPrompt: [],
-        appendSystemPromptOverride: () => resolvedAppendSystemPrompt,
-      });
-      await resourceLoader.reload();
-
-      const extRuntime = resourceLoader.getExtensions().runtime;
-      const hasPendingProviders =
-        extRuntime.pendingProviderRegistrations.length > 0 ||
-        extRuntime.pendingNativeProviderRegistrations.length > 0 ||
-        extRuntime.pendingVirtualModelRegistrations.length > 0;
-      const isolateModelRuntime = additionalExtensionPaths.length > 0 || hasPendingProviders;
-
-      // Child extensions with their own provider lifecycles must not overwrite or close the parent's ModelRuntime.
-      let modelRuntime = isolateModelRuntime
-        ? undefined
-        : (this._options.modelRuntime ?? this._options.parentSession?.modelRuntime);
-
-      if (requestedModel !== undefined || hasPendingProviders) {
-        modelRuntime ??= await ModelRuntime.create({
-          authPath: join(agentDir, "auth.json"),
-          modelsPath: join(agentDir, "models.json"),
-        });
-      }
-
-      if (modelRuntime && hasPendingProviders) {
-        applyPendingExtensionProviders(extRuntime, modelRuntime);
-        await modelRuntime.refresh({ allowNetwork: false });
-      }
-
-      let resolvedModelInstance: ReturnType<ModelRuntime["getModel"]>;
-      if (requestedModel !== undefined) {
-        resolvedModelInstance =
-          modelRuntime!.getModel(requestedModel.providerId, requestedModel.modelId) ??
-          modelRuntime!.getPhysicalModel(requestedModel.providerId, requestedModel.modelId);
-        if (!resolvedModelInstance) {
-          throw new Error(`Unknown requested model: ${modelStr}`);
-        }
-      }
-
-      sessionResult = await this.createSession({
-        cwd,
-        agentDir,
-        sessionManager: inMemorySessionManager,
-        resourceLoader,
-        ...(modelRuntime ? { modelRuntime } : {}),
-        ...(resolvedModelInstance ? { model: resolvedModelInstance } : {}),
-        ...(this._options.customTools ? { customTools: this._options.customTools } : {}),
-        ...(thinkingLevel ? { thinkingLevel } : {}),
-      });
-
-      const onNotice = this._options.onNotice;
-      await sessionResult.session.bindExtensions({
-        mode: "json",
-        ...(onNotice
-          ? {
-              uiContext: createSubagentUIContext(onNotice),
-              onError: (err) => {
-                const text = err.error?.trim();
-                if (text) onNotice({ level: "error", text: `${err.event}: ${text}` });
-              },
-            }
-          : {}),
-      });
+      sessionResult = await this.createConfiguredSession();
+      await this.bindSession(sessionResult.session);
     } catch (createErr) {
       if (sessionResult) await disposeSession(sessionResult.session);
       if (this._options.signal?.aborted) {
         return {
           status: "aborted",
           error: this._options.signal.reason instanceof Error ? this._options.signal.reason.message : String(this._options.signal.reason ?? "Aborted"),
+          hasFinalAssistantText,
           usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, cost: 0 },
           turns: 0,
           durationMs: Date.now() - startedAt,
@@ -500,6 +604,7 @@ export class InProcessSubagentRunner {
       return {
         status: "failed",
         error: `Failed to create subagent session: ${createErr instanceof Error ? createErr.message : String(createErr)}`,
+        hasFinalAssistantText,
         usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0, cost: 0 },
         turns: 0,
         durationMs: Date.now() - startedAt,
@@ -508,21 +613,14 @@ export class InProcessSubagentRunner {
 
     const { session } = sessionResult;
 
-    // Hook to abort if caller signal fires
+    const { signal } = this._options;
+    let aborting: Promise<void> | undefined;
     const onCallerAbort = () => {
-      try {
-        session.abort();
-      } catch {
-        // Ignored if already idle
-      }
+      aborting = Promise.resolve().then(() => session.abort()).catch(() => {
+        // The caller's cancellation determines the outcome even if SDK abort fails.
+      });
     };
-
-    if (this._options.signal) {
-      this._options.signal.addEventListener("abort", onCallerAbort, { once: true });
-      if (this._options.signal.aborted) {
-        onCallerAbort();
-      }
-    }
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
 
     // Subscribe to session events
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
@@ -615,13 +713,12 @@ export class InProcessSubagentRunner {
           } else {
             lastAssistantError = undefined;
           }
-          if (Array.isArray(msg.content)) {
-            const texts = msg.content
-              .filter((c) => c.type === "text")
-              .map((c) => c.text);
-            if (texts.length > 0) {
-              latestAssistantText = texts.join("\n");
-            }
+          const texts = Array.isArray(msg.content)
+            ? msg.content.filter((c) => c.type === "text").map((c) => c.text)
+            : [];
+          hasFinalAssistantText = texts.some((text) => text.trim().length > 0);
+          if (texts.length > 0) {
+            latestAssistantText = texts.join("\n");
           }
         }
       }
@@ -638,13 +735,15 @@ export class InProcessSubagentRunner {
           error: typeof this._options.signal.reason === "string" && this._options.signal.reason.trim()
             ? this._options.signal.reason
             : "Subagent aborted before prompt execution",
+          hasFinalAssistantText,
           usage: collectUsage(),
           turns,
           durationMs: Date.now() - startedAt,
         };
       }
 
-      await session.prompt(taskPrompt);
+      // SDK abort can return while preflight hooks are still running.
+      await session.prompt(taskPrompt, { preflightResult: () => signal?.throwIfAborted() });
 
       const usage = collectUsage();
 
@@ -655,6 +754,7 @@ export class InProcessSubagentRunner {
             ? this._options.signal.reason
             : undefined),
           result: latestAssistantText || undefined,
+          hasFinalAssistantText,
           usage,
           turns,
           durationMs: Date.now() - startedAt,
@@ -666,6 +766,7 @@ export class InProcessSubagentRunner {
           status: "failed",
           error: lastAssistantError,
           result: latestAssistantText || undefined,
+          hasFinalAssistantText,
           usage,
           turns,
           durationMs: Date.now() - startedAt,
@@ -675,6 +776,7 @@ export class InProcessSubagentRunner {
       return {
         status: "completed",
         result: latestAssistantText,
+        hasFinalAssistantText,
         usage,
         turns,
         durationMs: Date.now() - startedAt,
@@ -687,6 +789,7 @@ export class InProcessSubagentRunner {
           status: "aborted",
           error: this._options.signal.reason instanceof Error ? this._options.signal.reason.message : String(this._options.signal.reason ?? "Aborted"),
           result: latestAssistantText || undefined,
+          hasFinalAssistantText,
           usage,
           turns,
           durationMs: Date.now() - startedAt,
@@ -697,14 +800,14 @@ export class InProcessSubagentRunner {
         status: "failed",
         error: error instanceof Error ? error.message : String(error),
         result: latestAssistantText || undefined,
+        hasFinalAssistantText,
         usage,
         turns,
         durationMs: Date.now() - startedAt,
       };
     } finally {
-      if (this._options.signal) {
-        this._options.signal.removeEventListener("abort", onCallerAbort);
-      }
+      signal?.removeEventListener("abort", onCallerAbort);
+      await aborting;
       unsubscribe();
       await disposeSession(session);
     }

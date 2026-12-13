@@ -9,6 +9,8 @@ export * from "./tasks/session-runner.ts";
 export * from "./tasks/types.ts";
 export * from "./tasks/controller.ts";
 export * from "./tasks/monitor.ts";
+export * from "./teams/team-run.ts";
+export * from "./teams/workflow-engine.ts";
 export * from "./notifications/queue.ts";
 export * from "./notifications/parent-notifier.ts";
 export * from "./tools/index.ts";

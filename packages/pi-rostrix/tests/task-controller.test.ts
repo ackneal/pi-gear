@@ -255,6 +255,38 @@ test("TaskController wait resolves on revision update or settle", async (t) => {
   assert.ok(waited.revision > 1);
 });
 
+test("revision-only progress wakes observers without refreshing runner activity", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100 });
+  const registry = registryFixture(t);
+  const task = registry.spawn({ agent: createMockProfile(), task: "Wait for external progress" });
+  const { revision, lastActivityAt } = task;
+  const keepAlive = setTimeout(() => {}, 1_000);
+  t.after(() => clearTimeout(keepAlive));
+  const waiting = registry.wait(task.id, { afterRevision: revision, settleMs: 0 });
+
+  t.mock.timers.setTime(200);
+  assert.equal(registry.notifyRevision(task.id), true);
+  let settled = false;
+  const settling = registry.wait(task.id, { afterRevision: revision, settleMs: 10 }).then((record) => {
+    settled = true;
+    return record;
+  });
+  await Promise.resolve();
+  assert.equal(settled, false, "settling must use the revision time, not the older activity time");
+
+  const updated = await waiting;
+  assert.equal(await settling, updated);
+  assert.equal(updated.status, "running");
+  assert.equal(updated.revision, revision + 1);
+  assert.equal(updated.lastActivityAt, lastActivityAt);
+  assert.deepEqual(updated.activities, []);
+
+  await registry.cancel(task.id);
+  const settledRevision = task.revision;
+  assert.equal(registry.notifyRevision(task.id), false);
+  assert.equal(task.revision, settledRevision);
+});
+
 test("TaskController bounds settled history without evicting running tasks", async (t) => {
   for (const row of [
     { name: "default limit", limit: undefined, expected: 100, status: "completed" },
@@ -307,14 +339,17 @@ test("TaskController bounds settled history without evicting running tasks", asy
 });
 
 test("TaskController bounds history when runners throw", async (t) => {
-  for (const synchronous of [true, false]) {
-    await t.test(synchronous ? "synchronous throw" : "async rejection", async (t) => {
+  for (const stage of ["wrap factory", "runner throw", "runner rejection"] as const) {
+    await t.test(stage, async (t) => {
+      const diagnostic = stage === "wrap factory" ? " \t\n" : `Failure at ${stage}`;
+      const error = new Error(diagnostic);
       const registry = new TaskController({
         maxRetainedTasks: 1,
         createRunner: () => ({
           run: () => {
-            if (synchronous) throw new Error("Runner failed synchronously");
-            return Promise.reject(new Error("Runner rejected asynchronously"));
+            assert.notEqual(stage, "wrap factory", "a throwing wrapper must not run the base runner");
+            if (stage === "runner throw") throw error;
+            return Promise.reject(error);
           },
         }),
       });
@@ -322,10 +357,14 @@ test("TaskController bounds history when runners throw", async (t) => {
       const records = [];
 
       for (let i = 0; i < 4; i++) {
-        const task = registry.spawn({ agent: createMockProfile(), task: "Fail" });
+        const task = registry.spawn({
+          agent: createMockProfile(), task: "Fail",
+          ...(stage === "wrap factory" ? { wrapRunner: () => { throw error; } } : {}),
+        });
         const settled = await registry.wait(task.id);
         assert.equal(settled.status, "failed");
-        assert.equal(settled.error, synchronous ? "Runner failed synchronously" : "Runner rejected asynchronously");
+        assert.equal(settled.error, diagnostic);
+        assert.ok(settled.finishedAt !== undefined);
         records.push(task);
       }
 

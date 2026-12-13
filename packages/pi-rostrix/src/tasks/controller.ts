@@ -16,11 +16,13 @@ function toTaskUsage(usage: SubagentUsage): TaskUsage {
   };
 }
 
+type CreateRunner = (options: SubagentSessionOptions) => Pick<InProcessSubagentRunner, "run">;
+
 export interface TaskControllerOptions {
   readonly maxGlobalConcurrent?: number | undefined;
   /** Maximum settled records retained after runner cleanup. Defaults to 100. */
   readonly maxRetainedTasks?: number | undefined;
-  readonly createRunner?: (options: SubagentSessionOptions) => Pick<InProcessSubagentRunner, "run">;
+  readonly createRunner?: CreateRunner;
 }
 
 export interface SpawnTaskOptions {
@@ -39,6 +41,8 @@ export interface SpawnTaskOptions {
   readonly extensionFactories?: SubagentSessionOptions["extensionFactories"];
   readonly additionalExtensionPaths?: SubagentSessionOptions["additionalExtensionPaths"];
   readonly excludeExtensionPaths?: SubagentSessionOptions["excludeExtensionPaths"];
+  /** Wrap execution while retaining this task's lifecycle, monitoring and limits. */
+  readonly wrapRunner?: (options: SubagentSessionOptions, createRunner: CreateRunner) => ReturnType<CreateRunner>;
 }
 
 type TaskListener = (task: TaskRecord) => void;
@@ -53,6 +57,7 @@ export class TaskController {
   private readonly _runnerPromises: Map<string, Promise<void>> = new Map();
   private readonly _abortControllers: Map<string, AbortController> = new Map();
   private readonly _listeners: Map<string, Set<TaskListener>> = new Map();
+  private readonly _revisionTimes = new WeakMap<TaskRecord, number>();
   private readonly _maxGlobalConcurrent: number;
   private readonly _maxRetainedTasks: number;
   private _nextId = 1;
@@ -205,7 +210,7 @@ export class TaskController {
 
     const recorder = new TaskActivityRecorder(taskRecord);
     const createRunner = this.options?.createRunner ?? ((options) => new InProcessSubagentRunner(options));
-    const runner = createRunner({
+    const sessionOptions: SubagentSessionOptions = {
       agent,
       cwd: options.cwd,
       model: options.model,
@@ -226,13 +231,20 @@ export class TaskController {
       onUsage: (usage) => {
         this._updateTask(taskId, { usage: toTaskUsage(usage) });
       },
-    });
-    this._runners.set(taskId, runner);
+    };
+    let run: () => ReturnType<InProcessSubagentRunner["run"]>;
+    try {
+      const runner = options.wrapRunner ? options.wrapRunner(sessionOptions, createRunner) : createRunner(sessionOptions);
+      this._runners.set(taskId, runner);
+      run = () => runner.run(options.task);
+    } catch (error) {
+      run = () => { throw error; };
+    }
 
-    // Register the promise before even a synchronously throwing runner can settle.
+    // Keep factory setup synchronous, but settle either kind of failure through the registered promise.
     const runPromise = Promise.resolve().then(async () => {
       try {
-        const result = await runner.run(options.task);
+        const result = await run();
         if (timeoutTimer) clearTimeout(timeoutTimer);
 
         let finalStatus: TaskStatus = "completed";
@@ -344,8 +356,8 @@ export class TaskController {
     const settleMs = options?.settleMs ?? 1500;
 
     const now = Date.now();
-    const lastActivity = task.lastActivityAt ?? task.startedAt ?? task.createdAt;
-    if (task.revision > targetRev && now - lastActivity >= settleMs) {
+    const lastRevisionAt = this._revisionTimes.get(task) ?? task.createdAt;
+    if (task.revision > targetRev && now - lastRevisionAt >= settleMs) {
       return task;
     }
 
@@ -389,7 +401,7 @@ export class TaskController {
       this._listeners.get(taskId)!.add(listener);
 
       if (task.revision > targetRev) {
-        const remainingSettle = Math.max(0, settleMs - (now - lastActivity));
+        const remainingSettle = Math.max(0, settleMs - (now - lastRevisionAt));
         settleTimer = setTimeout(() => {
           finish(this._tasks.get(taskId) ?? task);
         }, remainingSettle);
@@ -429,15 +441,29 @@ export class TaskController {
     }
   }
 
+  /** Notify observers of progress that does not count as runner activity. */
+  public notifyRevision(taskId: string): boolean {
+    const task = this._tasks.get(taskId);
+    if (!task || task.status !== "running") return false;
+
+    this._publishRevision(task);
+    return true;
+  }
+
   private _updateTask(taskId: string, patch: Partial<TaskRecord>): void {
     const task = this._tasks.get(taskId);
     if (!task) return;
 
     Object.assign(task, patch);
-    task.revision++;
     task.lastActivityAt = Date.now();
+    this._publishRevision(task, task.lastActivityAt);
+  }
 
-    const listeners = this._listeners.get(taskId);
+  private _publishRevision(task: TaskRecord, now = Date.now()): void {
+    task.revision++;
+    this._revisionTimes.set(task, now);
+
+    const listeners = this._listeners.get(task.id);
     if (listeners) {
       for (const listener of [...listeners]) {
         try {
