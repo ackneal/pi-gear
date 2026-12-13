@@ -65,19 +65,25 @@ export interface SubagentServices {
   swarm: SessionSwarm;
 }
 
+const TEAM_ACTIONS = [
+  "status",
+  "start_workflow",
+  "advance",
+  "clear_workflow",
+  "retire",
+  "reset",
+] as const;
+
 const teamParameters = Type.Object({
-  action: Type.Union([
-    Type.Literal("status"),
-    Type.Literal("start_workflow"),
-    Type.Literal("advance"),
-    Type.Literal("clear_workflow"),
-    Type.Literal("retire"),
-    Type.Literal("reset"),
-  ], { description: "Team management action." }),
+  action: Type.String({
+    enum: TEAM_ACTIONS,
+    description: `Action: ${TEAM_ACTIONS.join(" | ")}.`,
+  }),
   workflow: Type.Optional(Type.String({
-    description: `Workflow ID for start_workflow. Available: ${BUILTIN_WORKFLOW_IDS.join(", ")}.`,
+    enum: BUILTIN_WORKFLOW_IDS,
+    description: `Workflow ID for start_workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}.`,
   })),
-  goal: Type.Optional(Type.String({ description: "Goal for start_workflow or reset." })),
+  goal: Type.Optional(Type.String({ description: "Goal for start_workflow (required) or reset (optional)." })),
   stage: Type.Optional(Type.String({ description: "Optional target stage ID for advance (supports jumping forward or looping back)." })),
   members: Type.Optional(Type.Array(Type.String(), { description: "Teammate IDs to retire when action is retire." })),
 }, { additionalProperties: false });
@@ -165,8 +171,8 @@ export function setupSubagents(
     name: "team",
     label: "Manage session team",
     description:
-      `Manage the session's shared team and optional workflow. Teammates are already available without starting a team: assign them directly via team_board_post using <role> or <role>-<slug> (${TEAMMATE_ROLES.join(", ")}). ` +
-      `Use this tool to inspect status, attach/advance/clear a workflow (${BUILTIN_WORKFLOW_IDS.join(", ")}), retire finished teammates, or reset between unrelated tasks.`,
+      `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<role>" | "<role>-<slug>"] }) for roles ${TEAMMATE_ROLES.join(", ")}. ` +
+      `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?).`,
     parameters: teamParameters,
     renderShell: "self",
     renderCall: emptyRenderCall,
@@ -205,6 +211,8 @@ export function setupSubagents(
           const snapshot = await swarm.reset(input.goal);
           return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
         }
+        default:
+          throw new Error(`Unknown team action "${input.action}". Valid actions: ${TEAM_ACTIONS.join(", ")}`);
       }
     },
   });

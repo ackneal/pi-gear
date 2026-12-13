@@ -12,10 +12,10 @@ const TEAM_POLICY =
   "worker (read-write implementation and shell commands), " +
   "reviewer (read-only code inspection and verification). " +
   "All teammates inherit user skills. " +
-  "Assign teammates directly by <role> or <role>-<slug> (for example worker-1, worker-2, researcher) to run them lazily and in parallel; idle teammates sleep without token cost and retain their session when assigned again. " +
+  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<role>\" | \"<role>-<slug>\"] }) (for example worker-1, worker-2, researcher) to run them lazily and in parallel; idle teammates sleep without token cost and retain their session when assigned again. " +
   "State clear ownership, non-overlapping file scopes, and done criteria in public board briefs. " +
   "After assigning work, continue independent work or end your turn; teammates wake you by assigning coordinator. " +
-  "Use the team tool to attach an optional workflow (implement-review, fix-verify, research-synthesis), advance stages, retire finished teammates, or reset between unrelated tasks.";
+  "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, or resetting between unrelated tasks.";
 
 export function setupPromptComposer(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event) => ({

@@ -398,7 +398,7 @@ export class SessionSwarm {
   private buildMemberPrompt(member: string, role: TeammateRole, deliveries: readonly BoardDelivery[]): string {
     const lines = [
       `You are teammate "${member}" (role: ${role}) on the shared team board.`,
-      "Respond by posting your findings, progress, or handoff with team_board_post (assign the next teammate or \"coordinator\" when ready).",
+      "Respond by calling team_board_post({ summary, detail, assign: [\"<next-member>\" | \"coordinator\"] }) when ready.",
     ];
 
     const wf = this.workflow?.snapshot();

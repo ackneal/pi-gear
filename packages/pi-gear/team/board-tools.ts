@@ -27,7 +27,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     list: {
       name: "team_board_list",
       label: "List team board posts",
-      description: "List team board summaries newest first without opening post details.",
+      description: "List team board summaries newest first without opening details. Params: limit? (default 20), cursor? (sequence for older page), workItemId?.",
       parameters: listParameters,
       async execute(_toolCallId, { cursor, ...query }) {
         const posts = getRun().listPosts(cursor === undefined ? query : { ...query, before: cursor });
@@ -37,7 +37,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     read: {
       name: "team_board_read",
       label: "Read team board detail",
-      description: "Read the full detail of a team board post by passing its opaque detailRef in the ref parameter. Does not open evidence references.",
+      description: "Read the full detail of a team board post. Params: ref (required, opaque detailRef from a post or notification). Does not open evidence references.",
       parameters: readParameters,
       async execute(_toolCallId, { ref }) {
         const detail = getRun().readDetail(ref);
@@ -49,7 +49,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     post: {
       name: "team_board_post",
       label: "Post to team board",
-      description: "Publish a team board update. Assign teammates by role (<role> or <role>-<slug>, e.g. worker-1, researcher, reviewer) or coordinator to wake them.",
+      description: "Publish a team board post. Params: summary (required, short title), detail? (full brief or report), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), replyTo? (post sequence), refs? (string[]).",
       parameters: postParameters,
       async execute(_toolCallId, input) {
         const post = getRun().post(member, input);

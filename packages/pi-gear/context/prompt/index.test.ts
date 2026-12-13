@@ -80,7 +80,8 @@ test("team guidance defines coordinator role, teammate permissions, user skills,
   assert.match(prompt, /worker \(read-write implementation and shell commands\)/);
   assert.match(prompt, /reviewer \(read-only code inspection and verification\)/);
   assert.match(prompt, /All teammates inherit user skills/);
-  assert.match(prompt, /<role> or <role>-<slug>/);
+  assert.match(prompt, /team_board_post\(\{ summary, detail\?, assign:/);
+  assert.match(prompt, /start_workflow/);
   assert.match(prompt, /implement-review, fix-verify, research-synthesis/);
   assert.match(prompt, /end your turn; teammates wake you by assigning coordinator/);
 });
