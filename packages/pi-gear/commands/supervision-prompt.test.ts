@@ -21,7 +21,7 @@ test("Gear and Rostrix compose their own prompt contracts through Pi's extension
     assert.ok(runtime);
     assert.equal(runtime.getActiveAgent(), undefined);
 
-    for (const selectedTools of [["worker", "subagent_observe"], ["researcher"], ["reviewer"], ["read"]]) {
+    for (const selectedTools of [["team", "team_board_post"], ["team_board_post"], ["read"]]) {
       const options = normalizeBuildSystemPromptOptions({ cwd: root, customPrompt: "Original role", selectedTools });
       for (const handler of loaded.extensions[0].handlers.get("before_agent_start") ?? []) {
         const result = await handler({
@@ -31,14 +31,16 @@ test("Gear and Rostrix compose their own prompt contracts through Pi's extension
         if (result?.systemPrompt !== undefined) options.forceSystemPrompt = result.systemPrompt;
       }
       const rendered: string = buildSystemPrompt(options);
-      const delegates = selectedTools.some((name) => ["worker", "researcher", "reviewer"].includes(name));
+      const isCoordinator = selectedTools.includes("team");
+      const delegates = selectedTools.some((name) => ["team", "team_board_post"].includes(name));
       assert.ok(rendered.includes("Original role"));
       assert.equal(rendered.match(/<rostrix_supervision>/g)?.length ?? 0, delegates ? 1 : 0);
-      assert.equal(rendered.match(/<pi_gear_context>/g)?.length ?? 0, delegates ? 1 : 0);
-      if (delegates) {
-        assert.match(rendered, /Only enabled, unconsumed events produce rostrix:subagent_notifications custom messages/);
-        assert.match(rendered, /end the turn/);
-        assert.doesNotMatch(rendered, /Observe healthy runs again as needed/);
+      assert.equal(rendered.match(/<pi_gear_context>/g)?.length ?? 0, isCoordinator ? 1 : 0);
+      if (isCoordinator) {
+        assert.match(rendered, /You are coordinator on the session's shared team board/);
+        assert.match(rendered, /end your turn/);
+      } else {
+        assert.doesNotMatch(rendered, /You are coordinator on the session's shared team board/);
       }
     }
   } finally {

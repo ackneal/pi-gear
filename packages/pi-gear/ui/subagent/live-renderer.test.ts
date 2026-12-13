@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { researcherProfile } from "../../subagents/agents/researcher/index.ts";
 import type { TaskSnapshot } from "../../subagents/runtime/types.ts";
@@ -79,6 +80,112 @@ test("asynchronous transcript component tracks live task by taskId even when too
   component.dispose();
 });
 
+test("live registry keeps terminal cards subscribed until cleanup finishes", (t) => {
+  clearSubagentRegistry();
+  t.after(clearSubagentRegistry);
+
+  for (const initialStatus of ["running", "aborted"] as const) {
+    const taskId = `cleanup-${initialStatus}`;
+    const workflow: NonNullable<TaskSnapshot["workflow"]> = {
+      workflowId: "review", version: 1, stages: [], posts: [], totalPosts: 0,
+      members: [{ id: "reviewer", role: "reviewer", status: "cleaning_up", usageComplete: false }],
+      teamUsageComplete: false, cleaningUpCount: 1,
+    };
+    const initial: TaskSnapshot = {
+      status: initialStatus, startedAt: Date.now(), workflow,
+      activities: [{ kind: "tool", name: "read", status: "success" }],
+    };
+    recordSubagentLiveStart(taskId, "Inspect", initial);
+    let invalidations = 0;
+    const component = renderSubagentResult(researcherProfile,
+      { content: [], details: { ...initial, taskId } as TaskSnapshot },
+      { expanded: true, isPartial: false }, theme, { invalidate() { invalidations++; } });
+    assert.ok(component instanceof SubagentResultComponent);
+    t.after(() => component.dispose());
+
+    recordSubagentLiveUpdate(taskId, { ...initial, status: "aborted" });
+    assert.match(rendered(component), /Cleaning up 1 member/);
+    assert.match(rendered(component), /reviewer · Cleaning up/);
+    assert.match(rendered(component), /^ *Lead tool activity$/m);
+    assert.equal(invalidations, 1);
+
+    const { cleaningUpCount: _count, ...finishedWorkflow } = workflow;
+    recordSubagentLiveUpdate(taskId, {
+      ...initial, status: "aborted", workflow: {
+        ...finishedWorkflow,
+        members: workflow.members.map((member) => ({ ...member, status: "aborted" })),
+      },
+    });
+    assert.doesNotMatch(rendered(component), /Cleaning up/);
+    assert.match(rendered(component), /reviewer · Cancelled/);
+    assert.equal(invalidations, 2);
+
+    recordSubagentLiveUpdate(taskId, { ...initial, status: "aborted" });
+    assert.equal(invalidations, 2);
+    assert.match(rendered(component), /reviewer · Cancelled/);
+  }
+});
+
+test("live workflow version changes hide stage hints but keep members and messages", (t) => {
+  clearSubagentRegistry();
+  t.after(clearSubagentRegistry);
+
+  const taskId = "workflow-version";
+  const workflow: NonNullable<TaskSnapshot["workflow"]> = {
+    workflowId: "review", version: 1, totalPosts: 1, teamUsageComplete: false,
+    stages: [{ id: "review", label: "Independent review", status: "active", detail: "1/2 complete" }],
+    members: [{ id: "reviewer", role: "reviewer", status: "running", usageComplete: false }],
+    posts: [{ sequence: 1, author: "reviewer", assign: [], summary: "Checking findings" }],
+  };
+  const initial: TaskSnapshot = { status: "running", startedAt: Date.now(), activities: [], workflow };
+  recordSubagentLiveStart(taskId, "Inspect", initial);
+  const component = renderSubagentResult(researcherProfile, { content: [], details: { ...initial, taskId } as TaskSnapshot },
+    { expanded: true, isPartial: false }, theme, { invalidate() {} });
+  assert.ok(component instanceof SubagentResultComponent);
+  t.after(() => component.dispose());
+
+  const supported = rendered(component);
+  assert.match(supported, /Independent review \(1\/2 complete\)/);
+  assert.match(supported, /Independent review ● \(1\/2 complete\)/);
+
+  recordSubagentLiveUpdate(taskId, { ...initial, workflow: { ...workflow, version: 2 } });
+
+  const unsupported = rendered(component);
+  assert.doesNotMatch(unsupported, /^ *Workflow *$|Independent review|1\/2 complete/m);
+  assert.match(unsupported, /reviewer · Running · Unavailable/);
+  assert.match(unsupported, /#01 reviewer · Checking findings/);
+});
+
+test("historical cleanup stays unknown and renders at narrow widths", (t) => {
+  clearSubagentRegistry();
+  t.after(clearSubagentRegistry);
+  const details: TaskSnapshot & { taskId: string } = {
+    taskId: "historical-cleanup", status: "aborted", startedAt: 1, finishedAt: 2, activities: [],
+    workflow: {
+      workflowId: "review", version: 1, totalPosts: 0, posts: [], teamUsageComplete: false,
+      stages: [{ id: "review", label: "獨立審查", status: "aborted" }],
+      members: [{ id: "reviewer", role: "reviewer", scope: "檢查結果", status: "cleaning_up", usageComplete: false }],
+      cleaningUpCount: 1,
+    },
+  };
+  const original = structuredClone(details);
+  let invalidations = 0;
+  const component = renderSubagentResult(researcherProfile, { content: [], details },
+    { expanded: true, isPartial: false }, theme, { invalidate() { invalidations++; } });
+  assert.ok(component instanceof SubagentResultComponent);
+  t.after(() => component.dispose());
+
+  assert.match(rendered(component), /reviewer · Was cleaning up \(outcome unknown\)/);
+  assert.match(rendered(component), /獨立審查 ✗/);
+  assert.doesNotMatch(rendered(component), /Cleaning up|reviewer · Cancelled/);
+  for (const width of [0, 1, 2, 3, 6, 12]) {
+    assert.ok(component.render(width).every((line) => visibleWidth(line) <= width), `width ${width}`);
+  }
+  recordSubagentLiveStart(details.taskId, "Unrelated new run", details);
+  assert.equal(invalidations, 0);
+  assert.deepEqual(details, original);
+});
+
 const historyCases = [
   { name: "missing activities", fields: {}, expectedActivities: [] },
   { name: "undefined activities", fields: { activities: undefined }, expectedActivities: [] },
@@ -152,7 +259,7 @@ test("task headers and expanded results follow render options", (t) => {
     if (expanded) {
       assert.ok(!output.includes("question:"));
       assert.ok(!output.includes("Result:"));
-      assert.match(output, /files[\s\S]*Tool activity[\s\S]*Read · success\s*\n\s*\n\s*Final detail/);
+      assert.match(output, /files[\s\S]*\n *Tool activity\n[\s\S]*Read · success\s*\n\s*\n\s*Final detail/);
     }
     assert.equal(output.includes("Run failed"), Boolean(error));
   }

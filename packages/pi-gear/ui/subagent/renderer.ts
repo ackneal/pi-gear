@@ -4,11 +4,11 @@ import { padOutput } from "../tools/padding.ts";
 import type { AgentToolResult, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { Runtime } from "pi-rostrix";
-import { toTaskSnapshot } from "../../subagents/task-snapshot.ts";
+import { asHistoricalSnapshot, toTaskSnapshot } from "../../subagents/task-snapshot.ts";
 import type { TaskViewSnapshot } from "./types.ts";
 import { SubagentResultComponent } from "./component.ts";
 import { getSubagentEntry, subscribeSubagent } from "./registry.ts";
-import { collapsed, expandedDetails, type SubagentDisplayMetadata, type Theme } from "./format.ts";
+import { collapsed, expandedDetails, expandedWorkflow, type SubagentDisplayMetadata, type Theme } from "./format.ts";
 
 type ToolRenderContext = {
   invalidate: () => void;
@@ -47,7 +47,10 @@ export function renderSubagentResult(
   const format = (run: TaskViewSnapshot | undefined, currentOptions: ToolRenderResultOptions, icon?: string, width = 10000) =>
     currentOptions.expanded
       ? collapsed(run, metadata, theme, icon, Date.now(), undefined, run?.status === "unknown") +
-        (task ? `\n${task.split("\n").map((line) => theme.fg("muted", line)).join("\n")}` : "") + expandedActivity(run, theme, width) + expandedDetails(run, theme, width)
+        (task ? `\n${task.split("\n").map((line) => theme.fg("muted", line)).join("\n")}` : "") +
+        expandedWorkflow(run, theme, width) +
+        expandedActivity(run, theme, width) +
+        expandedDetails(run, theme, width)
       : collapsed(run, metadata, theme, icon, Date.now(), task);
   const component =
     context.lastComponent instanceof SubagentResultComponent
@@ -59,16 +62,17 @@ export function renderSubagentResult(
       ? taskId
       : (context.toolCallId ?? taskId);
   const liveEntry = liveKey ? getSubagentEntry(liveKey) : undefined;
-  const liveToolCallId = liveKey;
-  const run = runtimeSnapshot ?? liveEntry?.run ?? (taskId ? savedTask?.(taskId) : undefined) ?? (
-    !options.isPartial && taskId && details?.status === "running"
-      ? { ...details, status: "unknown" as const }
-      : details
+  const liveRun = runtimeSnapshot ?? liveEntry?.run;
+  const transcriptRun = details && !options.isPartial ? asHistoricalSnapshot(details) : details;
+  const run = liveRun ?? (taskId ? savedTask?.(taskId) : undefined) ?? (
+    !options.isPartial && taskId && transcriptRun?.status === "running"
+      ? { ...transcriptRun, status: "unknown" as const }
+      : transcriptRun
   );
   component.update(run, options, format);
-  if (liveToolCallId && run?.status === "running") {
-    component.bindLive(liveToolCallId, (listener) => {
-      const unsubSubagent = subscribeSubagent(liveToolCallId, listener);
+  if (liveKey && (liveRun?.status === "running" || (liveRun?.workflow?.cleaningUpCount ?? 0) > 0)) {
+    component.bindLive(liveKey, (listener) => {
+      const unsubSubagent = subscribeSubagent(liveKey, listener);
       if (runtime && taskId) {
         const unsubTask = runtime.tasks.subscribe(taskId, (record) => {
           listener(toTaskSnapshot(record, details?.modelSelection));

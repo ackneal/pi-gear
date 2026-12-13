@@ -1,40 +1,19 @@
-import { parseArgs, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { init, type ResolvedAgentDefinition, type Runtime, type TaskRecord, type TaskStatus } from "pi-rostrix";
-import { resolve } from "node:path";
+import { parseArgs, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { init, type ResolvedAgentDefinition, type Runtime } from "pi-rostrix";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import {
-  recordSubagentLiveStart,
-  recordSubagentLiveUpdate,
-} from "../ui/subagent/registry.ts";
-import { renderSubagentCall, renderSubagentResult } from "../ui/subagent/renderer.ts";
-import {
-  formatResearcherInput,
-  RESEARCHER_TOOL_NAME,
-  researcherParameters,
-  researcherProfile,
-} from "./agents/researcher/index.ts";
-import {
-  formatReviewerInput,
-  REVIEWER_TOOL_NAME,
-  reviewerParameters,
-  reviewerProfile,
-} from "./agents/reviewer/index.ts";
-import {
-  formatWorkerInput,
-  WORKER_TOOL_NAME,
-  workerParameters,
-  workerProfile,
-} from "./agents/worker/index.ts";
 import type { ExtensionConfig } from "../config/types.ts";
-import type { ModelSelection, TaskSnapshot } from "./runtime/types.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
-import { setupSubagentSettings, SUBAGENTS, type SubagentSettings } from "./settings.ts";
-import { toTaskSnapshot } from "./task-snapshot.ts";
-import { normalizeRunActivities } from "./activities.ts";
 import { setupExtension } from "../index.ts";
+import { setupSubagentSettings, type SubagentSettings } from "./settings.ts";
+import { openTeamMemberSession } from "./team-run.ts";
+import { createTeamBoardTools } from "./team-board-tools.ts";
+import { SessionSwarm } from "./swarm.ts";
+import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
+import { formatSwarmBoardReport, formatSwarmStatusLine } from "../ui/subagent/swarm-status.ts";
 
 export const PI_GEAR_ENTRY_PATH = fileURLToPath(new URL("../index.ts", import.meta.url));
+export const TEAM_TOOLS = ["team", "team_board_post", "team_board_list", "team_board_read"] as const;
 
 export function resolveSubagentExtensionOptions(
   agent: ResolvedAgentDefinition,
@@ -73,63 +52,25 @@ export function resolveSubagentExtensionOptions(
 
 export interface SubagentServices {
   settings: SubagentSettings;
+  swarm: SessionSwarm;
 }
 
-function mapStatus(status: TaskStatus): TaskSnapshot["status"] {
-  switch (status) {
-    case "completed":
-      return "success";
-    case "failed":
-      return "error";
-    case "aborted":
-      return "aborted";
-    case "running":
-    case "pending":
-    case "blocked":
-    default:
-      return "running";
-  }
-}
-
-function recordStart(toolCallId: string | undefined, taskId: string, task: string, modelSelection?: ModelSelection): void {
-  const initialRun: TaskSnapshot = {
-    status: "running",
-    startedAt: Date.now(),
-    activities: [],
-    ...(modelSelection ? { modelSelection } : {}),
-  };
-  if (toolCallId) recordSubagentLiveStart(toolCallId, task, initialRun);
-  recordSubagentLiveStart(taskId, task, initialRun);
-}
-
-function recordProgress(toolCallId: string | undefined, taskId: string, task: TaskRecord, modelSelection?: ModelSelection): void {
-  const run = toTaskSnapshot(task, modelSelection);
-  if (toolCallId) recordSubagentLiveUpdate(toolCallId, run);
-  recordSubagentLiveUpdate(taskId, run);
-}
-
-const COMPLETION_ENTRY = "gear:subagent-completion";
-type TaskDetails = TaskSnapshot & { taskId: string; revision: number };
-
-function observation(details: TaskDetails) {
-  const tools = details.activities.filter((activity) => activity.kind === "tool");
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify({
-      ...details,
-      // Keep complete evidence in details, but bound repeated model-facing output.
-      activities: tools.slice(-8).map((item) => {
-        const args = item.args === undefined ? undefined : JSON.stringify(item.args);
-        return {
-          ...item,
-          ...(args !== undefined && args.length > 2000 ? { args: args.slice(0, 2000), argsTruncated: true } : {}),
-          ...(item.result !== undefined ? { result: item.result.slice(0, 2000), resultTruncated: item.result.length > 2000 } : {}),
-        };
-      }),
-      activitiesTruncated: details.activitiesTruncated || tools.length > 8,
-    }) }],
-    details,
-  };
-}
+const teamParameters = Type.Object({
+  action: Type.Union([
+    Type.Literal("status"),
+    Type.Literal("start_workflow"),
+    Type.Literal("advance"),
+    Type.Literal("clear_workflow"),
+    Type.Literal("retire"),
+    Type.Literal("reset"),
+  ], { description: "Team management action." }),
+  workflow: Type.Optional(Type.String({
+    description: `Workflow ID for start_workflow. Available: ${BUILTIN_WORKFLOW_IDS.join(", ")}.`,
+  })),
+  goal: Type.Optional(Type.String({ description: "Goal for start_workflow or reset." })),
+  stage: Type.Optional(Type.String({ description: "Optional target stage ID for advance (supports jumping forward or looping back)." })),
+  members: Type.Optional(Type.Array(Type.String(), { description: "Teammate IDs to retire when action is retire." })),
+}, { additionalProperties: false });
 
 export function setupSubagents(
   pi: ExtensionAPI,
@@ -138,235 +79,134 @@ export function setupSubagents(
   config?: ExtensionConfig,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
-  runtime.addDelegationToolNames(SUBAGENTS);
   const settings = setupSubagentSettings(pi);
+  runtime.addDelegationToolNames(TEAM_TOOLS);
+
   let sessionContext: ExtensionContext | undefined;
-  pi.on("session_start", (_event, ctx) => { sessionContext = ctx; });
-  pi.on("session_shutdown", () => { sessionContext = undefined; });
 
-  function savedTask(taskId: string, ctx = sessionContext): TaskDetails | undefined {
-    const entry = ctx?.sessionManager.getEntries().reverse().find((entry) =>
-      entry.type === "custom" && entry.customType === COMPLETION_ENTRY &&
-      (entry.data as TaskDetails | undefined)?.taskId === taskId);
-    return entry?.type === "custom" ? normalizeRunActivities(entry.data as TaskDetails) : undefined;
-  }
+  const swarm = new SessionSwarm({
+    pi,
+    openMember(member, role, run, signal) {
+      const ctx = sessionContext;
+      const cwd = ctx?.cwd ?? process.cwd();
+      const modelSelection = ctx ? settings.resolve(role, ctx) : undefined;
+      const resolved = runtime.resolveAgent(`gear:${role}`);
 
-  function track(toolCallId: string, record: TaskRecord, modelSelection: ModelSelection, ctx: ExtensionContext): void {
-    recordStart(toolCallId, record.id, record.task, modelSelection);
+      return openTeamMemberSession(member, run, {
+        ...resolveSubagentExtensionOptions(resolved, config),
+        extensionFactories: [(childPi) => setupExtension(childPi, { child: true, fffEndpoint: workspace?.endpoint })],
+        cwd,
+        ...(modelSelection?.model ? { model: modelSelection.model } : {}),
+        ...(modelSelection?.thinkingLevel ? { thinkingLevel: modelSelection.thinkingLevel } : {}),
+        ...(ctx ? { modelRegistry: ctx.modelRegistry } : {}),
+        signal,
+      });
+    },
+  });
+
+  const syncStatus = (ctx = sessionContext) => {
+    ctx?.ui?.setStatus?.("gear:team", formatSwarmStatusLine(swarm.status()));
+  };
+  const unsubscribeStatus = swarm.subscribe((snapshot) => {
+    sessionContext?.ui?.setStatus?.("gear:team", formatSwarmStatusLine(snapshot));
+  });
+
+  let hasSessionStarted = false;
+  pi.on("session_start", async (_event, ctx) => {
+    if (hasSessionStarted) {
+      await swarm.reset();
+    }
+    hasSessionStarted = true;
     sessionContext = ctx;
-    const sessionId = ctx.sessionManager.getSessionId();
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const update = (updated: TaskRecord) => {
-      recordProgress(toolCallId, record.id, updated, modelSelection);
-      if (mapStatus(updated.status) === "running") return;
+    syncStatus(ctx);
+  });
+  pi.on("session_shutdown", async () => {
+    unsubscribeStatus();
+    sessionContext?.ui?.setStatus?.("gear:team", undefined);
+    sessionContext = undefined;
+    await swarm.dispose();
+  });
 
-      unsubscribe();
-      const completion: TaskDetails = {
-        ...toTaskSnapshot(updated, modelSelection), taskId: updated.id, revision: updated.revision,
-      };
-      if (sessionContext?.sessionManager.getSessionId() === sessionId) {
-        pi.appendEntry<TaskDetails>(COMPLETION_ENTRY, completion);
-      } else if (sessionFile) {
-        // The old extension context is invalid after switching sessions.
-        SessionManager.open(sessionFile).appendCustomEntry(COMPLETION_ENTRY, completion);
+  pi.registerTool({
+    name: "team",
+    label: "Manage session team",
+    description:
+      `Manage the session's shared team and optional workflow. Teammates are already available without starting a team: assign them directly via team_board_post using <role> or <role>-<slug> (${TEAMMATE_ROLES.join(", ")}). ` +
+      `Use this tool to inspect status, attach/advance/clear a workflow (${BUILTIN_WORKFLOW_IDS.join(", ")}), retire finished teammates, or reset between unrelated tasks.`,
+    parameters: teamParameters,
+    async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
+      sessionContext = ctx;
+      switch (input.action) {
+        case "status": {
+          const snapshot = swarm.status();
+          return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
+        }
+        case "start_workflow": {
+          if (!input.workflow) throw new Error(`start_workflow requires workflow (${BUILTIN_WORKFLOW_IDS.join(", ")})`);
+          if (!input.goal?.trim()) throw new Error("start_workflow requires a non-empty goal");
+          const snapshot = swarm.startWorkflow(input.workflow, {
+            goal: input.goal,
+          });
+          return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
+        }
+        case "advance": {
+          const result = await swarm.advanceWorkflow(input.stage);
+          return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+        }
+        case "clear_workflow": {
+          swarm.clearWorkflow();
+          const snapshot = swarm.status();
+          return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
+        }
+        case "retire": {
+          if (!input.members || input.members.length === 0) throw new Error("retire requires at least one member ID");
+          const retired = swarm.retire(input.members);
+          const snapshot = swarm.status();
+          return { content: [{ type: "text", text: JSON.stringify({ retired, status: snapshot }) }], details: { retired, status: snapshot } };
+        }
+        case "reset": {
+          const snapshot = await swarm.reset(input.goal);
+          return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
+        }
       }
-    };
-    const unsubscribe = runtime.tasks.subscribe(record.id, update);
-    update(record);
+    },
+  });
+
+  const boardTools = createTeamBoardTools(() => swarm.currentRun(), "coordinator");
+  pi.registerTool({
+    ...boardTools.list,
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      sessionContext = ctx;
+      return boardTools.list.execute(toolCallId, params);
+    },
+  });
+  pi.registerTool({
+    ...boardTools.read,
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      sessionContext = ctx;
+      return boardTools.read.execute(toolCallId, params);
+    },
+  });
+  pi.registerTool({
+    ...boardTools.post,
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      sessionContext = ctx;
+      return boardTools.post.execute(toolCallId, params);
+    },
+  });
+
+  if (process.env.PI_GEAR_CHILD !== "1") {
+    pi.registerCommand("gear:team", {
+      description: "Show the current session team status and recent board posts",
+      handler: async () => {
+        pi.sendMessage({
+          customType: "gear:team",
+          content: formatSwarmBoardReport(swarm.status()),
+          display: true,
+        }, { triggerTurn: false });
+      },
+    });
   }
 
-  // 1. researcher tool -> delegates to gear:researcher profile
-  pi.registerTool({
-    name: RESEARCHER_TOOL_NAME,
-    label: researcherProfile.label,
-    description: "Start focused read-only research. Pass the research question as question (optional scope). The researcher inspects the workspace and can search the web (Exa) and GitHub code for external evidence. Returns immediately with a taskId and the task's actual wakeOn notification triggers. For independent work with completion notification enabled, continue other useful work or end the turn. Observe only for a current-step dependency or diagnosing progress, using bounded waits without polling.",
-    parameters: researcherParameters,
-    executionMode: "parallel",
-    async execute(toolCallId, { question, scope }, signal, _onUpdate, ctx) {
-      const task = formatResearcherInput({ question, scope });
-      const modelSelection = settings.resolve("researcher", ctx);
-
-      const resolved = runtime.resolveAgent("gear:researcher");
-      const record = runtime.tasks.spawn({
-        extensionFactories: [(childPi) => setupExtension(childPi, { child: true, fffEndpoint: workspace?.endpoint })],
-        ...resolveSubagentExtensionOptions(resolved, config),
-        task,
-        cwd: ctx.cwd,
-        model: modelSelection.model,
-        thinkingLevel: modelSelection.thinkingLevel,
-        modelRegistry: ctx.modelRegistry,
-        signal,
-      });
-
-      track(toolCallId, record, modelSelection, ctx);
-
-      return {
-        content: [{ type: "text", text: JSON.stringify({ taskId: record.id, status: record.status, revision: record.revision, wakeOn: record.wakeOn }) }],
-        details: { ...toTaskSnapshot(record, modelSelection), taskId: record.id, revision: record.revision, wakeOn: record.wakeOn },
-      };
-    },
-    renderCall: renderSubagentCall,
-    renderResult: (toolResult, options, theme, context) =>
-      renderSubagentResult(researcherProfile, toolResult as any, options, theme, context as any, runtime, savedTask),
-    renderShell: "self",
-  });
-
-  // 2. worker tool -> delegates to gear:worker profile
-  pi.registerTool({
-    name: WORKER_TOOL_NAME,
-    label: workerProfile.label,
-    description: "Start one bounded task. Pass the work as task, with optional targetFiles, findings, and verification. Returns immediately with a taskId and the task's actual wakeOn notification triggers. For independent work with completion notification enabled, continue other useful work or end the turn. Observe only for a current-step dependency or diagnosing progress, using bounded waits without polling. Set targetFiles when files may be modified so active scope conflicts can be rejected.",
-    parameters: workerParameters,
-    executionMode: "parallel",
-    async execute(toolCallId, { task: requestedTask, targetFiles, findings, verification }, signal, _onUpdate, ctx) {
-      const task = formatWorkerInput({ task: requestedTask, targetFiles, findings, verification });
-      const modelSelection = settings.resolve("worker", ctx);
-
-      const resolved = runtime.resolveAgent("gear:worker");
-      const record = runtime.tasks.spawn({
-        extensionFactories: [(childPi) => setupExtension(childPi, { child: true, fffEndpoint: workspace?.endpoint })],
-        ...resolveSubagentExtensionOptions(resolved, config),
-        task,
-        targetFiles: targetFiles?.map((f) => resolve(ctx.cwd, f)),
-        cwd: ctx.cwd,
-        model: modelSelection.model,
-        thinkingLevel: modelSelection.thinkingLevel,
-        modelRegistry: ctx.modelRegistry,
-        signal,
-      });
-
-      track(toolCallId, record, modelSelection, ctx);
-
-      return {
-        content: [{ type: "text", text: JSON.stringify({ taskId: record.id, status: record.status, revision: record.revision, wakeOn: record.wakeOn }) }],
-        details: { ...toTaskSnapshot(record, modelSelection), taskId: record.id, revision: record.revision, wakeOn: record.wakeOn },
-      };
-    },
-    renderCall: renderSubagentCall,
-    renderResult: (toolResult, options, theme, context) =>
-      renderSubagentResult(workerProfile, toolResult as any, options, theme, context as any, runtime, savedTask),
-    renderShell: "self",
-  });
-
-  // 3. reviewer tool -> delegates to gear:reviewer profile
-  pi.registerTool({
-    name: REVIEWER_TOOL_NAME,
-    label: reviewerProfile.label,
-    description: "Start focused read-only code review. Pass the changes or focus area as scope, with optional context and skills. Returns immediately with a taskId and the task's actual wakeOn notification triggers. For independent work with completion notification enabled, continue other useful work or end the turn. Observe only for a current-step dependency or diagnosing progress, using bounded waits without polling.",
-    parameters: reviewerParameters,
-    executionMode: "parallel",
-    async execute(toolCallId, { scope, context, skills }, signal, _onUpdate, ctx) {
-      const task = formatReviewerInput({ scope, context, skills });
-      const modelSelection = settings.resolve("reviewer", ctx);
-
-      const resolved = runtime.resolveAgent("gear:reviewer");
-      const record = runtime.tasks.spawn({
-        extensionFactories: [(childPi) => setupExtension(childPi, { child: true, fffEndpoint: workspace?.endpoint })],
-        ...resolveSubagentExtensionOptions(resolved, config),
-        task,
-        cwd: ctx.cwd,
-        model: modelSelection.model,
-        thinkingLevel: modelSelection.thinkingLevel,
-        modelRegistry: ctx.modelRegistry,
-        signal,
-      });
-
-      track(toolCallId, record, modelSelection, ctx);
-
-      return {
-        content: [{ type: "text", text: JSON.stringify({ taskId: record.id, status: record.status, revision: record.revision, wakeOn: record.wakeOn }) }],
-        details: { ...toTaskSnapshot(record, modelSelection), taskId: record.id, revision: record.revision, wakeOn: record.wakeOn },
-      };
-    },
-    renderCall: renderSubagentCall,
-    renderResult: (toolResult, options, theme, context) =>
-      renderSubagentResult(reviewerProfile, toolResult as any, options, theme, context as any, runtime, savedTask),
-    renderShell: "self",
-  });
-
-  // 4. subagent_observe -> queries runtime.tasks.wait
-  pi.registerTool({
-    name: "subagent_observe",
-    label: "Observe subagent",
-    description: "Observe only for a current-step dependency or diagnosing progress, using bounded waits without polling. For independent work with completion notification enabled in the task's wakeOn, continue other useful work or end the turn. Wait until the run finishes, goes quiet for a few seconds, or the timeout elapses (default 30s). A timeout ends only this observation; the subagent keeps running. Prefer one long wait over repeated polling; omit afterRevision unless resuming from a known revision.",
-    parameters: Type.Object({
-      taskId: Type.String({ description: "Task identifier returned by researcher, worker, or reviewer." }),
-      afterRevision: Type.Optional(Type.Integer({ minimum: 0, description: "Last observed revision. Returns when a newer revision is available." })),
-      timeoutSeconds: Type.Optional(Type.Number({ minimum: 0, description: "Maximum seconds to wait. Defaults to 30; values above 60 are clamped." })),
-    }),
-    async execute(_toolCallId, { taskId, afterRevision, timeoutSeconds }, _signal, _onUpdate, ctx) {
-      try {
-        if (!runtime.tasks.getTask(taskId)) {
-          const saved = savedTask(taskId, ctx);
-          if (saved) {
-            runtime.monitor.acknowledgeTask(taskId);
-            return observation(saved);
-          }
-        }
-
-        const task = await runtime.tasks.wait(taskId, {
-          ...(afterRevision !== undefined ? { afterRevision } : {}),
-          timeoutSeconds: timeoutSeconds ? Math.min(timeoutSeconds, 60) : 30,
-        });
-
-        const status = mapStatus(task.status);
-        recordProgress(undefined, task.id, task);
-
-        if (task.status === "completed" || task.status === "failed" || task.status === "aborted") {
-          runtime.monitor.acknowledgeTask(task.id);
-        }
-
-        return observation({ ...toTaskSnapshot(task), taskId: task.id, status, revision: task.revision });
-      } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: String(err) }],
-          details: { error: String(err), taskId, status: "error", revision: 0, activities: [] },
-        };
-      }
-    },
-    renderCall: () => ({ render: () => [], invalidate: () => {} }),
-    renderResult: () => ({ render: () => [], invalidate: () => {} }),
-    renderShell: "self",
-  });
-
-  // 5. subagent_cancel -> cancels via runtime.tasks.cancel
-  pi.registerTool({
-    name: "subagent_cancel",
-    label: "Cancel subagent",
-    description: "Cancel one subagent and wait for its child session to shut down. Other tasks and the main agent continue; repeated cancellation returns the same terminal state.",
-    parameters: Type.Object({ taskId: Type.String({ description: "Task identifier returned by researcher, worker, or reviewer." }) }),
-    async execute(_toolCallId, { taskId }, _signal, _onUpdate, ctx): Promise<any> {
-      await runtime.tasks.cancel(taskId);
-      const task = runtime.tasks.getTask(taskId);
-      if (!task) {
-        const saved = savedTask(taskId, ctx);
-        if (saved) return observation(saved);
-      }
-
-      const status = task ? mapStatus(task.status) : "aborted";
-      if (task) {
-        recordProgress(undefined, taskId, task);
-      } else {
-        recordSubagentLiveUpdate(taskId, { status: "aborted", startedAt: Date.now(), activities: [] });
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              taskId,
-              status,
-            }),
-          },
-        ],
-        details: { taskId, status, revision: task?.revision ?? 0, activities: [] },
-      };
-    },
-    renderCall: () => ({ render: () => [], invalidate: () => {} }),
-    renderResult: () => ({ render: () => [], invalidate: () => {} }),
-    renderShell: "self",
-  });
-
-  return { settings };
+  return { settings, swarm };
 }

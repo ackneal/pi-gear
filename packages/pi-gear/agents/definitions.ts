@@ -49,6 +49,9 @@ function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
     contextFiles: {
       inherit: "user",
     },
+    skills: {
+      inherit: "user",
+    },
     tools: {
       allow: [...capabilityToolNames(profile.capabilities), "fff_*", "github_*", "exa_*"],
     },

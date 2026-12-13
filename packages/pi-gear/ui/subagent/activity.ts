@@ -45,7 +45,7 @@ export function expandedActivity(run: TaskViewSnapshot | undefined, theme: Theme
   const omitted = run.toolActivitiesTruncated ?? run.activitiesTruncated;
   if (!tools.length && !omitted) return "";
 
-  const lines = [theme.fg("muted", "Tool activity")];
+  const lines = [theme.fg("muted", run.workflow ? "Lead tool activity" : "Tool activity")];
   if (omitted) lines.push(theme.fg("muted", truncateToWidth("Earlier tool activity omitted", width)));
   for (const tool of tools) {
     const status = tool.status === "running" && run.status !== "running"

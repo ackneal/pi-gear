@@ -36,6 +36,23 @@ for (const status of ["running", "success", "error", "aborted"] as const) {
   });
 }
 
+test("only board-backed runs label tool activity as lead activity", () => {
+  const run: TaskSnapshot = {
+    status: "success", startedAt: 0,
+    activities: [{ kind: "tool", name: "read", status: "success" }],
+  };
+  const workflow: NonNullable<TaskSnapshot["workflow"]> = {
+    workflowId: "gear:review", version: 1, stages: [], members: [], posts: [], totalPosts: 0, teamUsageComplete: false,
+  };
+  const cases = [
+    { snapshot: run, heading: "Tool activity" },
+    { snapshot: { ...run, workflow }, heading: "Lead tool activity" },
+  ];
+  for (const { snapshot, heading } of cases) {
+    assert.equal(expandedActivity(snapshot, theme, 80), `\n\n${heading}\nRead · success`);
+  }
+});
+
 for (const activities of [[], [{ kind: "thinking" as const, text: "private" }]]) {
   test(`empty tool activity is hidden (${activities.length} activities)`, () => {
     assert.equal(expandedActivity({ status: "success", startedAt: 0, activities }, theme, 80), "");

@@ -1,0 +1,60 @@
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { TeamRun } from "pi-rostrix";
+import { Type } from "typebox";
+
+const listParameters = Type.Object({
+  workItemId: Type.Optional(Type.String({ description: "Filter by work item ID." })),
+  cursor: Type.Optional(Type.Integer({ minimum: 1, description: "Last sequence from the previous page, excluded from this page." })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: "Page size. Defaults to 20." })),
+}, { additionalProperties: false });
+
+const readParameters = Type.Object({
+  ref: Type.String({ description: "Opaque detailRef returned by the board." }),
+}, { additionalProperties: false });
+
+const postParameters = Type.Object({
+  summary: Type.String({ minLength: 1, maxLength: 500, description: "Short update shown on the board." }),
+  detail: Type.Optional(Type.String({ maxLength: 4_000, description: "Full detail to read on demand." })),
+  assign: Type.Optional(Type.Array(Type.String(), { description: "Member IDs that should act on this post. Omit for a passive update." })),
+  workItemId: Type.Optional(Type.String({ description: "Related work item ID." })),
+  replyTo: Type.Optional(Type.Integer({ minimum: 1, description: "Sequence of the post this replies to in this run." })),
+  refs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 250 }), { maxItems: 8, description: "Opaque evidence references." })),
+}, { additionalProperties: false });
+
+export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), member: string) {
+  const getRun = typeof runOrGetter === "function" ? runOrGetter : () => runOrGetter;
+  return {
+    list: {
+      name: "team_board_list",
+      label: "List team board posts",
+      description: "List team board summaries newest first without opening post details.",
+      parameters: listParameters,
+      async execute(_toolCallId, { cursor, ...query }) {
+        const posts = getRun().listPosts(cursor === undefined ? query : { ...query, before: cursor });
+        return { content: [{ type: "text", text: JSON.stringify(posts) }], details: posts };
+      },
+    } satisfies ToolDefinition<typeof listParameters>,
+    read: {
+      name: "team_board_read",
+      label: "Read team board detail",
+      description: "Read the full detail of a team board post by passing its opaque detailRef in the ref parameter. Does not open evidence references.",
+      parameters: readParameters,
+      async execute(_toolCallId, { ref }) {
+        const detail = getRun().readDetail(ref);
+        if (detail === undefined) throw new Error("Unknown board detail reference");
+
+        return { content: [{ type: "text", text: detail }], details: { ref } };
+      },
+    } satisfies ToolDefinition<typeof readParameters>,
+    post: {
+      name: "team_board_post",
+      label: "Post to team board",
+      description: "Publish a team board update. Assign teammates by role (<role> or <role>-<slug>, e.g. worker-1, researcher, reviewer) or coordinator to wake them.",
+      parameters: postParameters,
+      async execute(_toolCallId, input) {
+        const post = getRun().post(member, input);
+        return { content: [{ type: "text", text: JSON.stringify(post) }], details: post };
+      },
+    } satisfies ToolDefinition<typeof postParameters>,
+  };
+}

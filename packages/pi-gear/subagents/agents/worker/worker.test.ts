@@ -64,29 +64,11 @@ test("unavailable workspace search is omitted from child capabilities", () => {
   assert.equal(workerProfile.capabilities, WORKER_CAPABILITIES);
 });
 
-test("setupSubagents registers asynchronous subagent and control tools", async () => {
-  const tools = new Map<string, {
-    label: string;
-    description: string;
-    executionMode: string;
-    renderShell?: string;
-    renderCall?: (args: unknown, theme: unknown, context: unknown) => { render: (width: number) => unknown[] };
-    renderResult?: (result: unknown, options: unknown, theme: unknown, context: unknown) => { render: (width: number) => unknown[] };
-    execute: (id: string, args: { task: string }, signal: AbortSignal | undefined, onUpdate: (update: unknown) => void, ctx: { cwd: string }) => Promise<unknown>;
-  }>();
-  const handlers = new Map<string, Array<(event: unknown) => unknown>>();
+test("setupSubagents registers unified session team and board tools", async () => {
+  const tools = new Map<string, { label: string; description: string }>();
 
   const mockPi = {
-    registerTool: (tool: {
-      name: string;
-      label: string;
-      description: string;
-      executionMode: string;
-      renderShell?: string;
-      renderCall?: (args: unknown, theme: unknown, context: unknown) => { render: (width: number) => unknown[] };
-      renderResult?: (result: unknown, options: unknown, theme: unknown, context: unknown) => { render: (width: number) => unknown[] };
-      execute: (id: string, args: { task: string }, signal: AbortSignal | undefined, onUpdate: (update: unknown) => void, ctx: { cwd: string }) => Promise<unknown>;
-    }) => {
+    registerTool: (tool: { name: string; label: string; description: string }) => {
       tools.set(tool.name, tool);
     },
     registerCommand: () => {},
@@ -95,28 +77,10 @@ test("setupSubagents registers asynchronous subagent and control tools", async (
 
   setupSubagents(mockPi);
 
-  assert.deepEqual([...tools.keys()], ["researcher", "worker", "reviewer", "subagent_observe", "subagent_cancel"]);
-
-  assert.match(tools.get("researcher")?.description ?? "", /Start focused read-only research/);
-  assert.match(tools.get("researcher")?.description ?? "", /Returns immediately with a taskId/);
-
-  const workerTool = tools.get("worker")!;
-  assert.equal(workerTool.label, "worker");
-  assert.equal(workerTool.executionMode, "parallel");
-  assert.match(workerTool.description, /Returns immediately with a taskId/);
-  assert.match(workerTool.description, /Set targetFiles when files may be modified/);
-  assert.match(tools.get("subagent_observe")?.description ?? "", /finishes, goes quiet for a few seconds, or the timeout elapses/);
-  assert.match(tools.get("subagent_observe")?.description ?? "", /subagent keeps running/);
-  assert.match(tools.get("subagent_cancel")?.description ?? "", /wait for its child session to shut down/);
-  assert.match(tools.get("subagent_cancel")?.description ?? "", /Other tasks and the main agent continue/);
-  assert.match(tools.get("subagent_cancel")?.description ?? "", /repeated cancellation returns the same terminal state/);
-
-  for (const name of ["subagent_observe", "subagent_cancel"]) {
-    const control = tools.get(name)!;
-    assert.equal(control.renderShell, "self");
-    assert.deepEqual(control.renderCall?.({}, {}, {})?.render(80), []);
-    assert.deepEqual(control.renderResult?.({}, {}, {}, {})?.render(80), []);
-  }
+  assert.deepEqual([...tools.keys()], ["team", "team_board_list", "team_board_read", "team_board_post"]);
+  assert.match(tools.get("team")?.description ?? "", /researcher, worker, reviewer/);
+  assert.match(tools.get("team")?.description ?? "", /implement-review/);
+  assert.match(tools.get("team_board_post")?.description ?? "", /<role> or <role>-<slug>/);
 });
 
 test("formatWorkerInput serializes structured fields into the child user input", () => {

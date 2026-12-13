@@ -1,6 +1,12 @@
+import { stripVTControlCharacters } from "node:util";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Markdown } from "@earendil-works/pi-tui";
-import type { SubagentActivity, SubagentPresentation } from "../../subagents/runtime/types.ts";
+import { Markdown, truncateToWidth } from "@earendil-works/pi-tui";
+import type {
+  SubagentActivity,
+  SubagentPresentation,
+  WorkflowMemberStatus,
+  WorkflowStageStatus,
+} from "../../subagents/runtime/types.ts";
 import type { TaskViewSnapshot } from "./types.ts";
 import { readableProvider, usefulText } from "./text-policy.ts";
 
@@ -24,6 +30,8 @@ export type Theme = {
 };
 export type SubagentDisplayMetadata = { id: string; label: string; presentation?: SubagentPresentation };
 
+const SUPPORTED_WORKFLOW_VERSION = 1;
+
 export const STALLED_THRESHOLD_MS = 15_000;
 export const STATUS_ICON = { running: "◌", success: "●", error: "✗", aborted: "✗", unknown: "?" } as const;
 
@@ -45,8 +53,12 @@ function activityPhrase(metadata: SubagentDisplayMetadata, phrase: "starting" | 
   return metadata.presentation?.activity?.[phrase] ?? fallback;
 }
 
+function singleLine(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function compact(text: string): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
+  const oneLine = singleLine(text);
   return oneLine.length > 100 ? `${oneLine.slice(0, 99).trimEnd()}…` : oneLine;
 }
 
@@ -110,6 +122,25 @@ export function formatDuration(durationMs: number): string {
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
+function observedTeamUsage(workflow: TaskViewSnapshot["workflow"]): string | undefined {
+  const usage = workflow?.teamUsage;
+  if (!usage) return undefined;
+
+  const scope = workflow.teamUsageComplete ? "Observed team usage" : "Observed team usage (incomplete)";
+  return `${scope} · ${formatUsage({ ...usage, cost: { total: usage.cost } })}`;
+}
+
+function scopedUsage(run: TaskViewSnapshot | undefined): string | undefined {
+  const workflow = run?.workflow;
+  const teamUsage = observedTeamUsage(workflow);
+  if (teamUsage) return teamUsage;
+
+  const leadUsage = formatUsage(run?.usage);
+  const incomplete = workflow && !workflow.teamUsageComplete ? "Team usage incomplete" : undefined;
+  if (leadUsage) return `${incomplete ? `${incomplete} · ` : ""}Lead usage only · ${leadUsage}`;
+  return incomplete;
+}
+
 function runSummary(run: TaskViewSnapshot | undefined, metadata: SubagentDisplayMetadata, now = Date.now()): string {
   const tools = run?.activities.filter((item): item is Extract<SubagentActivity, { kind: "tool" }> => item.kind === "tool") ?? [];
   let toolStr: string;
@@ -121,9 +152,19 @@ function runSummary(run: TaskViewSnapshot | undefined, metadata: SubagentDisplay
   } else {
     toolStr = formatToolCount(tools);
   }
-  const usageStr = formatUsage(run?.usage);
+  const usageStr = scopedUsage(run);
   const durStr = formatDuration(runDuration(run, now));
-  return [toolStr, ...(usageStr ? [usageStr] : []), durStr].join(" · ");
+  const workflow = run?.workflow;
+  const cleaningCount = workflow?.cleaningUpCount ?? 0;
+  const activeStage = run?.status === "running" && workflow?.version === SUPPORTED_WORKFLOW_VERSION
+    ? workflow.stages.find((stage) => stage.status === "active")
+    : undefined;
+  const workflowStr = cleaningCount > 0
+    ? `Cleaning up ${cleaningCount} ${cleaningCount === 1 ? "member" : "members"}`
+    : activeStage
+      ? compact(`${activeStage.label}${activeStage.detail ? ` (${activeStage.detail})` : ""}`)
+      : undefined;
+  return [toolStr, ...(usageStr ? [usageStr] : []), durStr, ...(workflowStr ? [workflowStr] : [])].join(" · ");
 }
 
 export function collapsed(run: TaskViewSnapshot | undefined, metadata: SubagentDisplayMetadata, theme: Theme, icon: string = STATUS_ICON[run?.status ?? "running"], now = Date.now(), task?: string, showActivity = true): string {
@@ -133,6 +174,101 @@ export function collapsed(run: TaskViewSnapshot | undefined, metadata: SubagentD
   const idle = idleDuration(run, now);
   const idleSuffix = status === "running" && idle >= STALLED_THRESHOLD_MS ? ` · idle ${formatDuration(idle)}` : "";
   return `${theme.fg(iconColor, icon)} ${title}${showActivity ? theme.fg("muted", ` · ${compact(activity(run, metadata))}`) : ""}\n  ${theme.fg("dim", "└")} ${theme.fg("muted", `${runSummary(run, metadata, now)}${idleSuffix}`)}`;
+}
+
+const STAGE_ICON: Record<WorkflowStageStatus, string> = {
+  completed: "✓",
+  active: "●",
+  skipped: "–",
+  blocked: "✗",
+  aborted: "✗",
+  pending: "○",
+};
+
+const MEMBER_STATUS_LABEL: Record<WorkflowMemberStatus, string> = {
+  pending: "Not started",
+  running: "Running",
+  waiting: "Waiting for subtasks",
+  completed: "Completed",
+  failed: "Failed",
+  aborted: "Cancelled",
+  cleaning_up: "Cleaning up",
+};
+
+export function expandedWorkflow(run: TaskViewSnapshot | undefined, theme: Theme, width: number): string {
+  const workflow = run?.workflow;
+  if (!workflow || width < 1) return "";
+
+  const memberStatus = (status: WorkflowMemberStatus) => status === "cleaning_up" && !(workflow.cleaningUpCount && workflow.cleaningUpCount > 0)
+    ? "Was cleaning up (outcome unknown)"
+    : MEMBER_STATUS_LABEL[status];
+  const sections: string[] = [];
+
+  if (workflow.version === SUPPORTED_WORKFLOW_VERSION && workflow.stages.length > 0) {
+    const stageChain = workflow.stages
+      .map((stage) => `${stage.label} ${STAGE_ICON[stage.status]}${stage.detail ? ` (${stage.detail})` : ""}`)
+      .join(" → ");
+    const stageLines = [
+      theme.fg("muted", truncateToWidth("Workflow", width)),
+      theme.fg("text", truncateToWidth(singleLine(stageChain), width)),
+    ];
+    const scopedMembers = workflow.members.filter((member) => Boolean(member.scope));
+    for (const [index, member] of scopedMembers.entries()) {
+      const branch = index === scopedMembers.length - 1 ? "└" : "├";
+      const row = `  ${branch} ${singleLine(member.id)} · ${memberStatus(member.status)} · ${compact(member.scope ?? "")}`;
+      const color = member.status === "failed" || member.status === "aborted"
+        ? "error"
+        : member.status === "completed"
+          ? "success"
+          : "muted";
+      stageLines.push(theme.fg(color, truncateToWidth(row, width)));
+    }
+    sections.push(stageLines.join("\n"));
+  }
+
+  if (workflow.members.length > 0) {
+    const running = run?.status === "running";
+    const incompleteSuffix = !running && !workflow.teamUsageComplete ? " · Usage incomplete" : "";
+    const memberHeader = running ? "Member usage (so far)" : `Member usage${incompleteSuffix}`;
+    const memberLines = [theme.fg("muted", truncateToWidth(memberHeader, width))];
+    for (const member of workflow.members) {
+      const usage = member.usage;
+      const usageText = usage
+        ? `${member.usageComplete ? "" : "Usage incomplete · "}${formatUsage({ ...usage, cost: { total: usage.cost } })}`
+        : member.status === "pending"
+          ? "Not started"
+          : "Unavailable";
+      const row = `${singleLine(member.id)} · ${memberStatus(member.status)} · ${usageText}`;
+      const color = member.status === "failed" || member.status === "aborted"
+        ? "error"
+        : member.status === "cleaning_up"
+          ? "warning"
+          : member.status === "completed"
+            ? "success"
+            : "muted";
+      memberLines.push(theme.fg(color, truncateToWidth(row, width)));
+    }
+    const teamUsage = observedTeamUsage(workflow);
+    if (teamUsage) memberLines.push(theme.fg("text", truncateToWidth(teamUsage, width)));
+    sections.push(memberLines.join("\n"));
+  }
+
+  if (workflow.posts.length > 0) {
+    const postHeader = workflow.postsTruncated
+      ? `Message stream (showing latest ${workflow.posts.length}/${workflow.totalPosts})`
+      : "Message stream";
+    const postLines = [theme.fg("muted", truncateToWidth(postHeader, width))];
+    for (const post of workflow.posts) {
+      const seq = `#${String(post.sequence).padStart(2, "0")}`;
+      const to = post.assign.length > 0 ? ` → ${post.assign.join(", ")}` : "";
+      const reply = post.replyTo !== undefined ? ` (reply to #${String(post.replyTo).padStart(2, "0")})` : "";
+      const row = `${seq} ${post.author}${to}${reply} · ${compact(post.summary)}`;
+      postLines.push(theme.fg("muted", truncateToWidth(singleLine(row), width)));
+    }
+    sections.push(postLines.join("\n"));
+  }
+
+  return sections.length > 0 ? `\n\n${sections.join("\n\n")}` : "";
 }
 
 export function expandedDetails(run: TaskViewSnapshot | undefined, theme: Theme, width: number): string {

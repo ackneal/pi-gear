@@ -27,7 +27,7 @@ export class SubagentResultComponent extends Text {
     this.run = run;
     this.options = options;
     this.format = format;
-    if (this.live && run?.status !== "running") this.releaseLiveSubscription();
+    if (this.live && run?.status !== "running" && (run?.workflow?.cleaningUpCount ?? 0) === 0) this.releaseLiveSubscription();
     this.syncSpinner();
     this.updateText();
   }
@@ -42,7 +42,7 @@ export class SubagentResultComponent extends Text {
       this.syncSpinner();
       this.updateText();
       this.redraw();
-      if (run.status !== "running") this.releaseLiveSubscription();
+      if (run.status !== "running" && (run.workflow?.cleaningUpCount ?? 0) === 0) this.releaseLiveSubscription();
     });
     this.syncSpinner();
   }

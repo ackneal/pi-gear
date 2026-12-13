@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import type { TaskSnapshot } from "../../subagents/runtime/types.ts";
 import {
   collapsed,
   expandedDetails,
+  expandedWorkflow,
   formatCost,
   formatDuration,
   formatTokens,
@@ -186,7 +189,7 @@ test("collapsed metadata renders tool fraction and usage accurately", () => {
     },
   };
   const collapsedUsage = collapsed(runWithUsage, researcher, theme, "✓", 2_000);
-  assert.match(collapsedUsage, /2\/2 tools · ↑1\.2k ↓450 Σ1\.6k · \$0\.002 · 2s/);
+  assert.match(collapsedUsage, /2\/2 tools · Lead usage only · ↑1\.2k ↓450 Σ1\.6k · \$0\.002 · 2s/);
 });
 
 
@@ -229,4 +232,151 @@ test("notices and error details render only in expanded view, not in collapsed v
   assert.match(expandedText, /Blocked read on \/etc\/passwd/);
   assert.match(expandedText, /Extension error detail/);
   assert.match(expandedText, /Detailed failure reason/);
+});
+
+test("expandedWorkflow renders fixed stages, member status/token usage, and board message stream across parallel, solo, and cleaning-up states", () => {
+  const parallelRun = {
+    status: "running" as const,
+    startedAt: 0,
+    activities: [],
+    workflow: {
+      workflowId: "gear:review",
+      version: 1,
+      stages: [
+        { id: "intake", label: "Receive review task", status: "completed" as const },
+        { id: "scope", label: "Define review scope", status: "completed" as const },
+        { id: "independent_checks", label: "Independent review", optional: true, status: "active" as const, detail: "1/2 complete" },
+        { id: "synthesis", label: "Submit review report", status: "pending" as const },
+      ],
+      members: [
+        {
+          id: "review-lead",
+          role: "Reviewer",
+          status: "waiting" as const,
+          usage: { input: 600, output: 120, cacheRead: 100, cacheWrite: 0, totalTokens: 820, cost: 0.012 },
+          usageComplete: false,
+        },
+        {
+          id: "investigator-1",
+          role: "Independent reviewer",
+          scope: "檢查取消後的 session 清理",
+          status: "completed" as const,
+          usage: { input: 300, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 380, cost: 0.005 },
+          usageComplete: true,
+        },
+        {
+          id: "investigator-2",
+          role: "Independent reviewer",
+          scope: "檢查清理期間的並行名額",
+          status: "running" as const,
+          usageComplete: false,
+        },
+      ],
+      posts: [
+        { sequence: 1, author: "runtime", assign: ["review-lead"], summary: "Review candidate" },
+        { sequence: 2, author: "review-lead", assign: ["investigator-1"], summary: "Inspect independently" },
+        { sequence: 3, author: "review-lead", assign: ["investigator-2"], summary: "Inspect independently" },
+        { sequence: 4, author: "investigator-1", assign: [], replyTo: 2, summary: "Turn result" },
+      ],
+      totalPosts: 6,
+      postsTruncated: true,
+      teamUsage: { input: 900, output: 200, cacheRead: 100, cacheWrite: 0, totalTokens: 1200, cost: 0.017 },
+      teamUsageComplete: false,
+    },
+  };
+
+  const collapsedParallel = collapsed({ ...parallelRun, usage: { input: 5000, output: 1, totalTokens: 5001 } }, researcher, theme);
+  assert.match(collapsedParallel, /Observed team usage \(incomplete\) · ↑1\.0k ↓200 Σ1\.2k/);
+  assert.doesNotMatch(collapsedParallel, /5\.0k/);
+
+  const renderedParallel = expandedWorkflow(parallelRun, theme, 120);
+  assert.match(renderedParallel, /^Workflow$/m);
+  assert.match(renderedParallel, /Receive review task ✓ → Define review scope ✓ → Independent review ● \(1\/2 complete\) → Submit review report ○/);
+  assert.match(renderedParallel, /檢查取消後的 session 清理/);
+  assert.match(renderedParallel, /檢查清理期間的並行名額/);
+  assert.match(renderedParallel, /Member usage \(so far\)/);
+  assert.match(renderedParallel, /^review-lead · Waiting for subtasks · Usage incomplete · ↑700 ↓120 Σ820 · \$0\.012$/m);
+  assert.match(renderedParallel, /^investigator-1 · Completed · ↑300 ↓80 Σ380 · \$0\.005$/m);
+  assert.match(renderedParallel, /^investigator-2 · Running · Unavailable$/m);
+  assert.match(renderedParallel, /^Observed team usage \(incomplete\) · ↑1\.0k ↓200 Σ1\.2k · \$0\.017$/m);
+  assert.doesNotMatch(renderedParallel, /Task total/);
+  assert.match(renderedParallel, /^Message stream \(showing latest 4\/6\)$/m);
+  assert.match(renderedParallel, /#01 runtime → review-lead · Review candidate/);
+  assert.match(renderedParallel, /#04 investigator-1 \(reply to #02\) · Turn result/);
+
+  // Solo workflow marks optional stage as skipped without fake branch lines
+  const soloRun = {
+    status: "success" as const,
+    startedAt: 0,
+    finishedAt: 1000,
+    activities: [],
+    workflow: {
+      workflowId: "gear:review",
+      version: 1,
+      stages: [
+        { id: "intake", label: "Receive review task", status: "completed" as const },
+        { id: "scope", label: "Define review scope", status: "completed" as const },
+        { id: "independent_checks", label: "Independent review", optional: true, status: "skipped" as const, detail: "Not delegated" },
+        { id: "synthesis", label: "Submit review report", status: "completed" as const },
+      ],
+      members: [
+        {
+          id: "review-lead",
+          role: "Reviewer",
+          status: "completed" as const,
+          usageComplete: false,
+        },
+      ],
+      posts: [
+        { sequence: 1, author: "runtime", assign: ["review-lead"], summary: "Review candidate" },
+        { sequence: 2, author: "review-lead", assign: [], replyTo: 1, summary: "Turn result" },
+      ],
+      totalPosts: 2,
+      teamUsageComplete: false,
+    },
+  };
+  const renderedSolo = expandedWorkflow(soloRun, theme, 100);
+  assert.match(renderedSolo, /Independent review – \(Not delegated\)/);
+  assert.doesNotMatch(renderedSolo, /investigator-1/);
+  assert.match(renderedSolo, /Member usage · Usage incomplete/);
+  assert.match(renderedSolo, /^Message stream$/m);
+
+  // Aborted run with a member still cleaning up
+  const cleaningRun = {
+    ...parallelRun,
+    status: "aborted" as const,
+    workflow: {
+      ...parallelRun.workflow,
+      cleaningUpCount: 1,
+      members: [
+        { ...parallelRun.workflow.members[0]!, status: "aborted" as const },
+        { ...parallelRun.workflow.members[1]!, status: "cleaning_up" as const },
+      ],
+    },
+  };
+  const collapsedCleaning = collapsed(cleaningRun, researcher, theme, "✗", 2_000);
+  assert.match(collapsedCleaning, /Cleaning up 1 member/);
+  const renderedCleaning = expandedWorkflow(cleaningRun, theme, 100);
+  assert.match(renderedCleaning, /investigator-1 · Cleaning up/);
+});
+
+test("workflow rows sanitize dynamic text and fit narrow cell widths", () => {
+  const run: TaskSnapshot = {
+    status: "running", startedAt: 0, activities: [],
+    workflow: {
+      workflowId: "review", version: 1, totalPosts: 1, teamUsageComplete: false,
+      stages: [{ id: "scope", label: "階段\u001b[31m\nTitle", detail: "detail\rnext", status: "active" }],
+      members: [{ id: "agent\u0007name", role: "reviewer", scope: "scope\ntext", status: "cleaning_up", usageComplete: false }],
+      posts: [{ sequence: 1, author: "from\u001b[0m\nname", assign: ["to\tname"], summary: "summary\u202e text" }],
+    },
+  };
+
+  const wide = expandedWorkflow(run, theme, 100);
+  assert.match(wide, /階段 Title ● \(detail next\)/);
+  assert.match(wide, /agent name · Was cleaning up \(outcome unknown\) · scope text/);
+  assert.match(wide, /#01 from name → to name · summary text/);
+  assert.match(collapsed(run, researcher, theme), /階段 Title \(detail next\)/);
+  for (const width of [0, 1, 2, 4, 9]) {
+    assert.ok(expandedWorkflow(run, theme, width).split("\n").every((line) => visibleWidth(line) <= width), `width ${width}`);
+  }
 });
