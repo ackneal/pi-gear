@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import { withoutWorkspaceSearch } from "../../runtime/process.ts";
 import { runChildSubagent, type RunChildSubagentOptions } from "../../runtime/runner.ts";
 import type { TaskSnapshot } from "../../runtime/types.ts";
-import { researcherProfile } from "./profile.ts";
+import { loadResearcherProfile, researcherProfile } from "./profile.ts";
 
 export const RESEARCHER_TOOL_NAME = researcherProfile.id;
 
@@ -30,9 +30,14 @@ export function runResearcher(
   options: Omit<RunChildSubagentOptions, "task" | "profile" | "childExtension"> & { workspaceSearch?: boolean },
 ): Promise<TaskSnapshot> {
   const { workspaceSearch = true, ...runOptions } = options;
+  const profile = loadResearcherProfile({
+    agentDir: runOptions.env?.PI_CODING_AGENT_DIR,
+    env: { ...process.env, ...runOptions.env },
+  });
+
   return runChildSubagent({
     ...runOptions,
-    profile: workspaceSearch ? researcherProfile : withoutWorkspaceSearch(researcherProfile),
+    profile: workspaceSearch ? profile : withoutWorkspaceSearch(profile),
     childExtension: new URL("./extension.ts", import.meta.url),
     task,
   });

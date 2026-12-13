@@ -274,10 +274,32 @@ const subagentsConfig = (value: unknown): SubagentExtensionConfig => {
   });
 };
 
+const firecrawlConfig = (value: unknown): NonNullable<ExtensionConfig["firecrawl"]> => {
+  const firecrawl = object(value, "firecrawl");
+  exactKeys(firecrawl, "firecrawl", [], ["apiKey"]);
+  if (firecrawl.apiKey === undefined) return Object.freeze({});
+
+  const label = "firecrawl.apiKey";
+  const ref = object(firecrawl.apiKey, label);
+  if (ref.source === "env") {
+    exactKeys(ref, label, ["source", "name"]);
+    const name = string(ref.name, `${label}.name`);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`${label}.name is invalid`);
+    return Object.freeze({ apiKey: Object.freeze({ source: "env" as const, name }) });
+  }
+  if (ref.source === "keychain") {
+    exactKeys(ref, label, ["source", "service"]);
+    const service = string(ref.service, `${label}.service`);
+    if (!/\S/.test(service)) throw new Error(`${label}.service is invalid`);
+    return Object.freeze({ apiKey: Object.freeze({ source: "keychain" as const, service }) });
+  }
+  throw new Error(`${label}.source is invalid`);
+};
+
 export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
   try {
     const root = object(value, "config");
-    exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents"]);
+    exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "firecrawl"]);
     const filesystem = object(root.filesystem, "filesystem");
     exactKeys(filesystem, "filesystem", ["rules"]);
 
@@ -296,6 +318,7 @@ export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
       ...policy,
       ...(root.lsp === undefined ? {} : { lsp: lspConfig(root.lsp) }),
       ...(root.subagents === undefined ? {} : { subagents: subagentsConfig(root.subagents) }),
+      ...(root.firecrawl === undefined ? {} : { firecrawl: firecrawlConfig(root.firecrawl) }),
     });
   } catch (error) {
     throw new Error(

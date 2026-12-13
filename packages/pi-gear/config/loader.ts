@@ -25,7 +25,7 @@ const withRuntimeDefaults = (config: ExtensionConfig): ExtensionConfig => {
 };
 
 const bundledConfigUrl = new URL("../config.json", import.meta.url);
-const getGlobalConfigPath = (): string => join(getAgentDir(), "gear", "config.json");
+export const getGlobalConfigPath = (agentDir = getAgentDir()): string => join(agentDir, "gear", "config.json");
 
 const readConfig = async (): Promise<string> => {
   try {

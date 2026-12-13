@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BUILTIN_AGENT_DEFINITIONS, WORKER_DEFINITION, RESEARCHER_DEFINITION, REVIEWER_DEFINITION } from "./definitions.ts";
+import { builtinAgentDefinitions } from "./definitions.ts";
 import { AgentRegistry, AgentResolver } from "pi-rostrix";
 
 test("Gear profiles are valid and can be registered and resolved by Rostrix", () => {
   const registry = new AgentRegistry();
 
-  for (const profile of BUILTIN_AGENT_DEFINITIONS) {
+  for (const profile of builtinAgentDefinitions()) {
     registry.register(profile);
   }
 

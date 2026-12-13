@@ -46,7 +46,12 @@ export interface SubagentExtensionConfig {
   readonly stallTimeoutSeconds?: number;
 }
 
+export type SecretSource =
+  | { readonly source: "env"; readonly name: string }
+  | { readonly source: "keychain"; readonly service: string };
+
 export interface ExtensionConfig extends AccessPolicy {
+  readonly firecrawl?: { readonly apiKey?: SecretSource };
   readonly $schema?: string;
   readonly version: 1;
   readonly lsp?: LspConfig;

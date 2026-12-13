@@ -43,10 +43,10 @@ pi update --extensions
 pi-gear loads policy from:
 
 ```text
-~/.pi/agent/pi-gear/config.json
+~/.pi/agent/gear/config.json
 ```
 
-More precisely, it uses `<PI_CODING_AGENT_DIR>/pi-gear/config.json`. If that file does not exist, the repository's [`config.json`](packages/pi-gear/config.json) is used as the default and copyable example. An invalid user config fails closed; pi-gear does not silently fall back to defaults.
+More precisely, it uses `<PI_CODING_AGENT_DIR>/gear/config.json`. If that file does not exist, the repository's [`config.json`](packages/pi-gear/config.json) is used as the default and copyable example. An invalid user config fails closed; pi-gear does not silently fall back to defaults.
 
 Start a user config from `config.json` and retain its schema reference for editor validation, autocomplete, and tooltips:
 
@@ -63,6 +63,22 @@ Start a user config from `config.json` and retain its schema reference for edito
 ```
 
 `$schema` is optional metadata and does not affect runtime behavior. Unknown fields and invalid values are rejected. The complete contract is in [`config.schema.json`](packages/pi-gear/config.schema.json).
+
+## Researcher web search
+
+The researcher uses Exa by default. To use Firecrawl first, add the `firecrawl` entry to the Gear configuration above (`~/.pi/agent/gear/config.json` by default). If you used a separate `gear.json` during testing, move only its `firecrawl` entry. For an environment variable:
+
+```json
+{ "firecrawl": { "apiKey": { "source": "env", "name": "FIRECRAWL_API_KEY" } } }
+```
+
+On macOS, you can name the service of a generic password in Keychain instead:
+
+```json
+{ "firecrawl": { "apiKey": { "source": "keychain", "service": "firecrawl" } } }
+```
+
+Gear reads only the selected source. Do not put the key itself in `config.json`. If the credential cannot be read, Gear warns and uses Exa. Invalid settings are rejected by the shared configuration parser. If no key source is configured, Gear uses Exa without a warning. With a key, the researcher can call Firecrawl search and scrape; it falls back to Exa when Firecrawl is unavailable or does not provide enough evidence.
 
 ## Sandbox configuration
 
