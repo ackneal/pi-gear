@@ -1,6 +1,10 @@
 import type { AgentDefinition } from "pi-rostrix";
 import { WORKER_SYSTEM_PROMPT } from "../subagents/agents/worker/prompt.ts";
-import { RESEARCHER_SYSTEM_PROMPT } from "../subagents/agents/researcher/prompt.ts";
+import { mcpServerConfigs } from "../capabilities/mcp/adapter.ts";
+import type { McpCapabilitySpec } from "../capabilities/mcp/types.ts";
+import { researcherProfile } from "../subagents/agents/researcher/profile.ts";
+import { capabilityToolNames } from "../subagents/runtime/process.ts";
+import type { SubagentProfile } from "../subagents/runtime/types.ts";
 import { REVIEWER_SYSTEM_PROMPT } from "../subagents/agents/reviewer/prompt.ts";
 
 export const WORKER_DEFINITION: AgentDefinition = {
@@ -32,47 +36,35 @@ export const WORKER_DEFINITION: AgentDefinition = {
   },
 };
 
-export const RESEARCHER_DEFINITION: AgentDefinition = {
-  id: "gear:researcher",
-  label: "Gear Researcher",
-  description: "Focused read-only researcher for workspace, GitHub and web search.",
-  prompt: {
-    systemPrompt: RESEARCHER_SYSTEM_PROMPT,
-  },
-  contextFiles: {
-    inherit: "user",
-  },
-  tools: {
-    allow: ["read", "find", "grep", "fff_*", "github_*", "exa_*", "mcp__exa__*", "mcp__gh_grep__*"],
-  },
-  mcpServers: {
-    exa: {
-      url: "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa",
-      exposure: "hidden",
-      toolExposure: {
-        web_search_exa: "direct",
-        web_fetch_exa: "direct",
-      },
+function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
+  const mcp = profile.capabilities.filter((capability): capability is McpCapabilitySpec => capability.kind === "mcp");
+
+  return {
+    id: "gear:researcher",
+    label: "Gear Researcher",
+    description: "Focused read-only researcher for workspace, GitHub and web search.",
+    prompt: {
+      systemPrompt: profile.systemPrompt,
     },
-    gh_grep: {
-      url: "https://mcp.grep.app",
-      exposure: "hidden",
-      toolExposure: {
-        searchGitHub: "direct",
-      },
+    contextFiles: {
+      inherit: "user",
     },
-  },
-  subagents: {
-    maxDepth: 1,
-    maxConcurrent: 2,
-  },
-  supervision: {
-    wakeOn: ["completed", "failed", "stalled"],
-  },
-  extensions: {
-    inherit: "user",
-  },
-};
+    tools: {
+      allow: [...capabilityToolNames(profile.capabilities), "fff_*", "github_*", "exa_*"],
+    },
+    mcpServers: mcpServerConfigs(mcp),
+    subagents: {
+      maxDepth: 1,
+      maxConcurrent: 2,
+    },
+    supervision: {
+      wakeOn: ["completed", "failed", "stalled"],
+    },
+    extensions: {
+      inherit: "user",
+    },
+  };
+}
 
 export const REVIEWER_DEFINITION: AgentDefinition = {
   id: "gear:reviewer",
@@ -104,8 +96,6 @@ export const REVIEWER_DEFINITION: AgentDefinition = {
   },
 };
 
-export const BUILTIN_AGENT_DEFINITIONS = [
-  WORKER_DEFINITION,
-  RESEARCHER_DEFINITION,
-  REVIEWER_DEFINITION,
-] as const;
+export function builtinAgentDefinitions(profile = researcherProfile): readonly AgentDefinition[] {
+  return [WORKER_DEFINITION, createResearcherDefinition(profile), REVIEWER_DEFINITION];
+}

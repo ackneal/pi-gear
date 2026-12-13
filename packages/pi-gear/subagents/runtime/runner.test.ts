@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runResearcher } from "../agents/researcher/index.ts";
 import { PiJsonDecoder } from "./protocol.ts";
 import { reduceSubagentEvent } from "./state.ts";
 import { runChildSubagent } from "./runner.ts";
@@ -89,6 +93,43 @@ test("researcher child arguments isolate the child and use exactly its allowlist
   assert.equal(args[args.indexOf("--model") + 1], "openai/gpt-test");
   assert.equal(args[args.indexOf("--thinking") + 1], "high");
 });
+
+for (const enabled of [false, true]) {
+  test(`researcher launch selects only configured tools (Firecrawl enabled: ${enabled})`, async (t) => {
+    const agentDir = mkdtempSync(join(tmpdir(), "gear-researcher-runner-"));
+    const fixtureKey = "fixture-runner-key";
+    t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+    if (enabled) {
+      mkdirSync(join(agentDir, "gear"));
+      writeFileSync(join(agentDir, "gear", "config.json"), JSON.stringify({ version: 1, filesystem: { rules: [] }, firecrawl: { apiKey: { source: "env", name: "GEAR_TEST_FIRECRAWL_KEY" } } }));
+    }
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: () => true });
+    let args: readonly string[] = [];
+
+    const result = runResearcher("inspect", {
+      onUpdate: () => {},
+      workspaceSearch: false,
+      env: { PI_CODING_AGENT_DIR: agentDir, GEAR_TEST_FIRECRAWL_KEY: fixtureKey },
+      spawnProcess: ((_command: string, received: readonly string[]) => {
+        args = received;
+        return child;
+      }) as never,
+    });
+    child.stdout.emit("data", Buffer.from('{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"report"}]}}\n'));
+    child.emit("close", 0);
+
+    assert.equal((await result).status, "success");
+    assert.deepEqual(args[args.indexOf("--tools") + 1]?.split(","), [
+      "read",
+      ...(enabled ? ["mcp__firecrawl__firecrawl_search", "mcp__firecrawl__firecrawl_scrape"] : []),
+      "mcp__exa__web_search_exa", "mcp__exa__web_fetch_exa", "mcp__gh_grep__searchGitHub",
+    ]);
+    const prompt = args[args.indexOf("--system-prompt") + 1] ?? "";
+    assert.equal(prompt.includes("mcp__firecrawl__firecrawl_search"), enabled);
+    assert.match(prompt, /mcp__exa__web_search_exa/);
+    assert.ok(!args.some((arg) => arg.includes(fixtureKey)));
+  });
+}
 
 test("decoder and reducer bound retained data and aggregate multipart reports", () => {
   const decoder = new PiJsonDecoder();

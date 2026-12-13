@@ -23,6 +23,16 @@ for (const { name, specs, expected } of [
       }],
     ],
   },
+  {
+    name: "preserves an authenticated server header without exposing extra tools",
+    specs: [{ kind: "mcp", id: "test", endpoint: "https://invalid.example/mcp", headers: { Authorization: "Bearer fixture" }, tools: [{ name: "search" }] }],
+    expected: [["test", {
+      url: "https://invalid.example/mcp",
+      headers: { Authorization: "Bearer fixture" },
+      exposure: "hidden",
+      toolExposure: { search: "direct" },
+    }]],
+  },
 ] satisfies { name: string; specs: readonly McpCapabilitySpec[]; expected: unknown[] }[]) {
   test(name, () => {
     const registered: unknown[] = [];

@@ -8,6 +8,8 @@ test("researcher prompt requires bounded, evidence-backed conclusions", () => {
   assert.match(RESEARCHER_SYSTEM_PROMPT, /authoritative sources/);
   assert.match(RESEARCHER_SYSTEM_PROMPT, /distinguish evidence from inference/);
   assert.match(RESEARCHER_SYSTEM_PROMPT, /remaining uncertainty/);
+  assert.match(RESEARCHER_SYSTEM_PROMPT, /mcp__exa__web_search_exa/);
+  assert.doesNotMatch(RESEARCHER_SYSTEM_PROMPT, /firecrawl/i);
 });
 
 test("formatResearcherInput serializes structured research input, omitting absent optional sections", () => {

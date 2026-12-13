@@ -6,6 +6,7 @@ export interface McpCapabilitySpec {
   readonly kind: "mcp";
   readonly id: string;
   readonly endpoint: string;
+  readonly headers?: Record<string, string>;
   readonly tools: readonly McpToolSpec[];
 }
 

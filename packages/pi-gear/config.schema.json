@@ -15,6 +15,35 @@
       "const": 1,
       "description": "pi-gear configuration format version. The current and only supported version is 1."
     },
+    "firecrawl": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional Firecrawl credential reference for the researcher. Do not store the key here.",
+      "properties": {
+        "apiKey": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "name"],
+              "properties": {
+                "source": { "const": "env" },
+                "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "service"],
+              "properties": {
+                "source": { "const": "keychain" },
+                "service": { "type": "string", "pattern": "\\S" }
+              }
+            }
+          ]
+        }
+      }
+    },
     "sandbox": {
       "type": "object",
       "description": "Controls Anthropic Sandbox Runtime integration for Bash.",

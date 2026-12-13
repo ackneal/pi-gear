@@ -7,7 +7,8 @@ import { setupTaskState } from "./context/state/index.ts";
 import { setupExecution } from "./execution/index.ts";
 import { setupLifecycle } from "./lifecycle/index.ts";
 import { setupLsp } from "./lsp/index.ts";
-import { BUILTIN_AGENT_DEFINITIONS } from "./agents/definitions.ts";
+import { builtinAgentDefinitions } from "./agents/definitions.ts";
+import { loadResearcherProfile } from "./subagents/agents/researcher/profile.ts";
 import { setupSubagents } from "./subagents/index.ts";
 import { setupThinkingDisplay } from "./ui/thinking/index.ts";
 import { setupWorkspaceMonitor } from "./ui/monitor/index.ts";
@@ -42,7 +43,7 @@ export async function setupExtension(
       ? { stallTimeoutMs: config.subagents.stallTimeoutSeconds * 1000 }
       : {}),
   });
-  for (const definition of BUILTIN_AGENT_DEFINITIONS) {
+  for (const definition of builtinAgentDefinitions(child ? undefined : loadResearcherProfile())) {
     if (!runtime.getAgent(definition.id)) {
       runtime.registerAgent(definition);
     }
