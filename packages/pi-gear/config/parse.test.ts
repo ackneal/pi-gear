@@ -47,6 +47,27 @@ test("configuration parsing fails closed for invalid shapes and unsafe selectors
   assert.throws(() => parseExtensionConfig({ ...validConfig() as object, $schema: 1 }), /\$schema/);
 });
 
+test("configuration errors identify unknown and missing keys", () => {
+  const cases = [
+    {
+      input: { version: 1, filesystem: { rules: [] }, unknownKey: {} },
+      message: 'Invalid policy configuration: config has invalid keys: unknown "unknownKey"',
+    },
+    {
+      input: { version: 1, filesystem: {} },
+      message: 'Invalid policy configuration: filesystem has invalid keys: missing "rules"',
+    },
+    {
+      input: { version: 1, filesystem: { rule: [] } },
+      message: 'Invalid policy configuration: filesystem has invalid keys: unknown "rule"; missing "rules"',
+    },
+  ];
+
+  for (const { input, message } of cases) {
+    assert.throws(() => parseExtensionConfig(input), { message });
+  }
+});
+
 test("LSP configuration is optional, applies defaults, and is deeply frozen", () => {
   const withoutLsp = parseExtensionConfig(validConfig());
   assert.equal(withoutLsp.lsp, undefined);
