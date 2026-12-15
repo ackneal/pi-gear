@@ -100,8 +100,14 @@ export function setupSubagents(
 
   let sessionContext: ExtensionContext | undefined;
 
+  const stallTimeoutMs = config?.subagents?.stallTimeoutSeconds !== undefined
+    ? config.subagents.stallTimeoutSeconds * 1000
+    : undefined;
+
   const swarm = new SessionSwarm({
     pi,
+    cwd: () => sessionContext?.cwd ?? process.cwd(),
+    ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
     openMember(member, role, run, signal, onEvent) {
       const ctx = sessionContext;
       const cwd = ctx?.cwd ?? process.cwd();

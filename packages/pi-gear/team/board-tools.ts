@@ -16,6 +16,7 @@ const postParameters = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 500, description: "Short update shown on the board." }),
   detail: Type.Optional(Type.String({ maxLength: 4_000, description: "Full detail to read on demand." })),
   assign: Type.Optional(Type.Array(Type.String(), { description: "Member IDs that should act on this post. Omit for a passive update." })),
+  targetFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { description: "Optional declared write-scope paths for an assigned worker; overlapping active worker scopes are rejected." })),
   workItemId: Type.Optional(Type.String({ description: "Related work item ID." })),
   replyTo: Type.Optional(Type.Integer({ minimum: 1, description: "Sequence of the post this replies to in this run." })),
   refs: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 250 }), { maxItems: 8, description: "Opaque evidence references." })),
@@ -49,7 +50,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     post: {
       name: "team_board_post",
       label: "Post to team board",
-      description: "Publish a team board post. Params: summary (required, short title), detail? (full brief or report), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), replyTo? (post sequence), refs? (string[]).",
+      description: "Publish a team board post. Params: summary (required, short title), detail? (full brief or report), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for an assigned worker), replyTo? (post sequence), refs? (string[]).",
       parameters: postParameters,
       async execute(_toolCallId, input) {
         const post = getRun().post(member, input);

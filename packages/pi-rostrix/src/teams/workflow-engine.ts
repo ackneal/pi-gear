@@ -35,7 +35,7 @@ export interface WorkflowTransition {
 export interface WorkflowStageSnapshot {
   readonly id: string;
   readonly label: string;
-  readonly status: "pending" | "active" | "completed";
+  readonly status: "pending" | "active" | "completed" | "skipped";
   readonly owners: readonly string[];
   readonly allowedHandoffs?: readonly string[];
 }
@@ -68,6 +68,7 @@ export class WorkflowEngine {
   private readonly listeners = new Set<WorkflowListener>();
   private readonly history: WorkflowTransition[] = [];
   private readonly completedStages = new Set<string>();
+  private readonly skippedStages = new Set<string>();
   private currentIndex = 0;
   private status: "active" | "completed" = "active";
   private advancing = false;
@@ -90,13 +91,14 @@ export class WorkflowEngine {
   snapshot(): WorkflowSnapshot {
     const currentStage = this.status === "active" ? this.spec.stages[this.currentIndex]!.id : null;
     const stages = Object.freeze(this.spec.stages.map((stage, index) => {
-      const stageStatus: WorkflowStageSnapshot["status"] = this.status === "completed"
-        ? "completed"
-        : index === this.currentIndex
+      const stageStatus: WorkflowStageSnapshot["status"] =
+        this.status === "active" && index === this.currentIndex
           ? "active"
           : this.completedStages.has(stage.id)
             ? "completed"
-            : "pending";
+            : this.skippedStages.has(stage.id)
+              ? "skipped"
+              : "pending";
       return Object.freeze({
         id: stage.id,
         label: stage.label,
@@ -171,10 +173,19 @@ export class WorkflowEngine {
       }
 
       if (isForward) {
+        this.skippedStages.delete(fromStage.id);
         this.completedStages.add(fromStage.id);
+        const endSkipped = nextIndex ?? this.spec.stages.length;
+        for (let i = this.currentIndex + 1; i < endSkipped; i++) {
+          const skippedId = this.spec.stages[i]!.id;
+          this.completedStages.delete(skippedId);
+          this.skippedStages.add(skippedId);
+        }
       } else if (nextIndex !== null) {
         for (let i = nextIndex; i < this.spec.stages.length; i++) {
-          this.completedStages.delete(this.spec.stages[i]!.id);
+          const resetId = this.spec.stages[i]!.id;
+          this.completedStages.delete(resetId);
+          this.skippedStages.delete(resetId);
         }
       }
 

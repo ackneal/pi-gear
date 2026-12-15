@@ -46,7 +46,7 @@ test("posts under the bound identity and forwards board fields without interpret
   const { id } = run.addWork({ title: "Review" });
   const parent = run.post("lead", { summary: "Request", workItemId: id });
   const input = {
-    summary: "Done", detail: "Findings", assign: ["lead"], workItemId: id,
+    summary: "Done", detail: "Findings", assign: ["lead"], targetFiles: ["src/app.ts"], workItemId: id,
     replyTo: parent.sequence, refs: [" file:///opaque#fragment ", "run:opaque"],
   };
 
@@ -57,6 +57,7 @@ test("posts under the bound identity and forwards board fields without interpret
   assert.equal(saved?.author, "reviewer");
   assert.equal(saved?.summary, input.summary);
   assert.deepEqual(saved?.assign, input.assign);
+  assert.deepEqual(saved?.targetFiles, input.targetFiles);
   assert.equal(saved?.workItemId, id);
   assert.equal(saved?.replyTo, parent.sequence);
   assert.deepEqual(saved?.refs, input.refs);

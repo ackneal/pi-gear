@@ -113,3 +113,46 @@ test("WorkflowEngine rejects concurrent advance calls while an async gate is in 
   assert.equal(result.snapshot.currentStage, "second");
   assert.equal(result.snapshot.history.length, 1);
 });
+
+test("WorkflowEngine preserves skipped stage outcomes across forward jumps, completion, and loopback", async () => {
+  const engine = new WorkflowEngine(
+    {
+      id: "implement-review-verify",
+      label: "Implement, review, verify",
+      stages: [
+        { id: "implement", label: "Implement", owners: ["worker"] },
+        { id: "review", label: "Review", owners: ["reviewer"] },
+        { id: "verify", label: "Verify", owners: ["worker"] },
+      ],
+    },
+    { goal: "Ship hotfix" },
+  );
+
+  // Jump forward from implement -> verify, skipping review
+  const jumped = await engine.advance("verify");
+  assert.equal(jumped.advanced, true);
+  assert.deepEqual(
+    jumped.snapshot.stages.map((stage) => [stage.id, stage.status]),
+    [["implement", "completed"], ["review", "skipped"], ["verify", "active"]],
+  );
+
+  // Looping back to review clears its skipped status and resets verify to pending
+  const back = await engine.advance("review");
+  assert.equal(back.advanced, true);
+  assert.deepEqual(
+    back.snapshot.stages.map((stage) => [stage.id, stage.status]),
+    [["implement", "completed"], ["review", "active"], ["verify", "pending"]],
+  );
+
+  // Loop back to implement, then jump again and complete the workflow
+  await engine.advance("implement");
+  await engine.advance("verify");
+  const done = await engine.advance();
+  assert.equal(done.advanced, true);
+  assert.equal(done.snapshot.status, "completed");
+  assert.equal(done.snapshot.currentStage, null);
+  assert.deepEqual(
+    done.snapshot.stages.map((stage) => [stage.id, stage.status]),
+    [["implement", "completed"], ["review", "skipped"], ["verify", "completed"]],
+  );
+});

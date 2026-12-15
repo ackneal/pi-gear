@@ -37,6 +37,7 @@ const MEMBER_ICON = {
 const WORKFLOW_STAGE_ICON = {
   completed: "✓",
   active: "●",
+  skipped: "–",
   pending: "○",
 } as const;
 

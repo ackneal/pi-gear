@@ -21,7 +21,11 @@ export interface TeamRunOptions {
   readonly members: readonly string[];
   readonly hostMember?: string;
   readonly resolveMember?: (member: string) => boolean;
-  readonly validatePost?: (input: { readonly author: string; readonly assign: readonly string[] }) => void;
+  readonly validatePost?: (input: {
+    readonly author: string;
+    readonly assign: readonly string[];
+    readonly targetFiles?: readonly string[];
+  }) => void;
 }
 
 export interface TeamSnapshot {
@@ -38,16 +42,18 @@ export interface BoardPostInput {
   readonly summary: string;
   readonly detail?: string;
   readonly assign?: readonly string[];
+  readonly targetFiles?: readonly string[];
   readonly workItemId?: string;
   readonly replyTo?: number;
   readonly refs?: readonly string[];
 }
 
-export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "refs"> {
+export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "refs" | "targetFiles"> {
   readonly sequence: number;
   readonly author: string;
   readonly createdAt: number;
   readonly assign: readonly string[];
+  readonly targetFiles?: readonly string[];
   readonly refs: readonly string[];
   readonly detailRef?: string;
 }
@@ -228,9 +234,17 @@ export class TeamRun {
     if (typeof summary !== "string" || !summary.trim() || summary.length > 500) throw new Error("A board summary must contain 1–500 characters");
     if (detail !== undefined && (typeof detail !== "string" || detail.length > 4_000)) throw new Error("Board detail must be text of at most 4000 characters");
     if (input.assign !== undefined && !Array.isArray(input.assign)) throw new Error("Board assign must be an array");
+    if (input.targetFiles !== undefined && !Array.isArray(input.targetFiles)) throw new Error("Board targetFiles must be an array");
     if (input.refs !== undefined && !Array.isArray(input.refs)) throw new Error("Board refs must be an array");
 
     const assign = [...new Set(input.assign ?? [])];
+    const rawTargetFiles = input.targetFiles === undefined
+      ? undefined
+      : [...new Set(input.targetFiles.map((file) => (typeof file === "string" ? file.trim() : file)))];
+    if (rawTargetFiles?.some((file) => typeof file !== "string" || !file || file.length > 500)) {
+      throw new Error("Invalid targetFiles");
+    }
+    const targetFiles = rawTargetFiles && rawTargetFiles.length > 0 ? rawTargetFiles : undefined;
     const refs = [...(input.refs ?? [])];
     if (refs.length > 8 || refs.some((ref) => typeof ref !== "string" || !ref.trim() || ref.length > 250)) throw new Error("Invalid evidence references");
 
@@ -249,7 +263,7 @@ export class TeamRun {
     }
     if (this.posts.length === 500) throw new Error("The team board is full");
 
-    this.validatePost?.({ author, assign });
+    this.validatePost?.({ author, assign, ...(targetFiles !== undefined ? { targetFiles } : {}) });
 
     for (const member of resolvedNew) this.registerMember(member);
 
@@ -257,6 +271,7 @@ export class TeamRun {
     const post: BoardPost = Object.freeze({
       sequence: this.posts.length + 1, author, createdAt: Date.now(), summary,
       assign: Object.freeze(assign), refs: Object.freeze(refs),
+      ...(targetFiles !== undefined ? { targetFiles: Object.freeze(targetFiles) } : {}),
       ...(workItemId !== undefined ? { workItemId } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
       ...(detailRef !== undefined ? { detailRef } : {}),

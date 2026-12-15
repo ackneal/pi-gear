@@ -207,3 +207,207 @@ test("SessionSwarm truncates oversized detail in host notifications while preser
 
   await swarm.dispose();
 });
+
+test("SessionSwarm rejects overlapping declared worker targetFiles scopes until released", async () => {
+  const releases = new Map<string, () => void>();
+  const swarm = new SessionSwarm({
+    cwd: () => "/repo",
+    async openMember(member): Promise<RetainedMemberSession> {
+      return {
+        async prompt() {
+          await new Promise<void>((resolve) => { releases.set(member, resolve); });
+        },
+        async abort() {
+          releases.get(member)?.();
+        },
+        async close() {},
+      };
+    },
+  });
+
+  // Assign worker-1 to src/auth/login.ts
+  swarm.currentRun().post("coordinator", {
+    summary: "Edit login",
+    assign: ["worker-1"],
+    targetFiles: ["src/auth/login.ts"],
+  });
+
+  // Immediately (even before microtask dispatch) reject overlapping file or parent dir for worker-2
+  assert.throws(
+    () => swarm.currentRun().post("coordinator", {
+      summary: "Edit same file",
+      assign: ["worker-2"],
+      targetFiles: ["src/auth/../auth/login.ts"],
+    }),
+    /Target files overlap with active worker worker-1/,
+  );
+  assert.throws(
+    () => swarm.currentRun().post("coordinator", {
+      summary: "Edit parent dir",
+      assign: ["worker-2"],
+      targetFiles: ["src/auth"],
+    }),
+    /Target files overlap with active worker worker-1/,
+  );
+
+  // Reject assigning the same targetFiles to multiple workers in a single post
+  assert.throws(
+    () => swarm.currentRun().post("coordinator", {
+      summary: "Shared write",
+      assign: ["worker-2", "worker-3"],
+      targetFiles: ["src/other.ts"],
+    }),
+    /Cannot assign overlapping targetFiles to multiple workers/,
+  );
+
+  // Non-overlapping worker-2 is allowed in parallel
+  assert.doesNotThrow(() => swarm.currentRun().post("coordinator", {
+    summary: "Edit billing",
+    assign: ["worker-2"],
+    targetFiles: ["src/billing/invoice.ts"],
+  }));
+
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  // Complete worker-1 and verify its scope is released for worker-3
+  releases.get("worker-1")?.();
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  assert.doesNotThrow(() => swarm.currentRun().post("coordinator", {
+    summary: "Follow-up on login",
+    assign: ["worker-3"],
+    targetFiles: ["src/auth/login.ts"],
+  }));
+
+  releases.get("worker-2")?.();
+  releases.get("worker-3")?.();
+  await swarm.dispose();
+});
+
+test("SessionSwarm notifies coordinator when a member turn stalls under configured stallTimeoutMs", async () => {
+  const fakePi = createFakePi();
+  let releaseWorker!: () => void;
+  let emitEvent: ((event: unknown) => void) | undefined;
+
+  const swarm = new SessionSwarm({
+    pi: fakePi.pi,
+    stallTimeoutMs: 40,
+    async openMember(_member, _role, _run, _signal, onEvent): Promise<RetainedMemberSession> {
+      emitEvent = onEvent as ((event: unknown) => void) | undefined;
+      return {
+        async prompt() {
+          await new Promise<void>((resolve) => { releaseWorker = resolve; });
+        },
+        async abort() {
+          releaseWorker?.();
+        },
+        async close() {},
+      };
+    },
+  });
+
+  swarm.currentRun().post("coordinator", { summary: "Long work", assign: ["worker-1"] });
+
+  // Emit activity at 20ms to push the stall window forward
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  emitEvent?.({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: {} });
+
+  const notifications = () => fakePi.sent.filter((item) => item.message.customType === "gear:team_notifications");
+  assert.equal(notifications().length, 0);
+
+  // Wait past the stall timeout with no further activity
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(notifications().length, 1);
+  const payload = JSON.parse(notifications()[0]!.message.content) as {
+    deliveries: Array<{ author: string; summary: string; detail?: string }>;
+  };
+  assert.equal(payload.deliveries[0]!.author, "worker-1");
+  assert.match(payload.deliveries[0]!.summary, /turn stalled/);
+
+  releaseWorker();
+  await swarm.dispose();
+});
+
+test("SessionSwarm delivers fallback notification when a turn settles without handoff, without duplicating peer handoffs", async () => {
+  const fakePi = createFakePi();
+  const swarm = new SessionSwarm({
+    pi: fakePi.pi,
+    async openMember(member, _role, run, _signal, onEvent): Promise<RetainedMemberSession> {
+      return {
+        async prompt() {
+          if (member === "worker-1") {
+            // Valid peer handoff: should NOT wake coordinator
+            run.post("worker-1", { summary: "Handing off to reviewer", assign: ["reviewer"] });
+          } else if (member === "reviewer") {
+            // Returns plain assistant text without posting to the board
+            onEvent?.({
+              type: "message_end",
+              message: { role: "assistant", content: [{ type: "text", text: "Plain text review findings" }] },
+            } as never);
+          }
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  swarm.currentRun().post("coordinator", { summary: "Implement and review", assign: ["worker-1"] });
+  for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  const notifications = fakePi.sent.filter((item) => item.message.customType === "gear:team_notifications");
+  assert.equal(notifications.length, 1);
+  const payload = JSON.parse(notifications[0]!.message.content) as {
+    deliveries: Array<{ author: string; summary: string; detail?: string }>;
+  };
+  assert.equal(payload.deliveries.length, 1);
+  assert.equal(payload.deliveries[0]!.author, "reviewer");
+  assert.match(payload.deliveries[0]!.summary, /settled without a board handoff/);
+  assert.match(payload.deliveries[0]!.detail ?? "", /Plain text review findings/);
+
+  await swarm.dispose();
+});
+
+test("SessionSwarm still delivers member failure notifications when the board is at capacity", async () => {
+  const fakePi = createFakePi();
+  let failWorker!: (error: Error) => void;
+
+  const swarm = new SessionSwarm({
+    pi: fakePi.pi,
+    async openMember(): Promise<RetainedMemberSession> {
+      return {
+        async prompt() {
+          await new Promise<void>((_resolve, reject) => { failWorker = reject; });
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  // Post #1 assigns worker-1
+  swarm.currentRun().post("coordinator", { summary: "Run task", assign: ["worker-1"] });
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  // Fill the remaining 499 board slots with passive posts (total = 500)
+  for (let i = 2; i <= 500; i++) {
+    swarm.currentRun().post("coordinator", { summary: `Filler ${i}` });
+  }
+  assert.throws(() => swarm.currentRun().post("coordinator", { summary: "Overflow" }), /board is full/);
+
+  // Fail worker-1 while board is full
+  failWorker(new Error("Upstream provider crashed"));
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+
+  const notifications = fakePi.sent.filter((item) => item.message.customType === "gear:team_notifications");
+  assert.equal(notifications.length, 1);
+  const payload = JSON.parse(notifications[0]!.message.content) as {
+    deliveries: Array<{ author: string; summary: string; detail?: string; sequence?: number }>;
+  };
+  assert.equal(payload.deliveries[0]!.author, "worker-1");
+  assert.equal(payload.deliveries[0]!.summary, "worker-1 turn failed");
+  assert.match(payload.deliveries[0]!.detail ?? "", /Upstream provider crashed/);
+  assert.equal(payload.deliveries[0]!.sequence, undefined);
+
+  await swarm.dispose();
+});
