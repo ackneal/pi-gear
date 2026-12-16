@@ -23,7 +23,6 @@ import {
 } from "../ui/team/renderer.ts";
 
 export const PI_GEAR_ENTRY_PATH = fileURLToPath(new URL("../index.ts", import.meta.url));
-export const TEAM_TOOLS = ["team", "team_board_post", "team_board_list", "team_board_read"] as const;
 
 export function resolveSubagentExtensionOptions(
   agent: ResolvedAgentDefinition,
@@ -96,7 +95,6 @@ export function setupSubagents(
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const settings = setupSubagentSettings(pi);
-  runtime.addDelegationToolNames(TEAM_TOOLS);
 
   let sessionContext: ExtensionContext | undefined;
 
@@ -108,11 +106,22 @@ export function setupSubagents(
     pi,
     cwd: () => sessionContext?.cwd ?? process.cwd(),
     ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
+    resolveTurnPolicy(role) {
+      const agent = runtime.resolveAgent(`gear:${role}`);
+      const { maxDurationSeconds } = agent.supervision;
+      return {
+        id: agent.id,
+        maxConcurrent: agent.subagents.maxConcurrent,
+        ...(maxDurationSeconds !== undefined ? { maxDurationSeconds } : {}),
+      };
+    },
     openMember(member, role, run, signal, onEvent) {
       const ctx = sessionContext;
       const cwd = ctx?.cwd ?? process.cwd();
       const modelSelection = ctx ? settings.resolve(role, ctx) : undefined;
       const resolved = runtime.resolveAgent(`gear:${role}`);
+      // Pi 1.0.2 exposes the registry, but types its runtime field as private.
+      const modelRuntime = ctx?.modelRegistry?.["runtime"];
 
       return openTeamMemberSession(member, run, {
         ...resolveSubagentExtensionOptions(resolved, config),
@@ -120,7 +129,7 @@ export function setupSubagents(
         cwd,
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
         ...(modelSelection?.thinkingLevel ? { thinkingLevel: modelSelection.thinkingLevel } : {}),
-        ...(ctx ? { modelRegistry: ctx.modelRegistry } : {}),
+        ...(modelRuntime ? { modelRuntime } : {}),
         ...(onEvent ? { onEvent } : {}),
         signal,
       });
@@ -176,6 +185,7 @@ export function setupSubagents(
   pi.registerTool({
     name: "team",
     label: "Manage session team",
+    executionMode: "sequential",
     description:
       `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<role>" | "<role>-<slug>"] }) for roles ${TEAMMATE_ROLES.join(", ")}. ` +
       `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?).`,

@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentSession, ModelRegistry, ModelRuntime, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { init, type Runtime } from "pi-rostrix";
 import { builtinAgentDefinitions } from "../agents/definitions.ts";
-import { resolveSubagentExtensionOptions, setupSubagents, TEAM_TOOLS } from "./index.ts";
+import { parseExtensionConfig } from "../config/index.ts";
+import type { ExtensionConfig } from "../config/types.ts";
+import { resolveSubagentExtensionOptions, setupSubagents } from "./index.ts";
+import { createGearWorkflow } from "./workflows.ts";
 
-function createHarness() {
+function createHarness(context?: Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">, config?: ExtensionConfig) {
   const tools = new Map<string, {
     name: string;
     label: string;
     description: string;
+    executionMode?: string;
     execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: ExtensionContext) => Promise<{
       content: Array<{ type: string; text: string }>;
       details: unknown;
@@ -34,8 +41,8 @@ function createHarness() {
   const runtime: Runtime = init(pi, { autoRegisterTaskTools: false, autoRegisterAgentControls: false, autoLoadDefinitions: false });
   for (const def of builtinAgentDefinitions()) runtime.registerAgent(def);
 
-  const services = setupSubagents(pi, undefined, runtime);
-  const ctx = { cwd: process.cwd(), modelRegistry: undefined } as unknown as ExtensionContext;
+  const services = setupSubagents(pi, undefined, runtime, config);
+  const ctx = (context ?? { cwd: process.cwd() }) as ExtensionContext;
 
   return {
     tools,
@@ -57,7 +64,8 @@ function createHarness() {
 test("setupSubagents registers session-scoped team and board tools and supports workflow & reset", async () => {
   const h = createHarness();
   try {
-    assert.deepEqual([...h.tools.keys()].sort(), [...TEAM_TOOLS].sort());
+    assert.deepEqual([...h.tools.keys()].sort(), ["team", "team_board_list", "team_board_post", "team_board_read"]);
+    assert.equal(h.tools.get("team")?.executionMode, "sequential");
 
     const initial = await h.execute("team", { action: "status" });
     const statusData = JSON.parse(initial.content[0]!.text) as { members: Array<{ id: string }>; workflow?: unknown };
@@ -100,6 +108,99 @@ test("setupSubagents registers session-scoped team and board tools and supports 
     const afterSwitchList = await h.execute("team_board_list", {});
     assert.deepEqual(JSON.parse(afterSwitchList.content[0]!.text), []);
   } finally {
+    await h.shutdown();
+  }
+});
+
+test("fix-verify permits reviewer handoffs in the verify stage", async () => {
+  const workflow = createGearWorkflow("fix-verify", { goal: "Verify the fix" });
+  const transition = await workflow.advance();
+
+  assert.equal(transition.snapshot.currentStage, "verify");
+  assert.doesNotThrow(() => workflow.validateHandoff("coordinator", ["reviewer-independent"]));
+  assert.throws(() => workflow.validateHandoff("coordinator", ["researcher"]), /Stage "verify" does not allow handoff/);
+});
+
+test("retained teammates resolve parent-only models without sharing child provider changes", async (t) => {
+  for (const isolated of [false, true]) {
+    await t.test(isolated ? "isolated child provider" : "shared parent runtime", { timeout: 10_000 }, async (t) => {
+      const cwd = await mkdtemp(join(tmpdir(), "gear-team-model-"));
+      t.after(() => rm(cwd, { recursive: true, force: true }));
+      const parentRuntime = await ModelRuntime.create({ authPath: join(cwd, "auth.json"), modelsPath: null, refreshOnCreate: false });
+      const modelConfig = {
+        baseUrl: "https://parent.invalid", apiKey: "test-key", api: "openai-completions" as const,
+        models: [{ id: "custom", name: "Custom", reasoning: false, input: ["text" as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 }],
+      };
+      const provider = "gear-test-runtime-only";
+      const childBaseUrl = "https://child.invalid";
+      const childExtension = join(cwd, "child.ts");
+      if (isolated) {
+        const childConfig = { ...modelConfig, baseUrl: childBaseUrl };
+        await writeFile(childExtension, `export default (pi) => pi.registerProvider(${JSON.stringify(provider)}, ${JSON.stringify(childConfig)});`);
+      }
+      parentRuntime.registerProvider(provider, modelConfig);
+      const registry = new ModelRegistry(parentRuntime);
+      const model = registry.find(provider, "custom");
+      assert.ok(model);
+      const config = parseExtensionConfig({ version: 1, filesystem: { rules: [] }, subagents: {
+        inheritExtensions: "none",
+        ...(isolated ? { extensionPaths: [childExtension] } : {}),
+      } });
+      const h = createHarness({ cwd, model, modelRegistry: registry }, config);
+      const sessions: AgentSession[] = [];
+      t.mock.method(AgentSession.prototype, "prompt", async function (this: AgentSession) {
+        sessions.push(this);
+      });
+      let resolve!: () => void;
+      const settled = new Promise<void>((done) => { resolve = done; });
+      const unsubscribe = h.services.swarm.subscribeTurns(() => {
+        const turn = h.services.swarm.getTurnForPost(1, "worker");
+        if (turn && turn.run.status !== "running") resolve();
+      });
+
+      try {
+        await h.execute("team_board_post", { summary: "Use the selected model", assign: ["worker"] });
+        await settled;
+
+        const turn = h.services.swarm.getTurnForPost(1, "worker");
+        assert.equal(turn?.run.status, "success", turn?.run.error ?? "Expected a successful teammate turn");
+        assert.equal(sessions.length, 1);
+        assert.equal(sessions[0]?.model?.id, model.id);
+        assert.equal(sessions[0]?.model?.provider, provider);
+        assert.equal(sessions[0]?.model?.baseUrl, isolated ? childBaseUrl : model.baseUrl);
+        assert.equal(sessions[0]?.modelRuntime === parentRuntime, !isolated);
+      } finally {
+        unsubscribe();
+        await h.shutdown();
+      }
+      assert.equal(registry.find(provider, model.id)?.baseUrl, modelConfig.baseUrl);
+    });
+  }
+});
+
+test("retained teammates still open cleanly when ExtensionContext omits modelRegistry", { timeout: 10_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "gear-team-no-registry-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const config = parseExtensionConfig({ version: 1, filesystem: { rules: [] }, subagents: { inheritExtensions: "none" } });
+  const h = createHarness({ cwd } as Pick<ExtensionContext, "cwd" | "model" | "modelRegistry">, config);
+  let prompted = 0;
+  t.mock.method(AgentSession.prototype, "prompt", async () => { prompted++; });
+  let resolve!: () => void;
+  const settled = new Promise<void>((done) => { resolve = done; });
+  const unsubscribe = h.services.swarm.subscribeTurns(() => {
+    const turn = h.services.swarm.getTurnForPost(1, "worker");
+    if (turn && turn.run.status !== "running") resolve();
+  });
+
+  try {
+    await h.execute("team_board_post", { summary: "Run without registry", assign: ["worker"] });
+    await settled;
+
+    const turn = h.services.swarm.getTurnForPost(1, "worker");
+    assert.equal(turn?.run.status, "success", turn?.run.error ?? "Expected teammate turn to succeed without modelRegistry");
+    assert.equal(prompted, 1);
+  } finally {
+    unsubscribe();
     await h.shutdown();
   }
 });

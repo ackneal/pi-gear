@@ -7,7 +7,7 @@ const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { loadExtensions } = await import(new URL("./core/extensions/loader.js", sdk).href);
 const { normalizeBuildSystemPromptOptions, buildSystemPrompt } = await import(new URL("./core/system-prompt.js", sdk).href);
 
-test("Gear and Rostrix compose their own prompt contracts through Pi's extension loader", async () => {
+test("Gear team tools compose a board prompt without Rostrix task supervision through Pi's extension loader", async () => {
   const shared = globalThis as typeof globalThis & { [RUNTIME_SYMBOL]?: Runtime };
   const root = fileURLToPath(new URL("../", import.meta.url));
   const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
@@ -32,9 +32,8 @@ test("Gear and Rostrix compose their own prompt contracts through Pi's extension
       }
       const rendered: string = buildSystemPrompt(options);
       const isCoordinator = selectedTools.includes("team");
-      const delegates = selectedTools.some((name) => ["team", "team_board_post"].includes(name));
       assert.ok(rendered.includes("Original role"));
-      assert.equal(rendered.match(/<rostrix_supervision>/g)?.length ?? 0, delegates ? 1 : 0);
+      assert.doesNotMatch(rendered, /<rostrix_supervision>|wakeOn|rostrix:subagent_notifications/);
       assert.equal(rendered.match(/<pi_gear_context>/g)?.length ?? 0, isCoordinator ? 1 : 0);
       if (isCoordinator) {
         assert.match(rendered, /You are coordinator on the session's shared team board/);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { MemberTurnQueue } from "./member-turn-queue.ts";
+import { MemberTurnQueue, type MemberTurnConcurrencyGroup } from "./member-turn-queue.ts";
 
 export type TeamWorkState = Readonly<
   | { status: "pending" | "active"; reason?: never; resultRef?: never }
@@ -71,6 +71,8 @@ export interface BoardDelivery {
 
 export interface TeamExecutionOptions {
   readonly maxConcurrency?: number;
+  /** Each group ID must have one consistent positive limit. Return undefined for ungrouped members. */
+  readonly concurrencyGroup?: (member: string) => MemberTurnConcurrencyGroup | undefined;
   readonly execute: (member: string, deliveries: readonly BoardDelivery[], signal: AbortSignal) => Promise<void>;
   readonly notifyHost?: (delivery: BoardDelivery) => void;
   readonly onRetire?: (member: string) => void | Promise<void>;
@@ -121,6 +123,7 @@ export class TeamRun {
       this.turns = new MemberTurnQueue({
         members: managedMembers,
         maxConcurrency: execution.maxConcurrency ?? 4,
+        ...(execution.concurrencyGroup === undefined ? {} : { concurrencyGroup: execution.concurrencyGroup }),
         execute: execution.execute,
         onStateChange: (member, active) => {
           if (this.status === "closed" || this.memberStates.get(member) === "retired") return;

@@ -16,8 +16,8 @@ import {
   type Theme,
 } from "./format.ts";
 import { Spinner, spinnerFrameAt } from "./spinner.ts";
-import { formatSwarmBoardReport } from "./report.ts";
 import { parseTeammateRole } from "../../team/workflows.ts";
+import type { TaskViewSnapshot } from "./types.ts";
 
 type ToolRenderContext = {
   invalidate?: () => void;
@@ -26,7 +26,11 @@ type ToolRenderContext = {
   isError?: boolean;
 };
 
-type SwarmTurnSource = Pick<SessionSwarm, "getTurn" | "getTurnForPost" | "hasRunningPeerTurns" | "subscribeTurns" | "currentRun">;
+type SwarmTurnSource = Pick<SessionSwarm, "getTurnForPost" | "subscribeTurns" | "currentRun">;
+
+type TurnCard = Pick<MemberTurnSnapshot, "member" | "role" | "task" | "requestDetail"> & {
+  readonly run?: TaskViewSnapshot;
+};
 
 const MEMBER_ICON = {
   active: "●",
@@ -83,13 +87,13 @@ export function emptyRenderCall(): Component {
 }
 
 function formatTurnCardLines(
-  turn: MemberTurnSnapshot,
+  turn: TurnCard,
   expanded: boolean,
   theme: Theme,
   width: number,
   icon: string,
   now: number,
-  unknown = false,
+  showActivity = false,
 ): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
   const metadata = { id: turn.member, label: turn.role };
@@ -100,7 +104,7 @@ function formatTurnCardLines(
     icon,
     now,
     expanded ? undefined : turn.task,
-    unknown,
+    showActivity,
   );
   if (!expanded) {
     return renderWrappedText(head, safeWidth);
@@ -159,13 +163,12 @@ export class BoardAssignResultComponent implements Component {
   private readonly invalidateView: () => void;
   private readonly swarm: SwarmTurnSource;
   private readonly spinner: Spinner;
-  private readonly cachedTurns = new Map<string, MemberTurnSnapshot>();
+  private readonly cards = new Map<string, TurnCard>();
   private unsubscribe: (() => void) | undefined;
   private post!: BoardPost;
   private teammates: readonly string[] = [];
   private options: ToolRenderResultOptions = { expanded: false, isPartial: false };
   private theme!: Theme;
-  private active = false;
 
   constructor(invalidateView: () => void, swarm: SwarmTurnSource) {
     this.invalidateView = invalidateView;
@@ -174,6 +177,7 @@ export class BoardAssignResultComponent implements Component {
   }
 
   update(post: BoardPost, teammates: readonly string[], options: ToolRenderResultOptions, theme: Theme): void {
+    if (this.post !== post) this.cards.clear();
     this.post = post;
     this.teammates = teammates;
     this.options = options;
@@ -183,24 +187,18 @@ export class BoardAssignResultComponent implements Component {
 
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width));
-    const hasAnyTurn = this.teammates.some((member) => this.cachedTurns.has(member));
-    if (!hasAnyTurn && !this.active) {
+    if (this.cards.size === 0) {
       return renderWrappedText(formatBoardPostHeader(this.post, this.post.assign, this.post.summary, this.theme), safeWidth);
     }
 
     const lines: string[] = [];
-    for (const member of this.teammates) {
-      const turn = this.cachedTurns.get(member);
-      if (turn) {
-        const running = turn.run.status === "running";
-        const icon = running ? this.spinner.frame : STATUS_ICON[turn.run.status];
-        const now = running ? Date.now() : (turn.run.finishedAt ?? Date.now());
-        lines.push(...formatTurnCardLines(turn, this.options.expanded, this.theme, safeWidth, icon, now));
-      } else {
-        const role = parseTeammateRole(member) ?? "worker";
-        const head = collapsed(undefined, { id: member, label: role }, this.theme, this.spinner.frame, Date.now(), this.post.summary);
-        lines.push(...renderWrappedText(head, safeWidth));
-      }
+    for (const card of this.cards.values()) {
+      const run = card.run;
+      const status = run?.status ?? "running";
+      const icon = status === "running" ? this.spinner.frame : STATUS_ICON[status];
+      const now = run && status !== "running" ? (run.finishedAt ?? run.startedAt) : Date.now();
+      const showActivity = !run || status === "aborted" || status === "unknown";
+      lines.push(...formatTurnCardLines(card, this.options.expanded && !!run, this.theme, safeWidth, icon, now, showActivity));
     }
     return lines;
   }
@@ -213,32 +211,43 @@ export class BoardAssignResultComponent implements Component {
   }
 
   private refresh(): void {
-    const matched = Number.isSafeInteger(this.post.sequence)
-      && this.post.sequence >= 1
-      && Number.isSafeInteger(this.post.sequence + 1)
-      ? this.swarm.currentRun().listPosts({ before: this.post.sequence + 1, limit: 1 })[0]
-      : undefined;
-    const postInCurrentRun = matched?.sequence === this.post.sequence && matched.createdAt === this.post.createdAt;
+    const run = this.swarm.currentRun();
+    const { sequence } = this.post;
+    // The live tool result and board hold the same post object. Sequence and time can both repeat after reset.
+    const postInCurrentRun = Number.isSafeInteger(sequence)
+      && sequence >= 1
+      && Number.isSafeInteger(sequence + 1)
+      && run.listPosts({ before: sequence + 1, limit: 1 })[0] === this.post;
+    const open = postInCurrentRun && run.snapshot().status === "open";
     let anyActive = false;
 
     for (const member of this.teammates) {
-      const live = postInCurrentRun ? this.swarm.getTurnForPost(this.post.sequence, member) : undefined;
-      if (live) {
-        this.cachedTurns.set(member, live);
-        if (live.run.status === "running") anyActive = true;
-      } else {
-        const cached = this.cachedTurns.get(member);
-        if (cached) {
-          if (cached.run.status === "running") {
-            if (postInCurrentRun) anyActive = true;
-          }
-        } else if (postInCurrentRun) {
-          anyActive = true;
-        }
+      const live = postInCurrentRun ? this.swarm.getTurnForPost(sequence, member) : undefined;
+      const cached = this.cards.get(member);
+      const card = live ?? cached ?? (postInCurrentRun
+        ? { member, role: parseTeammateRole(member) ?? "worker", task: this.post.summary }
+        : undefined);
+      if (!card) continue;
+
+      const retired = postInCurrentRun && run.memberState(member) === "retired";
+      if (card.run && card.run.status !== "running") {
+        this.cards.set(member, card);
+      } else if (open && !retired && (live || !card.run)) {
+        this.cards.set(member, card);
+        anyActive = true;
+      } else if (!cached?.run || cached.run.status === "running") {
+        const finishedAt = Date.now();
+        this.cards.set(member, {
+          ...card,
+          run: {
+            ...(card.run ?? { startedAt: finishedAt, activities: [] }),
+            status: retired ? "aborted" : "unknown",
+            finishedAt,
+          },
+        });
       }
     }
 
-    this.active = anyActive;
     if (anyActive) {
       if (!this.unsubscribe) {
         this.unsubscribe = this.swarm.subscribeTurns(() => {
@@ -342,7 +351,7 @@ export function renderTeamReportMessage(
     ? formatTeamSnapshotExpanded(message.details, theme)
     : typeof message.content === "string"
       ? theme.fg("text", message.content)
-      : formatSwarmBoardReport(message.details as never);
+      : "";
   return padOutput(new Text(text, 0, 0));
 }
 

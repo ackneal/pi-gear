@@ -158,9 +158,7 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   const listeners = new Set<() => void>();
   let invalidations = 0;
   const swarmStub = {
-    getTurn: () => turn,
     getTurnForPost: (seq: number, member: string) => (seq === post.sequence && member === "researcher-1" ? turn : undefined),
-    hasRunningPeerTurns: () => false,
     subscribeTurns: (fn: () => void) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -256,6 +254,99 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   }
   run.close();
 });
+
+for (const transition of ["retire", "reset", "close", "dispose"] as const) {
+  test(`assignment cards stop showing live work after ${transition}`, (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000 });
+    const teammates = ["worker-1", "worker-2", "reviewer-1"];
+    const runOptions = { goal: "Renderer test", members: ["coordinator", ...teammates], hostMember: "coordinator" };
+    const run = new TeamRun(runOptions);
+    let currentRun = run;
+    const post = run.post("coordinator", { summary: "Check assignment lifecycle", assign: teammates });
+    const running: MemberTurnSnapshot = {
+      turnId: "active-turn",
+      member: "worker-2",
+      role: "worker",
+      task: "Active assignment",
+      run: { status: "running", startedAt: Date.now(), activities: [{ kind: "tool", id: "t1", name: "read", status: "running" }] },
+    };
+    const settled: MemberTurnSnapshot = {
+      turnId: "settled-turn",
+      member: "reviewer-1",
+      role: "reviewer",
+      task: "Settled assignment",
+      run: { status: "success", startedAt: 500, finishedAt: 800, activities: [] },
+    };
+    const turns = new Map([[running.member, running], [settled.member, settled]]);
+    const listeners = new Set<() => void>();
+    const emitTurns = () => { for (const listener of listeners) listener(); };
+    let invalidations = 0;
+    const invalidate = () => { invalidations++; };
+    const swarm = {
+      getTurnForPost: (sequence: number, member: string) => (sequence === post.sequence ? turns.get(member) : undefined),
+      subscribeTurns: (listener: () => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      currentRun: () => currentRun,
+    };
+    const result = { content: [], details: post };
+    const options = { expanded: false, isPartial: false };
+    const comp = renderBoardPostResult(result, options, plainTheme, { invalidate }, swarm);
+    assert.ok(comp instanceof BoardAssignResultComponent);
+    try {
+      const initial = comp.render(120).join("\n");
+      assert.match(initial, /⠋ Agent\(worker-1: Check assignment lifecycle\) · Starting worker/);
+      assert.match(initial, /⠋ Agent\(worker-2: Active assignment\)/);
+      assert.match(initial, /● Agent\(reviewer-1: Settled assignment\)/);
+      assert.equal(listeners.size, 1);
+
+      if (transition === "retire") {
+        run.retireMember("worker-1");
+        emitTurns();
+        assert.equal(listeners.size, 1);
+        const invalidationsAfterQueuedRetirement = invalidations;
+        t.mock.timers.tick(100);
+        assert.ok(invalidations > invalidationsAfterQueuedRetirement);
+        const mixed = comp.render(120).join("\n");
+        assert.match(mixed, /✗ Agent\(worker-1: Check assignment lifecycle\) · Worker aborted/);
+        assert.match(mixed, /⠙ Agent\(worker-2: Active assignment\)/);
+        run.retireMember("worker-2");
+      } else if (transition === "reset") {
+        run.close();
+        currentRun = new TeamRun(runOptions);
+        const replacement = currentRun.post("coordinator", { summary: post.summary, assign: teammates });
+        assert.deepEqual(replacement, post);
+        turns.clear();
+        turns.set(running.member, { ...running, task: "Replacement assignment" });
+      } else {
+        if (transition === "dispose") turns.clear();
+        run.close();
+      }
+
+      const invalidationsBeforeTransition = invalidations;
+      emitTurns();
+      assert.equal(invalidations, invalidationsBeforeTransition + 1);
+      const terminal = comp.render(120).join("\n");
+      const icon = transition === "retire" ? "✗" : "?";
+      const activity = transition === "retire" ? "Worker aborted" : "Status unavailable";
+      assert.ok(terminal.includes(`${icon} Agent(worker-1: Check assignment lifecycle) · ${activity}`), terminal);
+      assert.ok(terminal.includes(`${icon} Agent(worker-2: Active assignment) · ${activity}`), terminal);
+      assert.match(terminal, /● Agent\(reviewer-1: Settled assignment\)/);
+      assert.equal(listeners.size, 0);
+
+      t.mock.timers.tick(20_000);
+      assert.equal(invalidations, invalidationsBeforeTransition + 1);
+      assert.equal(renderBoardPostResult(result, options, plainTheme, { invalidate, lastComponent: comp }, swarm), comp);
+      assert.equal(comp.render(120).join("\n"), terminal);
+      assert.equal(listeners.size, 0);
+    } finally {
+      comp.dispose();
+      run.close();
+      currentRun.close();
+    }
+  });
+}
 
 test("board and team tool renderers produce clean single-line collapsed and structured expanded views", () => {
   const post = {

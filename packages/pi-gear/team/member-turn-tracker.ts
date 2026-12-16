@@ -115,6 +115,7 @@ export class MemberTurnTracker {
       this.messageId++;
       this.activeDeltaChars = 0;
       this.activeTurnUsage = undefined;
+      this.latestAssistantText = "";
       return;
     }
 
@@ -182,7 +183,9 @@ export class MemberTurnTracker {
           if (part.type === "thinking") this.recordThinking(index, part.thinking, false);
         });
         const text = msg.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim();
-        if (text) this.latestAssistantText = this.truncate(text);
+        this.latestAssistantText = msg.stopReason === "toolUse" || !text ? "" : this.truncate(text);
+      } else {
+        this.latestAssistantText = "";
       }
       this.onUpdate?.();
       return;
@@ -223,11 +226,11 @@ export class MemberTurnTracker {
     }
   }
 
-  complete(result?: string): MemberTurnSnapshot {
+  complete(result?: string, fallback?: string): MemberTurnSnapshot {
     if (this.status === "running") {
       this.status = "success";
       this.finishedAt = Date.now();
-      const text = result?.trim() || this.latestAssistantText;
+      const text = result?.trim() || this.latestAssistantText || fallback?.trim();
       if (text) this.result = this.truncate(text);
       this.onUpdate?.();
     }

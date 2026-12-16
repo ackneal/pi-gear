@@ -12,9 +12,9 @@ const TEAM_POLICY =
   "worker (read-write implementation and shell commands), " +
   "reviewer (read-only code inspection and verification). " +
   "All teammates inherit user skills. " +
-  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<role>\" | \"<role>-<slug>\"] }) (for example worker-1, worker-2, researcher) to run them lazily and in parallel; idle teammates sleep without token cost and retain their session when assigned again. " +
-  "State clear ownership, non-overlapping file scopes, and done criteria in public board briefs. " +
-  "After assigning work, continue independent work or end your turn; teammates wake you by assigning coordinator. " +
+  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<role>\" | \"<role>-<slug>\"], targetFiles? }) (for example worker-1, worker-2, researcher) to start them on demand, in parallel when possible. Idle teammates retain their sessions for later assignments. " +
+  "State ownership and done criteria in the brief. For parallel edits, assign one worker per post with non-overlapping targetFiles. Gear rejects overlapping declared scopes for different workers while their assignments are queued or running; targetFiles does not restrict file access. " +
+  "After assigning work, continue independent work or end your turn. Teammates wake you by assigning coordinator; passive posts do not wake anyone. Gear also notifies you if a teammate turn fails or ends without a handoff. Notifications wait while you are busy. Use team_board_read with detailRef for full details. " +
   "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, or resetting between unrelated tasks.";
 
 export function setupPromptComposer(pi: ExtensionAPI): void {

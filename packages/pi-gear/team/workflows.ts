@@ -33,7 +33,7 @@ export const BUILTIN_WORKFLOWS: Readonly<Record<string, WorkflowSpec>> = Object.
     description: "Fix a scoped bug or review finding with worker, then verify with reviewer or coordinator.",
     stages: [
       { id: "fix", label: "Fix", owners: ["worker"], allowedHandoffs: ["worker", "reviewer", "coordinator"] },
-      { id: "verify", label: "Verify", owners: ["reviewer", "coordinator"], allowedHandoffs: ["worker", "coordinator"] },
+      { id: "verify", label: "Verify", owners: ["reviewer", "coordinator"], allowedHandoffs: ["worker", "reviewer", "coordinator"] },
     ],
   },
   "research-synthesis": {

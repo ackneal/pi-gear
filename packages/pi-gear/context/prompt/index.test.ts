@@ -80,8 +80,13 @@ test("team guidance defines coordinator role, teammate permissions, user skills,
   assert.match(prompt, /worker \(read-write implementation and shell commands\)/);
   assert.match(prompt, /reviewer \(read-only code inspection and verification\)/);
   assert.match(prompt, /All teammates inherit user skills/);
-  assert.match(prompt, /team_board_post\(\{ summary, detail\?, assign:/);
+  assert.match(prompt, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?/);
+  assert.match(prompt, /one worker per post with non-overlapping targetFiles/);
+  assert.match(prompt, /does not restrict file access/);
   assert.match(prompt, /start_workflow/);
   assert.match(prompt, /implement-review, fix-verify, research-synthesis/);
-  assert.match(prompt, /end your turn; teammates wake you by assigning coordinator/);
+  assert.match(prompt, /end your turn/);
+  assert.match(prompt, /assigning coordinator/);
+  assert.match(prompt, /notifies you if a teammate turn fails or ends without a handoff/);
+  assert.match(prompt, /team_board_read with detailRef/);
 });
