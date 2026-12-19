@@ -1,5 +1,5 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { TeamRun } from "pi-rostrix";
+import { MAX_BOARD_DETAIL_CHARS, type TeamRun } from "pi-rostrix";
 import { Type } from "typebox";
 
 const listParameters = Type.Object({
@@ -12,9 +12,11 @@ const readParameters = Type.Object({
   ref: Type.String({ description: "Opaque detailRef returned by the board." }),
 }, { additionalProperties: false });
 
+const postDetailGuidance = `Full brief or report, up to ${MAX_BOARD_DETAIL_CHARS} characters. For longer content, summarize here and put shared artifact paths in refs when available.`;
+
 const postParameters = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 500, description: "Short update shown on the board." }),
-  detail: Type.Optional(Type.String({ maxLength: 4_000, description: "Full detail to read on demand." })),
+  detail: Type.Optional(Type.String({ maxLength: MAX_BOARD_DETAIL_CHARS, description: postDetailGuidance })),
   assign: Type.Optional(Type.Array(Type.String(), { description: "Member IDs that should act on this post. Omit for a passive update." })),
   targetFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { description: "Optional declared write-scope paths for an assigned worker; overlapping active worker scopes are rejected." })),
   workItemId: Type.Optional(Type.String({ description: "Related work item ID." })),
@@ -50,7 +52,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     post: {
       name: "team_board_post",
       label: "Post to team board",
-      description: "Publish a team board post. Params: summary (required, short title), detail? (full brief or report), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for an assigned worker), replyTo? (post sequence), refs? (string[]).",
+      description: "Publish a team board post. Params: summary (required, short title), detail? (" + postDetailGuidance + "), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for an assigned worker), replyTo? (post sequence), refs? (string[]).",
       parameters: postParameters,
       async execute(_toolCallId, input) {
         const post = getRun().post(member, input);

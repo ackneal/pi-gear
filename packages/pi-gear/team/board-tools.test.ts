@@ -65,6 +65,32 @@ test("posts under the bound identity and forwards board fields without interpret
   assert.deepEqual(other.listPosts(), []);
 });
 
+test("board detail uses the same character limit in the schema and runtime", async (t) => {
+  for (const { character, length, accepted } of [
+    { character: "x", length: 16_000, accepted: true },
+    { character: "x", length: 16_001, accepted: false },
+    { character: "😀", length: 16_000, accepted: true },
+    { character: "😀", length: 16_001, accepted: false },
+  ]) {
+    await t.test(`${length} copies of ${character}`, async () => {
+      const { run, tools: { post, read } } = setup();
+      const input = { summary: "Report", detail: character.repeat(length) };
+
+      assert.equal(Check(post.parameters, input), accepted);
+      if (accepted) {
+        await post.execute("call", input);
+        const [saved] = run.listPosts();
+        assert.ok(saved?.detailRef);
+        const result = await read.execute("call", { ref: saved.detailRef });
+        assert.equal(result.content[0]!.text, input.detail);
+      } else {
+        await assert.rejects(post.execute("call", input), /at most 16000 characters/);
+        assert.deepEqual(run.listPosts(), []);
+      }
+    });
+  }
+});
+
 test("tool schemas reject caller-supplied author and runId", () => {
   const { tools } = setup();
   for (const [schema, input] of [

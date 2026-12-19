@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { MemberTurnQueue, type MemberTurnConcurrencyGroup } from "./member-turn-queue.ts";
 
+export const MAX_BOARD_DETAIL_CHARS = 16_000;
+
 export type TeamWorkState = Readonly<
   | { status: "pending" | "active"; reason?: never; resultRef?: never }
   | { status: "blocked"; reason: string; resultRef?: never }
@@ -235,7 +237,11 @@ export class TeamRun {
 
     const { summary, detail, workItemId, replyTo } = input;
     if (typeof summary !== "string" || !summary.trim() || summary.length > 500) throw new Error("A board summary must contain 1–500 characters");
-    if (detail !== undefined && (typeof detail !== "string" || detail.length > 4_000)) throw new Error("Board detail must be text of at most 4000 characters");
+    // JSON Schema maxLength counts Unicode code points, not UTF-16 code units.
+    if (detail !== undefined && (typeof detail !== "string" || detail.length > MAX_BOARD_DETAIL_CHARS * 2 ||
+        (detail.length > MAX_BOARD_DETAIL_CHARS && [...detail].length > MAX_BOARD_DETAIL_CHARS))) {
+      throw new Error(`Board detail must be text of at most ${MAX_BOARD_DETAIL_CHARS} characters`);
+    }
     if (input.assign !== undefined && !Array.isArray(input.assign)) throw new Error("Board assign must be an array");
     if (input.targetFiles !== undefined && !Array.isArray(input.targetFiles)) throw new Error("Board targetFiles must be an array");
     if (input.refs !== undefined && !Array.isArray(input.refs)) throw new Error("Board refs must be an array");
