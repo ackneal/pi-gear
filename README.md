@@ -167,7 +167,7 @@ Each extension may belong to only one server. `languageIds` must map every confi
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.
 - **`navigation`** — resolves definitions or references with 1-based positions.
 - **`team`** — shows team status, manages optional workflows, retires members, and resets the team.
-- **`team_board_post`** — posts an update or assigns work to named teammates.
+- **`team_board_post`** — posts an update or assigns work to named teammates. `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
 - **`team_board_list`** — lists recent summaries and detail references. Use `cursor` to page through older posts.
 - **`team_board_read`** — opens the full text for a post using its `detailRef`.
 
