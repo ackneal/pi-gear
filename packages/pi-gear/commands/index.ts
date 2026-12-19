@@ -3,7 +3,7 @@ import type { Runtime } from "pi-rostrix";
 import { registerAgentControls } from "pi-rostrix";
 import type { ExecutionServices } from "../execution/index.ts";
 import type { LspServices } from "../lsp/index.ts";
-import type { SubagentServices } from "../subagents/index.ts";
+import type { SubagentServices } from "../team/index.ts";
 import { formatDoctor } from "./doctor.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
 

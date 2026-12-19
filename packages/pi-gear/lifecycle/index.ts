@@ -1,5 +1,4 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { clearSubagentRegistry } from "../ui/subagent/registry.ts";
 import { setupLoopGuard } from "./loop.ts";
 import { FffSidecar } from "./fff.ts";
 import type { FffClient } from "./fff-client.ts";
@@ -29,7 +28,6 @@ export function setupLifecycle(pi: ExtensionAPI, options: LifecycleOptions = {})
   };
 
   pi.on("session_start", async (_event, ctx) => {
-    if (!options.child) clearSubagentRegistry();
     await stopFff();
     startupFailure = undefined;
     if (options.child) return;
@@ -43,7 +41,6 @@ export function setupLifecycle(pi: ExtensionAPI, options: LifecycleOptions = {})
   });
 
   pi.on("session_shutdown", async () => {
-    if (!options.child) clearSubagentRegistry();
     startupFailure = undefined;
     await stopFff();
   });

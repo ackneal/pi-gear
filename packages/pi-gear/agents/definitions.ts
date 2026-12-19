@@ -1,11 +1,11 @@
 import type { AgentDefinition } from "pi-rostrix";
-import { WORKER_SYSTEM_PROMPT } from "../subagents/agents/worker/prompt.ts";
+import { WORKER_SYSTEM_PROMPT } from "./worker/prompt.ts";
 import { mcpServerConfigs } from "../capabilities/mcp/adapter.ts";
 import type { McpCapabilitySpec } from "../capabilities/mcp/types.ts";
-import { researcherProfile } from "../subagents/agents/researcher/profile.ts";
-import { capabilityToolNames } from "../subagents/runtime/process.ts";
-import type { SubagentProfile } from "../subagents/runtime/types.ts";
-import { REVIEWER_SYSTEM_PROMPT } from "../subagents/agents/reviewer/prompt.ts";
+import { researcherProfile } from "./researcher/profile.ts";
+import { capabilityToolNames } from "../team/process.ts";
+import type { SubagentProfile } from "../team/types.ts";
+import { REVIEWER_SYSTEM_PROMPT } from "./reviewer/prompt.ts";
 
 export const WORKER_DEFINITION: AgentDefinition = {
   id: "gear:worker",
@@ -47,6 +47,9 @@ function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
       systemPrompt: profile.systemPrompt,
     },
     contextFiles: {
+      inherit: "user",
+    },
+    skills: {
       inherit: "user",
     },
     tools: {

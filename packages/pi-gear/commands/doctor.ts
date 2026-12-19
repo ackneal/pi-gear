@@ -1,6 +1,6 @@
 import type { SandboxStatus } from "../execution/sandbox/controller.ts";
-import { formatModelSelection } from "../subagents/runtime/model-selection.ts";
-import type { SubagentSummary } from "../subagents/settings.ts";
+import { formatModelSelection } from "../team/model-selection.ts";
+import type { SubagentSummary } from "../team/settings.ts";
 import type { WorkspaceSearchStatus } from "../workspace/service.ts";
 
 const describeDomains = (domains: readonly string[]): string => domains.length > 0 ? domains.join(", ") : "(none)";

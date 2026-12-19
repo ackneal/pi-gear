@@ -8,6 +8,139 @@ import type { AgentSession, AgentSessionEvent, SessionShutdownEvent, ToolCallEve
 import { InProcessSubagentRunner, resolveContextFiles, resolveInheritedExtensionPaths, type SubagentUsage } from "../src/tasks/session-runner.ts";
 import { agent, assistant } from "./runtime-fixtures.ts";
 
+test("retained member session owns one SDK session across prompts", async (t) => {
+  for (const action of ["finish", "abort", "signal", "close"] as const) {
+    await t.test(action, async () => {
+      const order: string[] = [];
+      const controller = new AbortController();
+      let start!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => { start = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let onEvent: ((event: AgentSessionEvent) => void) | undefined;
+      const createSession: NonNullable<ConstructorParameters<typeof InProcessSubagentRunner>[1]> = async () => {
+        order.push("create");
+        return { session: {
+          bindExtensions: async () => { order.push("bind"); },
+          subscribe: (listener) => {
+            onEvent = listener;
+            return () => { onEvent = undefined; order.push("unsubscribe"); };
+          },
+          prompt: async (text) => {
+            order.push(text);
+            if (text === "Second" && action !== "finish") {
+              start();
+              await released;
+              order.push("settled");
+            }
+            onEvent?.({ type: "message_end", message: assistant() });
+          },
+          abort: async () => { order.push("abort"); release(); },
+          extensionRunner: { emit: async (event) => {
+            assert.deepEqual(event, { type: "session_shutdown", reason: "quit" });
+            order.push("shutdown");
+          } },
+          dispose: () => { order.push("dispose"); },
+        } };
+      };
+      const runner = new InProcessSubagentRunner({
+        agent: agent(), signal: controller.signal, onEvent: (event) => order.push(event.type),
+      }, createSession);
+      const member = await runner.openMemberSession();
+
+      try {
+        await member.prompt("First");
+        const second = member.prompt("Second");
+        const outcome = action === "finish" ? second : assert.rejects(second, /closed|Stopped|aborted/);
+        if (action !== "finish") {
+          await started;
+          await assert.rejects(member.prompt("Overlap"), /in progress/);
+          if (action === "abort") await member.abort();
+          if (action === "signal") controller.abort(new Error("Stopped"));
+          if (action === "close") await member.close();
+        }
+        await outcome;
+        if (action === "abort") await member.prompt("After abort");
+        if (action === "signal") await assert.rejects(member.prompt("After signal"), /Stopped/);
+      } finally {
+        await Promise.all([member.close(), member.close()]);
+      }
+
+      await assert.rejects(member.prompt("Too late"), /closed/);
+      assert.deepEqual(order, [
+        "create", "bind", "First", "message_end", "Second",
+        ...(action === "finish" ? [] : ["abort", "settled"]),
+        "message_end",
+        ...(action === "abort" ? ["After abort", "message_end"] : []),
+        "unsubscribe", "shutdown", "dispose",
+      ]);
+    });
+  }
+});
+
+test("retained startup cancelled during factory skips binding and disposes the session", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Cancelled during factory");
+  const calls: string[] = [];
+  const runner = new InProcessSubagentRunner({ agent: agent(), signal: controller.signal }, async () => {
+    controller.abort(reason);
+    return { session: {
+      async bindExtensions() { calls.push("bind"); },
+      subscribe() { calls.push("subscribe"); return () => {}; },
+      async prompt() { calls.push("prompt"); },
+      async abort() { calls.push("abort"); },
+      extensionRunner: { async emit(event) { calls.push(event.type); } },
+      dispose() { calls.push("dispose"); },
+    } };
+  });
+
+  await assert.rejects(runner.openMemberSession(), (error) => error === reason);
+  assert.deepEqual(calls, ["session_shutdown", "dispose"]);
+});
+
+test("retained prompts block late model starts and surface SDK stop errors", async (t) => {
+  for (const mode of ["close during preflight", "SDK error", "SDK abort"] as const) {
+    await t.test(mode, async () => {
+      let proceed!: () => void;
+      let entered!: () => void;
+      const gate = new Promise<void>((resolve) => { proceed = resolve; });
+      const ready = new Promise<void>((resolve) => { entered = resolve; });
+      let modelStarts = 0;
+      let listener: (event: AgentSessionEvent) => void = () => {};
+      const runner = new InProcessSubagentRunner({ agent: agent() }, async () => ({ session: {
+        bindExtensions: async () => {},
+        subscribe: (onEvent) => { listener = onEvent; return () => {}; },
+        async prompt(_text, options) {
+          entered();
+          if (mode === "close during preflight") await gate;
+          options?.preflightResult?.("started");
+          modelStarts++;
+          listener({ type: "message_end", message: assistant({ stopReason: mode === "SDK abort" ? "aborted" : "error", errorMessage: "Model stopped" }) });
+        },
+        abort: async () => {},
+        extensionRunner: { emit: async () => {} },
+        dispose: () => {},
+      } }));
+      const member = await runner.openMemberSession();
+      const prompt = member.prompt("Investigate");
+      const outcome = assert.rejects(prompt, mode === "close during preflight" ? /closed/ : /Model stopped/);
+      try {
+        await ready;
+        if (mode === "close during preflight") {
+          const closing = member.close();
+          proceed();
+          await closing;
+        }
+        await outcome;
+        assert.equal(modelStarts, mode === "close during preflight" ? 0 : 1);
+      } finally {
+        proceed();
+        await member.close();
+      }
+    });
+  }
+});
+
 test("runner collects SDK usage for every terminal path", async (t) => {
   for (const status of ["completed", "failed", "aborted"] as const) {
     await t.test(status, async () => {
@@ -59,11 +192,72 @@ test("runner collects SDK usage for every terminal path", async (t) => {
   }
 });
 
+test("runner distinguishes final assistant text from result fallback", async (t) => {
+  for (const scenario of [
+    { name: "report", content: [{ type: "text", text: "Report" }], result: "Report", marker: true },
+    { name: "textless final message", content: [], result: "Earlier text", marker: false },
+    { name: "blank final text", content: [{ type: "text", text: " \n" }], result: " \n", marker: false },
+    { name: "no assistant message", content: undefined, result: "", marker: false },
+  ] as const) {
+    await t.test(scenario.name, async () => {
+      let listener: (event: AgentSessionEvent) => void = () => {};
+      const runner = new InProcessSubagentRunner({ agent: agent() }, async () => ({
+        session: {
+          bindExtensions: async () => {},
+          subscribe: (callback) => { listener = callback; return () => {}; },
+          prompt: async () => {
+            if (scenario.content === undefined) return;
+            listener({ type: "message_end", message: assistant({ content: [{ type: "text", text: "Earlier text" }], stopReason: "toolUse" }) });
+            listener({ type: "message_end", message: assistant({ content: [...scenario.content] }) });
+          },
+          abort: async () => {},
+          extensionRunner: { emit: async () => {} },
+          dispose: () => {},
+        },
+      }));
+
+      const outcome = await runner.run("Work");
+
+      assert.equal(outcome.status, "completed");
+      assert.equal(outcome.result, scenario.result);
+      assert.equal(outcome.hasFinalAssistantText, scenario.marker);
+    });
+  }
+});
+
+test("runner checks cancellation after SDK preflight before starting the model", async () => {
+  const controller = new AbortController();
+  let modelStarted = false;
+  const runner = new InProcessSubagentRunner({ agent: agent(), signal: controller.signal }, async () => ({
+    session: {
+      bindExtensions: async () => {},
+      subscribe: () => () => {},
+      prompt: async (_text, options) => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        controller.abort(new Error("Stopped in preflight"));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        options?.preflightResult?.("started");
+        modelStarted = true;
+      },
+      abort: async () => {},
+      extensionRunner: { emit: async () => {} },
+      dispose: () => {},
+    },
+  }));
+
+  const outcome = await runner.run("Work");
+
+  assert.equal(modelStarted, false);
+  assert.equal(outcome.status, "aborted");
+  assert.equal(outcome.error, "Stopped in preflight");
+});
+
 test("runner awaits shutdown before disposal on every terminal path", async (t) => {
   for (const scenario of [
     { name: "completed", status: "completed" },
     { name: "prompt failed", status: "failed" },
     { name: "aborted", status: "aborted" },
+    { name: "abort rejected", status: "aborted" },
     { name: "bindExtensions failed", status: "failed" },
     { name: "shutdown rejected", status: "completed" },
   ] as const) {
@@ -71,6 +265,7 @@ test("runner awaits shutdown before disposal on every terminal path", async (t) 
       const controller = new AbortController();
       const order: string[] = [];
       const shutdownError = new Error("Shutdown failed");
+      const aborts = scenario.status === "aborted";
       let disposed = false;
       const session = {
         bindExtensions: async () => {
@@ -80,10 +275,15 @@ test("runner awaits shutdown before disposal on every terminal path", async (t) 
         subscribe: () => () => {},
         prompt: async () => {
           order.push("prompt");
-          if (scenario.name === "aborted") controller.abort(new Error("Stopped"));
+          if (aborts) controller.abort(new Error("Stopped"));
           if (scenario.name === "prompt failed") throw new Error("Prompt failed");
         },
-        abort: async () => { order.push("abort"); },
+        abort: async () => {
+          order.push("abort started");
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          order.push("abort settled");
+          if (scenario.name === "abort rejected") throw new Error("Abort failed");
+        },
         extensionRunner: {
           emit: async (event) => {
             assert.deepEqual(event, { type: "session_shutdown", reason: "quit" });
@@ -112,7 +312,7 @@ test("runner awaits shutdown before disposal on every terminal path", async (t) 
       assert.deepEqual(order, [
         "bind",
         ...(scenario.name === "bindExtensions failed" ? [] : ["prompt"]),
-        ...(scenario.name === "aborted" ? ["abort"] : []),
+        ...(aborts ? ["abort started", "abort settled"] : []),
         "shutdown started", "shutdown settled", "dispose",
       ]);
     });

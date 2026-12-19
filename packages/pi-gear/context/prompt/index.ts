@@ -4,10 +4,18 @@ const PLAN_POLICY =
   "Use task_state for multi-step tasks that require tracking progress. " +
   "Mark a step complete only after its doneWhen condition is met. " +
   "Update the plan only when the remaining steps are no longer valid.";
-const RESEARCH_POLICY = "Use researcher for focused read-only research needing authoritative or current sources. Preserve exact identifiers and quoted terms in delegated questions. Ask one bounded question; require a conclusion, evidence, and uncertainty. Researchers do not modify files or state; you own decisions and changes. Parallelize independent research. Avoid trivial delegation.";
-const WORKER_POLICY = "For non-trivial work, use workers to speed up two or more independent ready tasks with disjoint files. Do not parallelize dependencies or overlapping edits. Workers should satisfy focused completion checks. Keep integration and final verification in the main agent.";
-const REVIEW_POLICY = "Use reviewer for independent read-only review when requested or after non-trivial code changes pass focused checks. Pass the change scope, requirements or intent in context, and applicable coding or review skill paths in skills. Avoid trivial delegation. Reviewer does not modify files; evaluate findings, fix confirmed issues, and re-verify in the main agent.";
-const SUBAGENT_POLICY = "Dispatch does not require observation. Notifications depend on each task's returned wakeOn triggers. For independent work with completion notification enabled, continue other useful work or end the turn. Use subagent_observe only for a current-step dependency or diagnosing progress, using bounded waits without polling. Cancel or redispatch narrower work when stalled, repeatedly failing, unnecessary, or over budget. Do not edit an active worker's targetFiles. Worker and reviewer inherit user skills automatically; researchers do not inherit skills, so provide the absolute path for any project-local or extra skill needed.";
+
+const TEAM_POLICY =
+  "You are coordinator on the session's shared team board (team_board_post, team_board_list, team_board_read). " +
+  "Available teammate roles by permissions and responsibility: " +
+  "researcher (read-only workspace, GitHub, and web search), " +
+  "worker (read-write implementation and shell commands), " +
+  "reviewer (read-only code inspection and verification). " +
+  "All teammates inherit user skills. " +
+  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<role>\" | \"<role>-<slug>\"], targetFiles? }) (for example worker-1, worker-2, researcher) to start them on demand, in parallel when possible. Idle teammates retain their sessions for later assignments. " +
+  "State ownership and done criteria in the brief. For parallel edits, assign one worker per post with non-overlapping targetFiles. Gear rejects overlapping declared scopes for different workers while their assignments are queued or running; targetFiles does not restrict file access. " +
+  "After assigning work, continue independent work or end your turn. Teammates wake you by assigning coordinator; passive posts do not wake anyone. Gear also notifies you if a teammate turn fails or ends without a handoff. Notifications wait while you are busy. Use team_board_read with detailRef for full details. " +
+  "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, or resetting between unrelated tasks.";
 
 export function setupPromptComposer(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event) => ({
@@ -29,17 +37,12 @@ export function composePrompt(
 
   if (selectedTools === undefined) return base;
   const plan = selectedTools.includes("task_state");
-  const research = selectedTools.includes("researcher");
-  const worker = selectedTools.includes("worker");
-  const reviewer = selectedTools.includes("reviewer");
-  if (!plan && !research && !worker && !reviewer) return base;
+  const team = selectedTools.includes("team");
+  if (!plan && !team) return base;
 
   const sections: string[] = [];
   if (plan) sections.push(`Plan:\n${PLAN_POLICY}`);
-  if (research) sections.push(`Research:\n${RESEARCH_POLICY}`);
-  if (worker) sections.push(`Worker:\n${WORKER_POLICY}`);
-  if (reviewer) sections.push(`Review:\n${REVIEW_POLICY}`);
-  if (research || worker || reviewer) sections.push(`Subagents:\n${SUBAGENT_POLICY}`);
+  if (team) sections.push(`Team:\n${TEAM_POLICY}`);
 
   return `${base}\n\n<pi_gear_context>\n${sections.join("\n\n")}\n</pi_gear_context>`;
 }

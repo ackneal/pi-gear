@@ -37,12 +37,15 @@ const exactKeys = (
   optional: readonly string[] = [],
 ): void => {
   const allowed = new Set([...keys, ...optional]);
-  if (
-    Object.keys(value).some((key) => !allowed.has(key)) ||
-    keys.some((key) => !Object.hasOwn(value, key))
-  ) {
-    throw new Error(`${name} has invalid keys`);
-  }
+  const unknown = Object.keys(value).filter((key) => !allowed.has(key));
+  const missing = keys.filter((key) => !Object.hasOwn(value, key));
+  if (unknown.length === 0 && missing.length === 0) return;
+
+  const details = [
+    ...(unknown.length > 0 ? [`unknown ${unknown.map((key) => JSON.stringify(key)).join(", ")}`] : []),
+    ...(missing.length > 0 ? [`missing ${missing.map((key) => JSON.stringify(key)).join(", ")}`] : []),
+  ];
+  throw new Error(`${name} has invalid keys: ${details.join("; ")}`);
 };
 
 const optionalSchema = (value: unknown): string | undefined => {

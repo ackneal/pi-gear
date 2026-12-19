@@ -3,7 +3,7 @@ import {
   visibleWidth,
   type Component,
 } from "@earendil-works/pi-tui";
-import type { Theme } from "../subagent/format.ts";
+import type { Theme } from "../team/format.ts";
 import {
   formatCwd,
   formatTokens,

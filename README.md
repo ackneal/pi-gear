@@ -8,7 +8,7 @@
 - **Filesystem policy** for Pi's `read`, `edit`, and `write` tools, including path normalization and symlink-aware checks.
 - **Network policy and approvals** for sandboxed Bash.
 - **Task state and Plan UI** through the `task_state` tool.
-- **Read-only research, worker, and reviewer subagents** with configurable model defaults.
+- **Session team** with read-only researchers and reviewers, implementation workers, and configurable model defaults.
 - **LSP tools** for diagnostics, definitions, and references.
 - **Loop guard** advisory check-ins during long agent runs.
 
@@ -162,34 +162,39 @@ Each extension may belong to only one server. `languageIds` must map every confi
 - **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), filesystem/network behavior, subagent settings, and LSP availability.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
+- **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
 - **`task_state`** — manages a goal, outcome steps, constraints, and decision-relevant findings.
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.
 - **`navigation`** — resolves definitions or references with 1-based positions.
-- **`researcher`** — delegates focused read-only research to a child agent session.
-- **`worker`** — delegates bounded implementation work to a child agent session.
-- **`reviewer`** — delegates focused read-only code review to a child agent session.
-
-These tools create in-memory child sessions in the host process. Children receive explicit task inputs rather than a copy of the parent conversation. Their tool and extension setup is scoped to the child session; this is not an OS process isolation boundary.
-
-Expanded Agent results show the task, all retained tool-call summaries, and then the answer. Activity omits raw tool output and thinking. Older activity is marked when the runtime retention limit drops entries.
-
-Rostrix retains up to 100 settled task records in memory by default. It removes older records after runner cleanup, without removing running tasks or pending notification payloads. SDK callers can set `TaskControllerOptions.maxRetainedTasks` to a positive integer. Gear can still observe saved completion results from the session history; standalone Rostrix status and wait calls report removed records as not found. This limit does not truncate saved session history.
+- **`team`** — shows team status, manages optional workflows, retires members, and resets the team.
+- **`team_board_post`** — posts an update or assigns work to named teammates. `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
+- **`team_board_list`** — lists recent summaries and detail references. Use `cursor` to page through older posts.
+- **`team_board_read`** — opens the full text for a post using its `detailRef`.
 
 Successful Pi `edit` and `write` calls synchronize matching LSP files and report new or changed diagnostics automatically.
 
-## Agent definitions and execution
+## Session team
 
-An agent definition describes a role and its policies. Resolving it applies definition inheritance and supplied parent limits; it does not create a session or start a task.
+Pi acts as the coordinator. It can assign work to `researcher` for read-only research, `worker` for implementation, or `reviewer` for read-only code inspection and verification. Use an ID such as `worker-auth` or `reviewer-tests` to give separate assignments to multiple teammates of the same role. There is no team startup step. For example, the coordinator can call:
 
-Activating a definition applies tools, MCP registrations, and prompt settings to the existing session. It preserves conversation history, but changes the context supplied to later model calls. Activation does not select a different model or thinking level.
+```js
+team_board_post({
+  summary: "Cover the missing login case",
+  detail: "Add a regression test for an expired session. Stop when the focused test passes.",
+  assign: ["worker-auth"],
+  targetFiles: ["src/auth/login.test.ts"],
+})
+```
 
-Delegating a task creates a child session with its own conversation history. The current runner prefixes the task input with the resolved role prompt. It applies tool restrictions and child MCP configuration, and selects an explicitly requested model before the definition's preferred model.
+For parallel edits, use one post per worker and declare non-overlapping paths in `targetFiles`. Gear rejects overlapping declared scopes between different workers while their assignments are queued or running. Omitted scopes are not checked, and `targetFiles` does not grant or restrict file access; filesystem and sandbox policy still apply.
 
-Skills allow/deny, model fallback, and the definition's `reviewIntervalSeconds` and `maxDurationSeconds` fields are parsed but are not execution guarantees. The explicit task timeout is enforced separately. `maxConcurrent` currently limits active tasks for a target agent ID, not the number of children a parent can launch.
+Teammates start on demand and retain their own in-memory child sessions. They receive only the new assignments, not the coordinator's conversation. Different members can work in parallel within the team and agent limits; an already busy member queues new assignments. Turn duration limits apply to active turns, not idle sessions. Teammates inherit user skills and use the main model and thinking level by default. Use `/gear:subagent-model` to override these defaults by role. Child sessions have their own tools and extensions, but run in the same OS process.
 
-Background completion notifications follow each task's `wakeOn` settings. Notifications wait while the parent is busy and are delivered after its current run settles. Ending a parent turn does not cancel the task or close the session.
+A teammate hands off by assigning the next member or `coordinator` in a board post. A post without `assign` is a passive update and does not wake anyone. Gear notifies the coordinator when assigned to a post or when a teammate turn fails, stalls, or ends without a handoff. These notifications queue while the coordinator is busy. The coordinator can end its turn without stopping teammates. Use `team_board_read` for full post details when a notification includes a `detailRef`.
 
-### Developer API
+Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules. Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
+
+## Developer API
 
 ```ts
 import { init } from "pi-rostrix";
@@ -199,7 +204,11 @@ const runtime = init(pi);
 
 `init(pi, options?)` returns the shared `Runtime`. Options `autoLoadDefinitions`, `autoRegisterTaskTools`, and `autoRegisterAgentControls` default to enabled. Later calls can enable disabled features without duplicate registration or replacement of runtime state.
 
-Shutdown cancels active tasks and disposes the runtime; reload creates a new runtime. Gear tools return a `taskId`; pass it to `subagent_observe` or `subagent_cancel`.
+An agent definition describes a role and its policies. Resolving it applies definition inheritance and supplied parent limits without creating a session or starting a task. Activating it applies tools, MCP registrations, and prompt settings to the existing session without changing conversation history, model, or thinking level.
+
+Rostrix also supports standalone delegation. When enabled, its `delegate` tool returns a `taskId` for `subagent_observe` or `subagent_cancel`, and background notifications follow each task's `wakeOn` settings. Rostrix retains up to 100 settled task records in memory by default; SDK callers can set `TaskControllerOptions.maxRetainedTasks` to a positive integer. Gear's board tools use post sequences and `detailRef` values instead of task IDs.
+
+Shutdown cancels active tasks and disposes the runtime; reload creates a new runtime.
 
 ## Security behavior and limitations
 

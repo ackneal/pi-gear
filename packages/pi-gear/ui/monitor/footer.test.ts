@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { TaskRecord } from "pi-rostrix";
-import type { Theme } from "../subagent/format.ts";
+import type { Theme } from "../team/format.ts";
 import {
   renderFooterLine1,
   renderFooterLine2,

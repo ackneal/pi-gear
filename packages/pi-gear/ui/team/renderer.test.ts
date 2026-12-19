@@ -1,0 +1,428 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { TeamRun } from "pi-rostrix";
+import { MemberTurnTracker } from "../../team/member-turn-tracker.ts";
+import type { MemberTurnSnapshot, SwarmStatusSnapshot } from "../../team/swarm.ts";
+import type { Theme } from "./format.ts";
+import {
+  BoardAssignResultComponent,
+  PeerTurnRedrawDriver,
+  renderBoardListResult,
+  renderBoardPostResult,
+  renderBoardReadResult,
+  renderMemberTurnMessage,
+  renderTeamReportMessage,
+  renderTeamResult,
+} from "./renderer.ts";
+
+const plainTheme: Theme = {
+  fg: (_color, text) => text,
+  bold: (text) => text,
+};
+
+test("MemberTurnTracker captures tool activities, thinking, and token usage across assistant turns", () => {
+  let updates = 0;
+  const tracker = new MemberTurnTracker({
+    turnId: "turn-1",
+    member: "worker-1",
+    role: "worker",
+    task: "Implement LRU cache",
+    requestDetail: "Write /tmp/lru.ts with tests",
+    onUpdate: () => { updates++; },
+  });
+
+  tracker.handleEvent({
+    type: "tool_execution_start",
+    toolCallId: "tc-1",
+    toolName: "read",
+    args: { path: "src/index.ts" },
+  } as unknown as AgentSessionEvent);
+  tracker.handleEvent({
+    type: "tool_execution_end",
+    toolCallId: "tc-1",
+    toolName: "read",
+    result: "ok",
+    isError: false,
+  } as unknown as AgentSessionEvent);
+  tracker.handleEvent({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "Done implementing." }],
+      usage: { input: 1_000, output: 250, cacheRead: 200, cacheWrite: 0, totalTokens: 1_450, cost: { total: 0.012 } },
+    },
+  } as unknown as AgentSessionEvent);
+
+  const settled = tracker.complete("Posted diff to board");
+  assert.ok(updates >= 3);
+  assert.equal(settled.run.status, "success");
+  assert.equal(settled.run.activities.length, 1);
+  assert.equal(settled.run.activities[0]?.kind, "tool");
+  assert.equal(settled.run.usage?.input, 1_000);
+  assert.equal(settled.run.usage?.output, 250);
+  assert.equal(settled.run.usage?.cost?.total, 0.012);
+  assert.equal(settled.run.result, "Posted diff to board");
+});
+
+test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver stays zero-height", () => {
+  const settledTurn: MemberTurnSnapshot = {
+    turnId: "turn-2",
+    member: "researcher-1",
+    role: "researcher",
+    task: "Inspect teams modules",
+    requestDetail: "Read packages/pi-rostrix/src/teams/*",
+    run: {
+      status: "success",
+      startedAt: 1_000,
+      finishedAt: 5_200,
+      activities: [{ kind: "tool", id: "t1", name: "read", status: "success" }],
+      usage: { input: 1_200, output: 300, totalTokens: 1_500, cost: { total: 0.008 } },
+      result: "Found 3 modules.",
+    },
+  };
+  const { finishedAt: _doneAt, ...runningBase } = settledTurn.run;
+  const runningTurn: MemberTurnSnapshot = {
+    ...settledTurn,
+    run: { ...runningBase, status: "running" },
+  };
+
+  let currentTurn: MemberTurnSnapshot = runningTurn;
+  const liveComp = renderMemberTurnMessage(
+    { details: runningTurn },
+    { expanded: false, outputPad: 0 },
+    plainTheme,
+    { getTurn: (id) => (id === "turn-2" ? currentTurn : undefined) },
+  );
+  assert.ok(liveComp);
+  const runningText = liveComp.render(120).join("\n");
+  assert.match(runningText, /Agent\(researcher-1: Inspect teams modules\)/);
+  assert.doesNotMatch(runningText, /● Agent/);
+
+  currentTurn = settledTurn;
+  const settledText = liveComp.render(120).join("\n");
+  assert.match(settledText, /● Agent\(researcher-1: Inspect teams modules\)/);
+  assert.match(settledText, /1\/1 tools/);
+  assert.match(settledText, /\$0\.008/);
+
+  const expandedComp = renderMemberTurnMessage({ details: settledTurn }, { expanded: true, outputPad: 0 }, plainTheme);
+  assert.ok(expandedComp);
+  const expandedText = expandedComp.render(120).join("\n");
+  assert.match(expandedText, /Read packages\/pi-rostrix\/src\/teams\/\*/);
+  assert.match(expandedText, /Found 3 modules\./);
+
+  let renders = 0;
+  let runningPeer = true;
+  const listeners = new Set<() => void>();
+  const driver = new PeerTurnRedrawDriver(
+    {
+      hasRunningPeerTurns: () => runningPeer,
+      subscribeTurns: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    },
+    { requestRender: () => { renders++; } } as never,
+  );
+  try {
+    assert.deepEqual(driver.render(), []);
+    runningPeer = false;
+    for (const fn of listeners) fn();
+    assert.ok(renders >= 1);
+  } finally {
+    driver.dispose();
+  }
+});
+
+test("renderBoardPostResult renders live Agent(member) cards in place when assigning teammates", () => {
+  const run = new TeamRun({
+    goal: "Renderer test",
+    members: ["coordinator", "researcher-1"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
+    summary: "Inspect renderer",
+    assign: ["researcher-1"],
+  });
+  let turn: MemberTurnSnapshot = {
+    turnId: "turn-inline",
+    member: "researcher-1",
+    role: "researcher",
+    task: "Inspect renderer",
+    run: {
+      status: "running",
+      startedAt: Date.now(),
+      activities: [{ kind: "tool", id: "t1", name: "read", status: "running" }],
+    },
+  };
+  const listeners = new Set<() => void>();
+  let invalidations = 0;
+  const swarmStub = {
+    getTurnForPost: (seq: number, member: string) => (seq === post.sequence && member === "researcher-1" ? turn : undefined),
+    subscribeTurns: (fn: () => void) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    currentRun: () => run,
+  };
+
+  const comp = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { invalidate: () => { invalidations++; }, args: { assign: ["researcher-1"], summary: "Inspect renderer" } },
+    swarmStub,
+  );
+  assert.ok(comp instanceof BoardAssignResultComponent);
+  try {
+    const runningText = comp.render(120).join("\n");
+    assert.match(runningText, /Agent\(researcher-1: Inspect renderer\)/);
+    assert.match(runningText, /0\/1 tools/);
+
+    turn = {
+      ...turn,
+      run: {
+        status: "success",
+        startedAt: 1_000,
+        finishedAt: 3_500,
+        activities: [{ kind: "tool", id: "t1", name: "read", status: "success" }],
+        usage: { input: 500, output: 100, totalTokens: 600, cost: { total: 0.004 } },
+      },
+    };
+    for (const fn of listeners) fn();
+    assert.ok(invalidations >= 1);
+    const doneText = comp.render(120).join("\n");
+    assert.match(doneText, /● Agent\(researcher-1: Inspect renderer\)/);
+    assert.match(doneText, /\$0\.004/);
+    assert.equal(listeners.size, 0);
+  } finally {
+    comp.dispose();
+  }
+
+  // Historical post from a prior run (same sequence, different timestamp) ignores current run's turn and does not spin
+  const stalePost = { ...post, createdAt: post.createdAt - 10_000 };
+  const staleComp = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: stalePost },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { assign: ["researcher-1"], summary: "Inspect renderer" } },
+    swarmStub,
+  );
+  assert.ok(staleComp instanceof BoardAssignResultComponent);
+  try {
+    assert.match(staleComp.render(120).join("\n"), /● Board #1 → researcher-1 · Inspect renderer/);
+    assert.equal(listeners.size, 0);
+  } finally {
+    staleComp.dispose();
+  }
+
+  // Posts beyond page size 50 and invalid sequences do not throw
+  let post55 = post;
+  for (let i = 2; i <= 55; i++) {
+    post55 = run.post("coordinator", { summary: `Post ${i}`, assign: ["researcher-1"] });
+  }
+  const comp55 = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post55 },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { assign: ["researcher-1"], summary: "Post 55" } },
+    { ...swarmStub, getTurnForPost: (seq, member) => (seq === 55 && member === "researcher-1" ? turn : undefined) },
+  );
+  assert.ok(comp55 instanceof BoardAssignResultComponent);
+  try {
+    assert.match(comp55.render(120).join("\n"), /● Agent\(researcher-1: Inspect renderer\)/);
+  } finally {
+    comp55.dispose();
+  }
+
+  for (const badSeq of [0, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+    const badPost = { ...post, sequence: badSeq };
+    const badComp = renderBoardPostResult(
+      { content: [{ type: "text", text: "{}" }], details: badPost },
+      { expanded: false, isPartial: false },
+      plainTheme,
+      { args: { assign: ["researcher-1"], summary: "Inspect renderer" } },
+      swarmStub,
+    );
+    assert.ok(badComp instanceof BoardAssignResultComponent);
+    try {
+      assert.match(badComp.render(120).join("\n"), /● Board #.*→ researcher-1 · Inspect renderer/);
+      assert.equal(listeners.size, 0);
+    } finally {
+      badComp.dispose();
+    }
+  }
+  run.close();
+});
+
+for (const transition of ["retire", "reset", "close", "dispose"] as const) {
+  test(`assignment cards stop showing live work after ${transition}`, (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1_000 });
+    const teammates = ["worker-1", "worker-2", "reviewer-1"];
+    const runOptions = { goal: "Renderer test", members: ["coordinator", ...teammates], hostMember: "coordinator" };
+    const run = new TeamRun(runOptions);
+    let currentRun = run;
+    const post = run.post("coordinator", { summary: "Check assignment lifecycle", assign: teammates });
+    const running: MemberTurnSnapshot = {
+      turnId: "active-turn",
+      member: "worker-2",
+      role: "worker",
+      task: "Active assignment",
+      run: { status: "running", startedAt: Date.now(), activities: [{ kind: "tool", id: "t1", name: "read", status: "running" }] },
+    };
+    const settled: MemberTurnSnapshot = {
+      turnId: "settled-turn",
+      member: "reviewer-1",
+      role: "reviewer",
+      task: "Settled assignment",
+      run: { status: "success", startedAt: 500, finishedAt: 800, activities: [] },
+    };
+    const turns = new Map([[running.member, running], [settled.member, settled]]);
+    const listeners = new Set<() => void>();
+    const emitTurns = () => { for (const listener of listeners) listener(); };
+    let invalidations = 0;
+    const invalidate = () => { invalidations++; };
+    const swarm = {
+      getTurnForPost: (sequence: number, member: string) => (sequence === post.sequence ? turns.get(member) : undefined),
+      subscribeTurns: (listener: () => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      currentRun: () => currentRun,
+    };
+    const result = { content: [], details: post };
+    const options = { expanded: false, isPartial: false };
+    const comp = renderBoardPostResult(result, options, plainTheme, { invalidate }, swarm);
+    assert.ok(comp instanceof BoardAssignResultComponent);
+    try {
+      const initial = comp.render(120).join("\n");
+      assert.match(initial, /⠋ Agent\(worker-1: Check assignment lifecycle\) · Starting worker/);
+      assert.match(initial, /⠋ Agent\(worker-2: Active assignment\)/);
+      assert.match(initial, /● Agent\(reviewer-1: Settled assignment\)/);
+      assert.equal(listeners.size, 1);
+
+      if (transition === "retire") {
+        run.retireMember("worker-1");
+        emitTurns();
+        assert.equal(listeners.size, 1);
+        const invalidationsAfterQueuedRetirement = invalidations;
+        t.mock.timers.tick(100);
+        assert.ok(invalidations > invalidationsAfterQueuedRetirement);
+        const mixed = comp.render(120).join("\n");
+        assert.match(mixed, /✗ Agent\(worker-1: Check assignment lifecycle\) · Worker aborted/);
+        assert.match(mixed, /⠙ Agent\(worker-2: Active assignment\)/);
+        run.retireMember("worker-2");
+      } else if (transition === "reset") {
+        run.close();
+        currentRun = new TeamRun(runOptions);
+        const replacement = currentRun.post("coordinator", { summary: post.summary, assign: teammates });
+        assert.deepEqual(replacement, post);
+        turns.clear();
+        turns.set(running.member, { ...running, task: "Replacement assignment" });
+      } else {
+        if (transition === "dispose") turns.clear();
+        run.close();
+      }
+
+      const invalidationsBeforeTransition = invalidations;
+      emitTurns();
+      assert.equal(invalidations, invalidationsBeforeTransition + 1);
+      const terminal = comp.render(120).join("\n");
+      const icon = transition === "retire" ? "✗" : "?";
+      const activity = transition === "retire" ? "Worker aborted" : "Status unavailable";
+      assert.ok(terminal.includes(`${icon} Agent(worker-1: Check assignment lifecycle) · ${activity}`), terminal);
+      assert.ok(terminal.includes(`${icon} Agent(worker-2: Active assignment) · ${activity}`), terminal);
+      assert.match(terminal, /● Agent\(reviewer-1: Settled assignment\)/);
+      assert.equal(listeners.size, 0);
+
+      t.mock.timers.tick(20_000);
+      assert.equal(invalidations, invalidationsBeforeTransition + 1);
+      assert.equal(renderBoardPostResult(result, options, plainTheme, { invalidate, lastComponent: comp }, swarm), comp);
+      assert.equal(comp.render(120).join("\n"), terminal);
+      assert.equal(listeners.size, 0);
+    } finally {
+      comp.dispose();
+      run.close();
+      currentRun.close();
+    }
+  });
+}
+
+test("board and team tool renderers produce clean single-line collapsed and structured expanded views", () => {
+  const post = {
+    sequence: 1,
+    author: "coordinator",
+    createdAt: 1,
+    summary: "Audit swarm lifecycle",
+    assign: ["researcher-1", "researcher-2"],
+    refs: ["swarm.ts"],
+    detailRef: "abcdef1234567890",
+  };
+  const postCollapsed = renderBoardPostResult(
+    { content: [{ type: "text", text: JSON.stringify(post) }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { summary: post.summary, detail: "Check dispose and reset", assign: post.assign } },
+  ).render(120).join("\n");
+  assert.match(postCollapsed, /● Board #1 → researcher-1, researcher-2 · Audit swarm lifecycle/);
+
+  const postExpanded = renderBoardPostResult(
+    { content: [{ type: "text", text: JSON.stringify(post) }], details: post },
+    { expanded: true, isPartial: false },
+    plainTheme,
+    { args: { summary: post.summary, detail: "Check dispose and reset", assign: post.assign } },
+  ).render(120).join("\n");
+  assert.match(postExpanded, /Check dispose and reset/);
+  assert.match(postExpanded, /ref abcdef1234567890/);
+
+  const listCollapsed = renderBoardListResult(
+    { content: [{ type: "text", text: JSON.stringify([post]) }], details: [post] },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    {},
+  ).render(120).join("\n");
+  assert.match(listCollapsed, /● Board list · 1 post/);
+
+  const readCollapsed = renderBoardReadResult(
+    { content: [{ type: "text", text: "Detailed report body" }], details: { ref: "abcdef1234567890" } },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { ref: "abcdef1234567890" } },
+  ).render(120).join("\n");
+  assert.match(readCollapsed, /● Board read · abcdef12… \(20 chars\)/);
+
+  const snapshot: SwarmStatusSnapshot = {
+    runId: "run-1",
+    goal: "Ship feature",
+    members: [
+      { id: "coordinator", role: "coordinator", status: "waiting" },
+      { id: "worker-1", role: "worker", status: "waiting", usage: { input: 500, output: 100, totalTokens: 600, cost: { total: 0.003 } } },
+    ],
+    workflow: {
+      workflowId: "implement-review",
+      label: "Implement and review",
+      goal: "Ship feature",
+      status: "active",
+      currentStage: "review",
+      stages: [
+        { id: "implement", label: "Implement", status: "completed", owners: ["worker"] },
+        { id: "review", label: "Review", status: "active", owners: ["reviewer"] },
+        { id: "verify", label: "Verify", status: "pending", owners: ["coordinator"] },
+      ],
+      history: [{ fromStage: "implement", toStage: "review", timestamp: 2 }],
+    },
+    recentPosts: [post],
+  };
+
+  const teamCollapsed = renderTeamResult(
+    { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { args: { action: "status" } },
+  ).render(120).join("\n");
+  assert.match(teamCollapsed, /● Team status · 1 teammate · implement-review \(review\)/);
+
+  const report = renderTeamReportMessage({ details: snapshot }, { expanded: false, outputPad: 0 }, plainTheme).render(120).join("\n");
+  assert.match(report, /Implement ✓ → Review ● → Verify ○/);
+  assert.match(report, /worker-1 waiting · ↑500 ↓100 Σ600 · \$0\.003/);
+});
