@@ -185,6 +185,7 @@ export function setupSubagents(
   });
 
   const unsubscribeSettled = swarm.subscribeSettled((settled, runId) => {
+    anchoredTurnIds.delete(settled.turnId);
     if (disposed || typeof pi.appendEntry !== "function") return;
     const settledEntry = projectTurnForHistory(settled, runId, "settled", settled.turnId);
     if (historyIndex.recordSettled(settledEntry)) {

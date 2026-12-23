@@ -242,9 +242,9 @@ export function presentTool(options: {
       (item): item is { type: "image"; data: string; mimeType: string } => item?.type === "image",
     );
     if (imageItem) {
-      const format = typeof imageItem.mimeType === "string" && imageItem.mimeType.includes("/")
+      const format = (typeof imageItem.mimeType === "string" && imageItem.mimeType.includes("/")
         ? imageItem.mimeType.split(";")[0]!.trim().split("/")[1]!.trim().toUpperCase()
-        : "IMAGE";
+        : "") || "IMAGE";
       let dims = options.imageDimensions;
       if (!dims) {
         const resizedMatch = text.match(/original (\d+)x(\d+)/);

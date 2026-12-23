@@ -49,6 +49,22 @@ test("TeamActivityWidget bounds height, handles mouse clicks, and cleans up on d
   assert.equal(lines.length, 8);
   assert.match(lines[7]!, /more lines omitted/);
 
+  // Clicking the omitted-lines footer row (y === 7) must not toggle a partially-visible branch
+  const footerClick = widget.handleMouse({
+    type: "click",
+    button: "left",
+    x: 4,
+    y: 7,
+    screenX: 4,
+    screenY: 7,
+    width: 80,
+    height: 24,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.equal(footerClick, undefined);
+
   // Click branch row 1 toggles expansion and requests render
   const handled = widget.handleMouse({
     type: "click",

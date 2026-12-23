@@ -93,7 +93,9 @@ export class TeamActivityWidget implements Component {
       ...rendered.lines.slice(0, visibleCount),
       truncateToWidth(this.theme.fg("muted", `… ${omitted} more ${omitted === 1 ? "line" : "lines"} omitted`), safeWidth, "…"),
     ];
-    this.hitMap = rendered.hitMap.filter((region) => region.startRow < visibleCount);
+    this.hitMap = rendered.hitMap
+      .filter((region) => region.startRow < visibleCount)
+      .map((region) => ({ ...region, endRow: Math.min(region.endRow, visibleCount - 1) }));
     return boundedLines;
   }
 
