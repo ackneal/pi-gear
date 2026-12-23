@@ -327,11 +327,16 @@ export class BoardAssignResultComponent implements Component {
   }
 }
 
+export interface MemberTurnLookup {
+  getTurn(turnId: string): MemberTurnSnapshot | undefined;
+  getHistoricalTurn?(turnId: string): MemberTurnSnapshot | undefined;
+}
+
 export function renderMemberTurnMessage(
   message: { readonly details?: MemberTurnSnapshot; readonly content?: unknown },
   options: MessageRenderOptions,
   theme: Theme,
-  swarm?: Pick<SessionSwarm, "getTurn">,
+  swarm?: MemberTurnLookup,
   onToggle?: () => void,
 ): Component | undefined {
   const details = message.details;
@@ -343,7 +348,8 @@ export function renderMemberTurnMessage(
   const component: Component = {
     render(width: number) {
       const live = swarm?.getTurn(details.turnId);
-      const turn = live ?? details;
+      const historical = live ? undefined : swarm?.getHistoricalTurn?.(details.turnId);
+      const turn = live ?? historical ?? details;
       const isRunning = turn.run.status === "running";
       const isLiveRunning = isRunning && live !== undefined;
       const isHistoricalUnknown = isRunning && live === undefined;

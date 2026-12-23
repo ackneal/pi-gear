@@ -330,7 +330,7 @@ export function handleTreeMouseEvent(
   expansionStore: BranchExpansionStore,
   onToggle: () => void,
 ): ReturnType<NonNullable<Component["handleMouse"]>> {
-  if (event.type !== "click" || event.button !== "left") {
+  if (globalExpanded || event.type !== "click" || event.button !== "left") {
     return undefined;
   }
   const hit = hitMap.find((region) => event.y >= region.startRow && event.y <= region.endRow);

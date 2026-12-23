@@ -482,3 +482,90 @@ test("board and team tool renderers produce clean single-line collapsed and stru
   assert.match(report, /Implement ✓ → Review ● → Verify ○/);
   assert.match(report, /worker-1 waiting · ↑500 ↓100 Σ600 · \$0\.003/);
 });
+
+test("renderMemberTurnMessage degrades unsettled historical anchors to unknown while resolving settled history", () => {
+  const runningAnchor: MemberTurnSnapshot = {
+    turnId: "hist-orphan",
+    member: "worker-1",
+    role: "worker",
+    task: "Interrupted task",
+    run: {
+      status: "running",
+      startedAt: 1_000,
+      activities: [{ kind: "tool", id: "t1", name: "bash", args: { command: "bun test" }, status: "running", startedAt: 1_100 }],
+    },
+  };
+  const settledHistory: MemberTurnSnapshot = {
+    turnId: "hist-settled",
+    member: "worker-2",
+    role: "worker",
+    task: "Finished task",
+    run: {
+      status: "success",
+      startedAt: 1_000,
+      finishedAt: 2_500,
+      activities: [],
+      result: "All done",
+    },
+  };
+  const lookup = {
+    getTurn: () => undefined,
+    getHistoricalTurn: (turnId: string) => (turnId === "hist-orphan" ? runningAnchor : turnId === "hist-settled" ? settledHistory : undefined),
+  };
+
+  const orphanComp = renderMemberTurnMessage(
+    { details: runningAnchor },
+    { expanded: true, outputPad: 0, keyText: () => "", keyHint: () => "" },
+    plainTheme,
+    lookup,
+  );
+  assert.ok(orphanComp);
+  const orphanText = orphanComp.render(120).join("\n");
+  assert.match(orphanText, /\? worker-1 · Interrupted task\s+unknown/);
+  assert.match(orphanText, /\? Bash bun test/);
+
+  const settledComp = renderMemberTurnMessage(
+    { details: { ...settledHistory, run: { status: "running", startedAt: 1_000, activities: [] } } },
+    { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" },
+    plainTheme,
+    lookup,
+  );
+  assert.ok(settledComp);
+  const settledText = settledComp.render(120).join("\n");
+  assert.match(settledText, /✓ worker-2 · Finished task/);
+});
+
+test("MemberTurnTracker preserves pre-truncation display metadata on tool_execution_end for oversized args", () => {
+  const tracker = new MemberTurnTracker({
+    turnId: "oversized-args-turn",
+    member: "worker-1",
+    role: "worker",
+    task: "Write large file",
+    cwd: "/workspace",
+  });
+
+  const largeContent = Array.from({ length: 600 }, (_, i) => `export const line${i} = "${"x".repeat(30)}";`).join("\n");
+  assert.ok(largeContent.length > 16_384);
+
+  tracker.handleEvent({
+    type: "tool_execution_start",
+    toolCallId: "write-big",
+    toolName: "write",
+    args: { path: "/workspace/src/generated.ts", content: largeContent },
+  } as never);
+  tracker.handleEvent({
+    type: "tool_execution_end",
+    toolCallId: "write-big",
+    toolName: "write",
+    result: { content: [{ type: "text", text: "Wrote file" }], details: {} },
+    isError: false,
+  } as never);
+
+  const snap = tracker.complete("Done");
+  const writeActivity = snap.run.activities.find((a) => a.kind === "tool" && a.id === "write-big");
+  assert.ok(writeActivity && writeActivity.kind === "tool");
+  assert.ok(typeof writeActivity.args?.truncated === "string", "stored args should remain truncated");
+  assert.equal(writeActivity.display?.status, "success");
+  assert.equal(writeActivity.display?.target, "src/generated.ts");
+  assert.equal(writeActivity.display?.summary, "600 lines");
+});

@@ -78,6 +78,7 @@ export class MemberTurnTracker {
   private readonly cwd: string;
 
   private readonly startedAt = Date.now();
+  private readonly activeToolArgs = new Map<string, unknown>();
   private lastActivityAt = this.startedAt;
   private finishedAt: number | undefined;
   private status: TaskSnapshot["status"] = "running";
@@ -234,12 +235,17 @@ export class MemberTurnTracker {
         activity = { kind: "tool", id: event.toolCallId, name: event.toolName, status: "running", startedAt: now };
         this.append(activity);
       }
-      const rawArgs = event.type !== "tool_execution_end" ? (event.args ?? {}) : activity.args;
+      const rawArgs = event.type !== "tool_execution_end"
+        ? (event.args ?? {})
+        : (this.activeToolArgs.get(event.toolCallId) ?? activity.args);
       if (event.type !== "tool_execution_end") {
+        this.activeToolArgs.set(event.toolCallId, rawArgs);
         const serialized = this.serialize(rawArgs);
         activity.args = serialized.length > MAX_TEXT
           ? { truncated: this.truncate(serialized) }
           : JSON.parse(serialized);
+      } else {
+        this.activeToolArgs.delete(event.toolCallId);
       }
       let rawResult: unknown;
       if (event.type === "tool_execution_update" || event.type === "tool_execution_end") {
@@ -267,6 +273,7 @@ export class MemberTurnTracker {
 
   complete(result?: string, fallback?: string): MemberTurnSnapshot {
     if (this.status === "running") {
+      this.activeToolArgs.clear();
       this.status = "success";
       this.finishedAt = Date.now();
       const text = result?.trim() || this.latestAssistantText || fallback?.trim();
@@ -278,6 +285,7 @@ export class MemberTurnTracker {
 
   fail(error: string, aborted = false): MemberTurnSnapshot {
     if (this.status === "running") {
+      this.activeToolArgs.clear();
       this.status = aborted ? "aborted" : "error";
       this.finishedAt = Date.now();
       this.error = this.truncate(error);

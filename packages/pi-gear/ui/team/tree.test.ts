@@ -135,6 +135,19 @@ test("renderTeamActivityTree renders 3 parallel members, bounded preview, auto-c
   );
   assert.equal(missed, undefined);
   assert.equal(toggled, 1);
+
+  // Clicking while globalExpanded === true must not handle or record a hidden collapse override
+  const whileGlobal = handleTreeMouseEvent(
+    { type: "click", button: "left", x: 5, y: first.hitMap[0]!.startRow, screenX: 5, screenY: first.hitMap[0]!.startRow, width: 80, height: 24, shift: false, alt: false, ctrl: false },
+    first.hitMap,
+    branches,
+    true,
+    store,
+    () => { toggled++; },
+  );
+  assert.equal(whileGlobal, undefined);
+  assert.equal(toggled, 1);
+  assert.equal(store.get(first.hitMap[0]!.branchKey), true);
 });
 
 test("renderTeamActivityTree handles narrow widths (40 cols) and cleared retry indicator", () => {

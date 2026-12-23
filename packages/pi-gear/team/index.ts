@@ -194,14 +194,15 @@ export function setupSubagents(
   });
 
   const turnSource = {
-    getTurn: (turnId: string) => swarm.getTurn(turnId) ?? historyIndex.getTurn(turnId),
+    getTurn: (turnId: string) => swarm.getTurn(turnId),
+    getHistoricalTurn: (turnId: string) => historyIndex.getTurn(turnId),
   };
 
   if (typeof pi.registerEntryRenderer === "function") {
     pi.registerEntryRenderer(GEAR_MEMBER_TURN_ENTRY_TYPE, (entry, options, theme) => {
       const data = entry.data as ProjectedMemberTurnEntry | undefined;
       if (!data || data.kind === "settled" || !data.turn) {
-        return { render: () => [], invalidate: () => {} };
+        return undefined;
       }
       const turn = historyIndex.getTurn(data.turn.turnId) ?? data.turn;
       return renderMemberTurnMessage(
@@ -209,7 +210,7 @@ export function setupSubagents(
         { expanded: options.expanded, outputPad: 0, keyText: () => "", keyHint: () => "" },
         theme,
         turnSource,
-      ) ?? { render: () => [], invalidate: () => {} };
+      );
     });
   }
 
