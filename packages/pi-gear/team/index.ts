@@ -12,7 +12,6 @@ import { SessionSwarm, type MemberTurnSnapshot, type SwarmStatusSnapshot } from 
 import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
 import { formatSwarmBoardReport } from "../ui/team/report.ts";
 import {
-  PeerTurnRedrawDriver,
   emptyRenderCall,
   renderBoardListResult,
   renderBoardPostResult,
@@ -21,6 +20,14 @@ import {
   renderTeamReportMessage,
   renderTeamResult,
 } from "../ui/team/renderer.ts";
+import {
+  GEAR_MEMBER_TURN_ENTRY_TYPE,
+  projectTurnForHistory,
+  TeamHistoryIndex,
+  type ProjectedMemberTurnEntry,
+} from "../ui/team/history.ts";
+import { sharedBranchExpansion } from "../ui/team/tree.ts";
+import { TeamActivityWidget } from "../ui/team/widget.ts";
 
 export const PI_GEAR_ENTRY_PATH = fileURLToPath(new URL("../index.ts", import.meta.url));
 
@@ -136,48 +143,113 @@ export function setupSubagents(
     },
   });
 
-  let redrawDriverMounted = false;
-  const syncRedrawDriver = (ctx = sessionContext) => {
+  const historyIndex = new TeamHistoryIndex();
+  const anchoredTurnIds = new Set<string>();
+  let widgetMounted = false;
+  let disposed = false;
+
+  const syncTeamWidget = (ctx = sessionContext) => {
+    if (disposed) return;
     const ui = ctx?.ui;
     if (!ui?.setWidget) return;
-    const needed = swarm.hasRunningPeerTurns();
+    const needed = swarm.hasActiveTurns();
     if (needed) {
-      if (!redrawDriverMounted) {
-        redrawDriverMounted = true;
-        ui.setWidget("gear:team", (tui) => new PeerTurnRedrawDriver(swarm, tui));
+      if (!widgetMounted) {
+        widgetMounted = true;
+        ui.setWidget("gear:team", (tui, theme) => new TeamActivityWidget(swarm, tui, theme));
       }
-    } else if (redrawDriverMounted) {
-      redrawDriverMounted = false;
+    } else if (widgetMounted) {
+      widgetMounted = false;
       ui.setWidget("gear:team", undefined);
     }
   };
 
+  const rehydrateHistory = (ctx: ExtensionContext | undefined) => {
+    const entries = ctx?.sessionManager?.getBranch?.() ?? [];
+    historyIndex.rehydrate(entries);
+  };
+
   const unsubscribeTurns = swarm.subscribeTurns(() => {
-    syncRedrawDriver(sessionContext);
+    if (disposed) return;
+    if (typeof pi.appendEntry === "function" && sessionContext) {
+      const runId = swarm.currentRun().snapshot().id;
+      for (const turn of swarm.activeTurns()) {
+        if (anchoredTurnIds.has(turn.turnId)) continue;
+        anchoredTurnIds.add(turn.turnId);
+        const anchorEntry = projectTurnForHistory(turn, runId, "anchor", turn.turnId);
+        historyIndex.recordAnchor(anchorEntry);
+        pi.appendEntry(GEAR_MEMBER_TURN_ENTRY_TYPE, anchorEntry);
+      }
+    }
+    syncTeamWidget(sessionContext);
   });
+
+  const unsubscribeSettled = swarm.subscribeSettled((settled, runId) => {
+    if (disposed || typeof pi.appendEntry !== "function") return;
+    const settledEntry = projectTurnForHistory(settled, runId, "settled", settled.turnId);
+    if (historyIndex.recordSettled(settledEntry)) {
+      pi.appendEntry(GEAR_MEMBER_TURN_ENTRY_TYPE, settledEntry);
+    }
+  });
+
+  const turnSource = {
+    getTurn: (turnId: string) => swarm.getTurn(turnId) ?? historyIndex.getTurn(turnId),
+  };
+
+  if (typeof pi.registerEntryRenderer === "function") {
+    pi.registerEntryRenderer(GEAR_MEMBER_TURN_ENTRY_TYPE, (entry, options, theme) => {
+      const data = entry.data as ProjectedMemberTurnEntry | undefined;
+      if (!data || data.kind === "settled" || !data.turn) {
+        return { render: () => [], invalidate: () => {} };
+      }
+      const turn = historyIndex.getTurn(data.turn.turnId) ?? data.turn;
+      return renderMemberTurnMessage(
+        { details: turn },
+        { expanded: options.expanded, outputPad: 0, keyText: () => "", keyHint: () => "" },
+        theme,
+        turnSource,
+      ) ?? { render: () => [], invalidate: () => {} };
+    });
+  }
 
   if (typeof pi.registerMessageRenderer === "function") {
     pi.registerMessageRenderer<MemberTurnSnapshot>("gear:member_turn", (message, options, theme) =>
-      renderMemberTurnMessage(message, options, theme, swarm));
+      renderMemberTurnMessage(message, options, theme, turnSource));
     pi.registerMessageRenderer<SwarmStatusSnapshot>("gear:team", renderTeamReportMessage);
   }
 
   let hasSessionStarted = false;
   pi.on("session_start", async (_event, ctx) => {
     if (hasSessionStarted) {
-      redrawDriverMounted = false;
+      widgetMounted = false;
+      sharedBranchExpansion.clear();
+      anchoredTurnIds.clear();
       await swarm.reset();
     }
     hasSessionStarted = true;
     sessionContext = ctx;
-    syncRedrawDriver(ctx);
+    rehydrateHistory(ctx);
+    syncTeamWidget(ctx);
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    sessionContext = ctx;
+    rehydrateHistory(ctx);
+  });
+  pi.on("session_compact", (_event, ctx) => {
+    sessionContext = ctx;
+    rehydrateHistory(ctx);
   });
   pi.on("session_shutdown", async () => {
+    disposed = true;
     unsubscribeTurns();
-    if (redrawDriverMounted) {
-      redrawDriverMounted = false;
+    unsubscribeSettled();
+    if (widgetMounted) {
+      widgetMounted = false;
       sessionContext?.ui?.setWidget?.("gear:team", undefined);
     }
+    sharedBranchExpansion.clear();
+    historyIndex.clear();
+    anchoredTurnIds.clear();
     sessionContext = undefined;
     await swarm.dispose();
   });

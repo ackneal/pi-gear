@@ -92,6 +92,7 @@ export class SessionSwarm {
   private readonly openMember: SessionSwarmOptions["openMember"];
   private readonly listeners = new Set<(snapshot: SwarmStatusSnapshot) => void>();
   private readonly turnListeners = new Set<() => void>();
+  private readonly settledListeners = new Set<(turn: MemberTurnSnapshot, runId: string) => void>();
   private readonly piSubscriptions: Array<() => void> = [];
   private readonly pendingHostDeliveries: HostNotification[] = [];
   private sessions = new Map<string, Promise<RetainedMemberSession>>();
@@ -101,6 +102,7 @@ export class SessionSwarm {
   private settledTurnsById = new Map<string, MemberTurnSnapshot>();
   private turnIdByPostMember = new Map<string, string>();
   private runningPeerTurnIds = new Set<string>();
+  private cohortTurnIds = new Set<string>();
   private activeWorkerScopes = new Map<string, Map<number, WorkerWriteScope>>();
   private memberUsage = new Map<string, NonNullable<TaskSnapshot["usage"]>>();
   private runController = new AbortController();
@@ -163,6 +165,19 @@ export class SessionSwarm {
     return [...this.activeTurnByMember.values()].map((tracker) => tracker.snapshot());
   }
 
+  hasActiveTurns(): boolean {
+    return this.activeTurnByMember.size > 0;
+  }
+
+  cohortTurns(): readonly MemberTurnSnapshot[] {
+    const result: MemberTurnSnapshot[] = [];
+    for (const turnId of this.cohortTurnIds) {
+      const snap = this.getTurn(turnId);
+      if (snap) result.push(snap);
+    }
+    return result;
+  }
+
   getTurn(turnId: string): MemberTurnSnapshot | undefined {
     return this.turnTrackersById.get(turnId)?.snapshot() ?? this.settledTurnsById.get(turnId);
   }
@@ -184,6 +199,11 @@ export class SessionSwarm {
   subscribeTurns(listener: () => void): () => void {
     this.turnListeners.add(listener);
     return () => { this.turnListeners.delete(listener); };
+  }
+
+  subscribeSettled(listener: (turn: MemberTurnSnapshot, runId: string) => void): () => void {
+    this.settledListeners.add(listener);
+    return () => { this.settledListeners.delete(listener); };
   }
 
   startWorkflow(
@@ -243,6 +263,7 @@ export class SessionSwarm {
     this.settledTurnsById = new Map();
     this.turnIdByPostMember = new Map();
     this.runningPeerTurnIds = new Set();
+    this.cohortTurnIds = new Set();
     this.activeWorkerScopes = new Map();
     this.memberUsage = new Map();
     this.runController = new AbortController();
@@ -284,9 +305,11 @@ export class SessionSwarm {
     this.settledTurnsById.clear();
     this.turnIdByPostMember.clear();
     this.runningPeerTurnIds.clear();
+    this.cohortTurnIds.clear();
     this.activeWorkerScopes.clear();
     this.memberUsage.clear();
     this.listeners.clear();
+    this.settledListeners.clear();
 
     this.runController.abort();
     this.run.close();
@@ -469,6 +492,9 @@ export class SessionSwarm {
     });
     activeTurns.set(member, tracker);
     turnTrackers.set(turnId, tracker);
+    if (this.activeTurnByMember === activeTurns) {
+      this.cohortTurnIds.add(turnId);
+    }
     for (const delivery of deliveries) {
       turnByPostMember.set(`${delivery.post.sequence}:${member}`, turnId);
     }
@@ -583,8 +609,15 @@ export class SessionSwarm {
         const merged = mergeUsageSnapshots(this.memberUsage.get(member), turnUsage);
         if (merged) this.memberUsage.set(member, merged);
       }
-      if (this.activeTurnByMember === activeTurns) this.emitTurns();
+      if (this.activeTurnByMember === activeTurns) {
+        if (activeTurns.size === 0) this.cohortTurnIds.clear();
+        this.emitTurns();
+      }
       if (settled && !this.disposed && this.run === run) {
+        const runId = run.snapshot().id;
+        for (const listener of [...this.settledListeners]) {
+          try { listener(settled, runId); } catch {}
+        }
         this.emit();
       }
     }
