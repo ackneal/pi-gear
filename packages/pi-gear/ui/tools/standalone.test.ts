@@ -30,6 +30,7 @@ test("consecutive tool calls retain their own titles and results", () => {
         lastComponent: undefined, state: {}, executionStarted: false,
         invalidate: () => {}, argsComplete: true, isPartial: false,
         showImages: false, toolCallId: id,
+        durationMs: undefined, outputPad: 0, keyText: () => "", keyHint: () => "",
       };
       const call = tool.renderCall!(args, theme, context);
       const result = tool.renderResult!({

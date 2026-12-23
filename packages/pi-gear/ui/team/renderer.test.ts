@@ -90,7 +90,7 @@ test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver sta
   let currentTurn: MemberTurnSnapshot = runningTurn;
   const liveComp = renderMemberTurnMessage(
     { details: runningTurn },
-    { expanded: false, outputPad: 0 },
+    { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" },
     plainTheme,
     { getTurn: (id) => (id === "turn-2" ? currentTurn : undefined) },
   );
@@ -105,7 +105,7 @@ test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver sta
   assert.match(settledText, /1\/1 tools/);
   assert.match(settledText, /\$0\.008/);
 
-  const expandedComp = renderMemberTurnMessage({ details: settledTurn }, { expanded: true, outputPad: 0 }, plainTheme);
+  const expandedComp = renderMemberTurnMessage({ details: settledTurn }, { expanded: true, outputPad: 0, keyText: () => "", keyHint: () => "" }, plainTheme);
   assert.ok(expandedComp);
   const expandedText = expandedComp.render(120).join("\n");
   assert.match(expandedText, /Read packages\/pi-rostrix\/src\/teams\/\*/);
@@ -422,7 +422,7 @@ test("board and team tool renderers produce clean single-line collapsed and stru
   ).render(120).join("\n");
   assert.match(teamCollapsed, /● Team status · 1 teammate · implement-review \(review\)/);
 
-  const report = renderTeamReportMessage({ details: snapshot }, { expanded: false, outputPad: 0 }, plainTheme).render(120).join("\n");
+  const report = renderTeamReportMessage({ details: snapshot }, { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" }, plainTheme).render(120).join("\n");
   assert.match(report, /Implement ✓ → Review ● → Verify ○/);
   assert.match(report, /worker-1 waiting · ↑500 ↓100 Σ600 · \$0\.003/);
 });

@@ -45,7 +45,8 @@ function context(ui: Partial<ExtensionUIContext>, mode = "tui"): ExtensionToolCo
 function editorUI(
   onOpen: (editor: Editor, submit: (value: string | undefined) => void) => void,
   beforeMount?: () => void,
-  terminal: Pick<TUI, "requestRender" | "stop" | "start"> = {
+  terminal: Pick<TUI, "requestRender" | "stop" | "start" | "mode"> = {
+    mode: "regular",
     requestRender() {}, stop() { assert.fail("external editor unexpectedly opened"); }, start() {},
   },
 ) {
@@ -209,6 +210,7 @@ test("optional native Edit retains the SDK Ctrl+G external-editor path", { timeo
     assert.equal(nativeEditor(component).getText(), longCommand);
     component.handleInput("\u0007");
   }, undefined, {
+    mode: "regular",
     stop() { events.push("stop"); },
     start() { events.push("start"); },
     requestRender() {

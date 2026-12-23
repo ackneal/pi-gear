@@ -24,6 +24,10 @@ function context<T extends Record<string, unknown>>(args: T, expanded = false) {
     isPartial: false,
     showImages: true,
     toolCallId: "test",
+    durationMs: undefined,
+    outputPad: 0,
+    keyText: () => "",
+    keyHint: () => "",
   };
 }
 
@@ -66,15 +70,15 @@ test("collapsed final bash result clears native streaming interval", () => {
   }
 });
 
-function assertFits(component: { render(width: number): string[] }, width: number): void {
+function assertFits(component: { render(width: number): readonly string[] }, width: number): void {
   assert.ok(component.render(width).every((line) => visibleWidth(line) <= Math.max(1, width)));
 }
 
-function renderedLines(component: { render(width: number): string[] }, width: number): string[] {
+function renderedLines(component: { render(width: number): readonly string[] }, width: number): string[] {
   return component.render(width).map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""));
 }
 
-function renderedText(component: { render(width: number): string[] }, width = 200): string {
+function renderedText(component: { render(width: number): readonly string[] }, width = 200): string {
   return renderedLines(component, width).map((line) => line.trimEnd()).join("\n");
 }
 

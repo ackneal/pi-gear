@@ -39,6 +39,10 @@ function makeContext<T extends Record<string, unknown>>(
     isPartial: overrides.isPartial ?? false,
     showImages: overrides.showImages ?? true,
     toolCallId: "image-read-test",
+    durationMs: undefined,
+    outputPad: 0,
+    keyText: () => "",
+    keyHint: () => "",
   };
 }
 
@@ -46,7 +50,7 @@ function stripAnsi(value: string): string {
   return value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
 }
 
-function renderedLines(component: { render(width: number): string[] }, width = 200): string[] {
+function renderedLines(component: { render(width: number): readonly string[] }, width = 200): string[] {
   return component.render(width).map(stripAnsi);
 }
 

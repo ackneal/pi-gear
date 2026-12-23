@@ -28,7 +28,7 @@ after(() => {
 
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never;
 
-function renderText(component: { render(width: number): string[] }, width = 200): string {
+function renderText(component: { render(width: number): readonly string[] }, width = 200): string {
   return component
     .render(width)
     .map((line) => line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd())

@@ -26,6 +26,7 @@ test("read summaries count file lines rather than continuation notices", () => {
       args: { path: "file.ts", limit: 12 }, cwd: "/workspace", expanded: false, isError: false,
       lastComponent: undefined, state: {}, executionStarted: true, invalidate: () => {},
       argsComplete: true, isPartial: false, showImages: false, toolCallId: row.name,
+      durationMs: undefined, outputPad: 0, keyText: () => "", keyHint: () => "",
     });
     assert.equal(component.render(100).join("\n").trim(), `└ ${row.expected} lines`, row.name);
   }

@@ -146,8 +146,8 @@ test("later initialization preserves services, state, custom prompts, and lifecy
       assert.strictEqual(runtime.getActiveAgent(), active);
       assert.strictEqual(runtime.tasks.getTask(record.id), record);
       assert.equal(runtime.getAgent("preserved")?.label, "Preserved");
-      const input: NormalizedBuildSystemPromptOptions = { cwd: process.cwd(), selectedTools: ["custom_spawn"], toolSnippets: {}, toolGuidelines: {}, promptGuidelines: [], contextFiles: [], skills: [], sections: {}, appendSystemPrompt: "" };
-      const event: BeforeAgentStartEvent = { type: "before_agent_start", prompt: "Work", systemPrompt: "Base", systemPromptOptions: input };
+      const input: NormalizedBuildSystemPromptOptions = { cwd: process.cwd(), selectedTools: ["custom_spawn"], hiddenTools: [], toolSnippets: {}, toolGuidelines: {}, promptGuidelines: [], contextFiles: [], skills: [], sections: {}, appendSystemPrompt: "" };
+      const event: BeforeAgentStartEvent = { type: "before_agent_start", messageType: "user", prompt: "Work", systemPrompt: "Base", systemPromptOptions: input };
       await owner.emit("before_agent_start", event);
       assert.match(JSON.stringify(input), /rostrix_supervision/);
       assert.match(input.appendSystemPrompt ?? "", /Preserved prompt/);

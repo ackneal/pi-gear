@@ -26,6 +26,7 @@ function context(args: Record<string, unknown>, expanded = false) {
     args, cwd: "/workspace", expanded, isError: false, lastComponent: undefined,
     state: {}, executionStarted: false, invalidate: () => {}, argsComplete: true,
     isPartial: false, showImages: false, toolCallId: "skill-test",
+    durationMs: undefined, outputPad: 0, keyText: () => "", keyHint: () => "",
   };
 }
 
