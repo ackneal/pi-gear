@@ -459,6 +459,7 @@ export class SessionSwarm {
       member,
       role,
       task,
+      cwd: this.cwd(),
       ...(requestDetail ? { requestDetail } : {}),
       onUpdate: () => {
         if (this.activeTurnByMember === activeTurns && activeTurns.get(member) === tracker) {

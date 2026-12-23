@@ -1,4 +1,5 @@
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { presentTool } from "../ui/activity/presentation.ts";
 import type { SubagentActivity, TaskSnapshot } from "./types.ts";
 
 const MAX_ACTIVITIES = 100;
@@ -74,6 +75,7 @@ export class MemberTurnTracker {
   readonly role: string;
   readonly task: string;
   readonly requestDetail: string | undefined;
+  private readonly cwd: string;
 
   private readonly startedAt = Date.now();
   private lastActivityAt = this.startedAt;
@@ -89,6 +91,7 @@ export class MemberTurnTracker {
   private latestAssistantText = "";
   private result: string | undefined;
   private error: string | undefined;
+  private retry: TaskSnapshot["retry"] | undefined;
   private readonly onUpdate: (() => void) | undefined;
 
   constructor(options: {
@@ -96,6 +99,7 @@ export class MemberTurnTracker {
     member: string;
     role: string;
     task: string;
+    cwd?: string;
     requestDetail?: string;
     onUpdate?: () => void;
   }) {
@@ -103,6 +107,7 @@ export class MemberTurnTracker {
     this.member = options.member;
     this.role = options.role;
     this.task = options.task;
+    this.cwd = options.cwd ?? process.cwd();
     this.requestDetail = options.requestDetail;
     this.onUpdate = options.onUpdate;
   }
@@ -192,36 +197,70 @@ export class MemberTurnTracker {
     }
 
     if (event.type === "auto_retry_start") {
+      this.retry = {
+        active: true,
+        attempt: event.attempt,
+        maxAttempts: event.maxAttempts,
+        errorMessage: this.truncate(event.errorMessage),
+      };
       this.append({ kind: "notice", level: "warning", text: this.truncate(`Retrying (${event.attempt}/${event.maxAttempts}): ${event.errorMessage}`) });
       this.onUpdate?.();
       return;
     }
 
-    if (event.type === "auto_retry_end" && !event.success) {
-      this.append({ kind: "notice", level: "error", text: this.truncate(event.finalError || "Retry failed") });
+    if (event.type === "auto_retry_end") {
+      if (event.success) {
+        this.retry = this.retry ? { ...this.retry, active: false, succeeded: true } : undefined;
+      } else {
+        this.retry = {
+          ...(this.retry ?? { attempt: 1, maxAttempts: 1 }),
+          active: false,
+          succeeded: false,
+          errorMessage: this.truncate(event.finalError || "Retry failed"),
+        };
+        this.append({ kind: "notice", level: "error", text: this.truncate(event.finalError || "Retry failed") });
+      }
       this.onUpdate?.();
       return;
     }
 
     if (event.type === "tool_execution_start" || event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+      if ("parentToolCallId" in event && typeof (event as { parentToolCallId?: unknown }).parentToolCallId === "string") {
+        return;
+      }
+      const now = Date.now();
       let activity = this.activities.find((item) => item.kind === "tool" && item.id === event.toolCallId);
       if (activity?.kind !== "tool") {
-        activity = { kind: "tool", id: event.toolCallId, name: event.toolName, status: "running" };
+        activity = { kind: "tool", id: event.toolCallId, name: event.toolName, status: "running", startedAt: now };
         this.append(activity);
       }
+      const rawArgs = event.type !== "tool_execution_end" ? (event.args ?? {}) : activity.args;
       if (event.type !== "tool_execution_end") {
-        const serialized = this.serialize(event.args ?? {});
+        const serialized = this.serialize(rawArgs);
         activity.args = serialized.length > MAX_TEXT
           ? { truncated: this.truncate(serialized) }
           : JSON.parse(serialized);
       }
+      let rawResult: unknown;
       if (event.type === "tool_execution_update" || event.type === "tool_execution_end") {
-        const result = event.type === "tool_execution_end" ? event.result : event.partialResult;
-        activity.result = this.truncate(this.serialize(result));
+        rawResult = event.type === "tool_execution_end" ? event.result : event.partialResult;
+        activity.result = this.truncate(this.serialize(rawResult));
       }
       if (event.type === "tool_execution_end") {
         activity.status = event.isError ? "error" : "success";
+        activity.finishedAt = now;
       }
+      const durationMs = activity.startedAt !== undefined
+        ? Math.max(0, (activity.finishedAt ?? now) - activity.startedAt)
+        : undefined;
+      activity.display = presentTool({
+        name: event.toolName,
+        args: rawArgs,
+        ...(rawResult && typeof rawResult === "object" ? { result: rawResult as never } : {}),
+        status: activity.status,
+        cwd: this.cwd,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
       this.onUpdate?.();
     }
   }
@@ -259,6 +298,7 @@ export class MemberTurnTracker {
       ...(this.toolActivitiesTruncated ? { toolActivitiesTruncated: true } : {}),
       ...(this.result !== undefined ? { result: this.result } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
+      ...(this.retry !== undefined ? { retry: { ...this.retry } } : {}),
       ...(usage ? { usage } : {}),
     };
 

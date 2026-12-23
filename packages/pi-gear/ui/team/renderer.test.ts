@@ -65,6 +65,62 @@ test("MemberTurnTracker captures tool activities, thinking, and token usage acro
   assert.equal(settled.run.result, "Posted diff to board");
 });
 
+test("MemberTurnTracker clears active retry on auto_retry_end(success), computes pre-truncation display, and deduplicates codemode child calls", () => {
+  const tracker = new MemberTurnTracker({
+    turnId: "turn-retry",
+    member: "reviewer-1",
+    role: "reviewer",
+    task: "Verify",
+    cwd: "/workspace",
+  });
+
+  tracker.handleEvent({
+    type: "auto_retry_start",
+    attempt: 1,
+    maxAttempts: 3,
+    errorMessage: "429 rate limit",
+  } as unknown as AgentSessionEvent);
+  assert.equal(tracker.snapshot().run.retry?.active, true);
+
+  tracker.handleEvent({
+    type: "auto_retry_end",
+    success: true,
+    attempt: 1,
+  } as unknown as AgentSessionEvent);
+  assert.equal(tracker.snapshot().run.retry?.active, false);
+  assert.equal(tracker.snapshot().run.retry?.succeeded, true);
+
+  // Nested codemode child call is ignored as a separate top-level row
+  tracker.handleEvent({
+    type: "tool_execution_start",
+    toolCallId: "child-1",
+    parentToolCallId: "parent-1",
+    toolName: "read",
+    args: { path: "secret.ts" },
+  } as unknown as AgentSessionEvent);
+  assert.equal(tracker.snapshot().run.activities.filter((a) => a.kind === "tool").length, 0);
+
+  // Oversized grep result still gets structured match count before 16 KiB truncation
+  const bigGrep = "src/a.ts\n" + Array.from({ length: 500 }, (_, i) => `  ${i + 1}: match line ${"x".repeat(40)}`).join("\n");
+  tracker.handleEvent({
+    type: "tool_execution_start",
+    toolCallId: "grep-1",
+    toolName: "grep",
+    args: { pattern: "match" },
+  } as unknown as AgentSessionEvent);
+  tracker.handleEvent({
+    type: "tool_execution_end",
+    toolCallId: "grep-1",
+    toolName: "grep",
+    result: { content: [{ type: "text", text: bigGrep }], details: {} },
+    isError: false,
+  } as unknown as AgentSessionEvent);
+
+  const toolAct = tracker.snapshot().run.activities.find((a) => a.kind === "tool");
+  assert.equal(toolAct?.kind, "tool");
+  assert.equal(toolAct?.display?.summary, "500 matches");
+});
+
 test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver stays zero-height", () => {
   const settledTurn: MemberTurnSnapshot = {
     turnId: "turn-2",
@@ -96,14 +152,13 @@ test("renderMemberTurnMessage resolves live updates and PeerTurnRedrawDriver sta
   );
   assert.ok(liveComp);
   const runningText = liveComp.render(120).join("\n");
-  assert.match(runningText, /Agent\(researcher-1: Inspect teams modules\)/);
-  assert.doesNotMatch(runningText, /● Agent/);
+  assert.match(runningText, /researcher-1 · Inspect teams modules/);
+  assert.doesNotMatch(runningText, /✓ researcher-1/);
 
   currentTurn = settledTurn;
   const settledText = liveComp.render(120).join("\n");
-  assert.match(settledText, /● Agent\(researcher-1: Inspect teams modules\)/);
-  assert.match(settledText, /1\/1 tools/);
-  assert.match(settledText, /\$0\.008/);
+  assert.match(settledText, /✓ researcher-1 · Inspect teams modules/);
+  assert.match(settledText, /Tokens 1\.5k \(observed turns\)/);
 
   const expandedComp = renderMemberTurnMessage({ details: settledTurn }, { expanded: true, outputPad: 0, keyText: () => "", keyHint: () => "" }, plainTheme);
   assert.ok(expandedComp);
@@ -176,8 +231,9 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   assert.ok(comp instanceof BoardAssignResultComponent);
   try {
     const runningText = comp.render(120).join("\n");
-    assert.match(runningText, /Agent\(researcher-1: Inspect renderer\)/);
-    assert.match(runningText, /0\/1 tools/);
+    assert.match(runningText, /Team · Inspect renderer\s+1 running/);
+    assert.match(runningText, /researcher-1 · Inspect renderer/);
+    assert.match(runningText, /◌ Read/);
 
     turn = {
       ...turn,
@@ -192,8 +248,8 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
     for (const fn of listeners) fn();
     assert.ok(invalidations >= 1);
     const doneText = comp.render(120).join("\n");
-    assert.match(doneText, /● Agent\(researcher-1: Inspect renderer\)/);
-    assert.match(doneText, /\$0\.004/);
+    assert.match(doneText, /✓ researcher-1 · Inspect renderer\s+2\.5s/);
+    assert.match(doneText, /Tokens 600 \(observed turns\)/);
     assert.equal(listeners.size, 0);
   } finally {
     comp.dispose();
@@ -230,7 +286,7 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   );
   assert.ok(comp55 instanceof BoardAssignResultComponent);
   try {
-    assert.match(comp55.render(120).join("\n"), /● Agent\(researcher-1: Inspect renderer\)/);
+    assert.match(comp55.render(120).join("\n"), /✓ researcher-1 · Inspect renderer/);
   } finally {
     comp55.dispose();
   }
@@ -296,9 +352,9 @@ for (const transition of ["retire", "reset", "close", "dispose"] as const) {
     assert.ok(comp instanceof BoardAssignResultComponent);
     try {
       const initial = comp.render(120).join("\n");
-      assert.match(initial, /⠋ Agent\(worker-1: Check assignment lifecycle\) · Starting worker/);
-      assert.match(initial, /⠋ Agent\(worker-2: Active assignment\)/);
-      assert.match(initial, /● Agent\(reviewer-1: Settled assignment\)/);
+      assert.match(initial, /○ worker-1 · Check assignment lifecycle\s+Queued/);
+      assert.match(initial, /⠋ worker-2 · Active assignment/);
+      assert.match(initial, /✓ reviewer-1 · Settled assignment/);
       assert.equal(listeners.size, 1);
 
       if (transition === "retire") {
@@ -309,8 +365,8 @@ for (const transition of ["retire", "reset", "close", "dispose"] as const) {
         t.mock.timers.tick(100);
         assert.ok(invalidations > invalidationsAfterQueuedRetirement);
         const mixed = comp.render(120).join("\n");
-        assert.match(mixed, /✗ Agent\(worker-1: Check assignment lifecycle\) · Worker aborted/);
-        assert.match(mixed, /⠙ Agent\(worker-2: Active assignment\)/);
+        assert.match(mixed, /✗ worker-1 · Check assignment lifecycle\s+Retired/);
+        assert.match(mixed, /⠙ worker-2 · Active assignment/);
         run.retireMember("worker-2");
       } else if (transition === "reset") {
         run.close();
@@ -329,10 +385,10 @@ for (const transition of ["retire", "reset", "close", "dispose"] as const) {
       assert.equal(invalidations, invalidationsBeforeTransition + 1);
       const terminal = comp.render(120).join("\n");
       const icon = transition === "retire" ? "✗" : "?";
-      const activity = transition === "retire" ? "Worker aborted" : "Status unavailable";
-      assert.ok(terminal.includes(`${icon} Agent(worker-1: Check assignment lifecycle) · ${activity}`), terminal);
-      assert.ok(terminal.includes(`${icon} Agent(worker-2: Active assignment) · ${activity}`), terminal);
-      assert.match(terminal, /● Agent\(reviewer-1: Settled assignment\)/);
+      const statusSuffix = transition === "retire" ? "Retired" : "unknown";
+      assert.match(terminal, new RegExp(`\\${icon} worker-1 · Check assignment lifecycle\\s+${statusSuffix}`), terminal);
+      assert.match(terminal, new RegExp(`\\${icon} worker-2 · Active assignment\\s+${statusSuffix}`), terminal);
+      assert.match(terminal, /✓ reviewer-1 · Settled assignment/);
       assert.equal(listeners.size, 0);
 
       t.mock.timers.tick(20_000);

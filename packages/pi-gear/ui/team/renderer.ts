@@ -3,7 +3,7 @@ import type {
   MessageRenderOptions,
   ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
-import { Text, wrapTextWithAnsi, type Component, type TUI } from "@earendil-works/pi-tui";
+import { Text, wrapTextWithAnsi, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { BoardPost, WorkflowAdvanceResult, WorkflowSnapshot } from "pi-rostrix";
 import type { MemberTurnSnapshot, SessionSwarm, SwarmStatusSnapshot } from "../../team/swarm.ts";
 import { padOutput } from "../tools/padding.ts";
@@ -17,6 +17,13 @@ import {
 } from "./format.ts";
 import { Spinner, spinnerFrameAt } from "./spinner.ts";
 import { parseTeammateRole } from "../../team/workflows.ts";
+import {
+  handleTreeMouseEvent,
+  renderTeamActivityTree,
+  sharedBranchExpansion,
+  type BranchHitRegion,
+  type TeamBranchNode,
+} from "./tree.ts";
 import type { TaskViewSnapshot } from "./types.ts";
 
 type ToolRenderContext = {
@@ -163,7 +170,9 @@ export class BoardAssignResultComponent implements Component {
   private readonly invalidateView: () => void;
   private readonly swarm: SwarmTurnSource;
   private readonly spinner: Spinner;
-  private readonly cards = new Map<string, TurnCard>();
+  private readonly cards = new Map<string, TeamBranchNode>();
+  private hitMap: BranchHitRegion[] = [];
+  private branches: TeamBranchNode[] = [];
   private unsubscribe: (() => void) | undefined;
   private post!: BoardPost;
   private teammates: readonly string[] = [];
@@ -191,16 +200,30 @@ export class BoardAssignResultComponent implements Component {
       return renderWrappedText(formatBoardPostHeader(this.post, this.post.assign, this.post.summary, this.theme), safeWidth);
     }
 
-    const lines: string[] = [];
-    for (const card of this.cards.values()) {
-      const run = card.run;
-      const status = run?.status ?? "running";
-      const icon = status === "running" ? this.spinner.frame : STATUS_ICON[status];
-      const now = run && status !== "running" ? (run.finishedAt ?? run.startedAt) : Date.now();
-      const showActivity = !run || status === "aborted" || status === "unknown";
-      lines.push(...formatTurnCardLines(card, this.options.expanded && !!run, this.theme, safeWidth, icon, now, showActivity));
-    }
-    return lines;
+    this.branches = [...this.cards.values()];
+    const rendered = renderTeamActivityTree({
+      title: this.post.summary,
+      branches: this.branches,
+      theme: this.theme,
+      width: safeWidth,
+      spinnerFrame: this.spinner.frame,
+      now: Date.now(),
+      globalExpanded: this.options.expanded,
+      expansionStore: sharedBranchExpansion,
+    });
+    this.hitMap = rendered.hitMap;
+    return rendered.lines;
+  }
+
+  handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
+    return handleTreeMouseEvent(
+      event,
+      this.hitMap,
+      this.branches,
+      this.options.expanded,
+      sharedBranchExpansion,
+      () => this.invalidateView(),
+    );
   }
 
   invalidate(): void {}
@@ -213,39 +236,75 @@ export class BoardAssignResultComponent implements Component {
   private refresh(): void {
     const run = this.swarm.currentRun();
     const { sequence } = this.post;
+    const runSnapshot = run.snapshot();
     // The live tool result and board hold the same post object. Sequence and time can both repeat after reset.
     const postInCurrentRun = Number.isSafeInteger(sequence)
       && sequence >= 1
       && Number.isSafeInteger(sequence + 1)
       && run.listPosts({ before: sequence + 1, limit: 1 })[0] === this.post;
-    const open = postInCurrentRun && run.snapshot().status === "open";
+    const open = postInCurrentRun && runSnapshot.status === "open";
     let anyActive = false;
 
     for (const member of this.teammates) {
       const live = postInCurrentRun ? this.swarm.getTurnForPost(sequence, member) : undefined;
       const cached = this.cards.get(member);
-      const card = live ?? cached ?? (postInCurrentRun
-        ? { member, role: parseTeammateRole(member) ?? "worker", task: this.post.summary }
-        : undefined);
-      if (!card) continue;
-
       const retired = postInCurrentRun && run.memberState(member) === "retired";
-      if (card.run && card.run.status !== "running") {
-        this.cards.set(member, card);
-      } else if (open && !retired && (live || !card.run)) {
-        this.cards.set(member, card);
-        anyActive = true;
-      } else if (!cached?.run || cached.run.status === "running") {
-        const finishedAt = Date.now();
+
+      if (live && (live.run.status !== "running" || (open && !retired))) {
         this.cards.set(member, {
-          ...card,
-          run: {
-            ...(card.run ?? { startedAt: finishedAt, activities: [] }),
-            status: retired ? "aborted" : "unknown",
-            finishedAt,
-          },
+          branchKey: live.turnId,
+          turnId: live.turnId,
+          member: live.member,
+          role: live.role,
+          task: live.task,
+          ...(live.requestDetail ? { requestDetail: live.requestDetail } : {}),
+          run: live.run,
+          retired,
         });
+        if (live.run.status === "running") {
+          anyActive = true;
+        }
+        continue;
       }
+
+      if (cached?.run && cached.run.status !== "running") {
+        this.cards.set(member, cached);
+        continue;
+      }
+
+      if (open && !retired && postInCurrentRun) {
+        this.cards.set(member, {
+          branchKey: `${runSnapshot.id}:${sequence}:${member}`,
+          member,
+          role: parseTeammateRole(member) ?? "worker",
+          task: this.post.summary,
+          queued: true,
+        });
+        anyActive = true;
+        continue;
+      }
+
+      const finishedAt = Date.now();
+      const baseNode = cached ?? (postInCurrentRun
+        ? {
+            branchKey: `${runSnapshot.id}:${sequence}:${member}`,
+            member,
+            role: parseTeammateRole(member) ?? "worker",
+            task: this.post.summary,
+          }
+        : undefined);
+      if (!baseNode) continue;
+
+      this.cards.set(member, {
+        ...baseNode,
+        queued: false,
+        retired,
+        run: {
+          ...(baseNode.run ?? { startedAt: finishedAt, activities: [] }),
+          status: retired ? "aborted" : "unknown",
+          finishedAt,
+        },
+      });
     }
 
     if (anyActive) {
@@ -273,9 +332,13 @@ export function renderMemberTurnMessage(
   options: MessageRenderOptions,
   theme: Theme,
   swarm?: Pick<SessionSwarm, "getTurn">,
+  onToggle?: () => void,
 ): Component | undefined {
   const details = message.details;
   if (!details) return undefined;
+
+  let hitMap: BranchHitRegion[] = [];
+  let branches: TeamBranchNode[] = [];
 
   const component: Component = {
     render(width: number) {
@@ -284,15 +347,42 @@ export function renderMemberTurnMessage(
       const isRunning = turn.run.status === "running";
       const isLiveRunning = isRunning && live !== undefined;
       const isHistoricalUnknown = isRunning && live === undefined;
-      const icon = isLiveRunning
-        ? spinnerFrameAt()
-        : isHistoricalUnknown
-          ? STATUS_ICON.unknown
-          : STATUS_ICON[turn.run.status];
-      const now = isLiveRunning
-        ? Date.now()
-        : (turn.run.finishedAt ?? turn.run.startedAt);
-      return formatTurnCardLines(turn, options.expanded, theme, width, icon, now, isHistoricalUnknown);
+      const effectiveRun: TaskViewSnapshot = isHistoricalUnknown
+        ? { ...turn.run, status: "unknown" }
+        : turn.run;
+      const now = isLiveRunning ? Date.now() : (turn.run.finishedAt ?? turn.run.startedAt);
+      branches = [{
+        branchKey: turn.turnId,
+        turnId: turn.turnId,
+        member: turn.member,
+        role: turn.role,
+        task: turn.task,
+        ...(turn.requestDetail ? { requestDetail: turn.requestDetail } : {}),
+        run: effectiveRun,
+      }];
+      const rendered = renderTeamActivityTree({
+        title: turn.task,
+        branches,
+        theme,
+        width,
+        spinnerFrame: spinnerFrameAt(),
+        now,
+        globalExpanded: options.expanded,
+        expansionStore: sharedBranchExpansion,
+        showHeader: false,
+      });
+      hitMap = rendered.hitMap;
+      return rendered.lines;
+    },
+    handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
+      return handleTreeMouseEvent(
+        event,
+        hitMap,
+        branches,
+        options.expanded,
+        sharedBranchExpansion,
+        () => onToggle?.(),
+      );
     },
     invalidate() {},
   };

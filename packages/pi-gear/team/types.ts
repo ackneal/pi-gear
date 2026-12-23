@@ -1,8 +1,9 @@
 import type { CapabilitySpec } from "../capabilities/index.ts";
+import type { ToolPresentation } from "../ui/activity/presentation.ts";
 
 export type SubagentActivity =
   | { kind: "thinking"; text: string; contentIndex?: number; messageId?: number }
-  | { kind: "tool"; id?: string; name: string; args?: Record<string, unknown>; status: "running" | "success" | "error"; result?: string }
+  | { kind: "tool"; id?: string; name: string; args?: Record<string, unknown>; status: "running" | "success" | "error"; result?: string; startedAt?: number; finishedAt?: number; display?: ToolPresentation }
   | { kind: "notice"; level: "info" | "warning" | "error"; text: string };
 export type WorkflowStageStatus = "pending" | "active" | "completed" | "skipped" | "blocked" | "aborted";
 
@@ -75,6 +76,13 @@ export interface TaskSnapshot {
   result?: string;
   modelError?: string;
   error?: string;
+  retry?: {
+    active: boolean;
+    attempt: number;
+    maxAttempts: number;
+    errorMessage?: string;
+    succeeded?: boolean;
+  };
   workflow?: WorkflowSnapshot;
   usage?: {
     input: number;
