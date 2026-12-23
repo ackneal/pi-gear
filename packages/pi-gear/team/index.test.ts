@@ -280,7 +280,9 @@ test("gear:member-turn entry renderer returns undefined for settled/malformed en
       plainTheme,
     ) as { render(width: number): string[] } | undefined;
     assert.ok(anchorComp);
-    assert.match(anchorComp.render(100).join("\n"), /\? worker-1 · Crashed turn\s+unknown/);
+    const renderedAnchor = anchorComp.render(100);
+    assert.match(renderedAnchor.join("\n").trim(), /^\? worker-1 · Crashed turn\s+unknown/);
+    assert.doesNotMatch(renderedAnchor[0]!, /└─ /);
   } finally {
     for (const fn of handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown" });
     await runtime.dispose();

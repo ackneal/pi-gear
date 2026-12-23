@@ -174,7 +174,9 @@ export function setupSubagents(
     if (typeof pi.appendEntry === "function" && sessionContext) {
       const runId = swarm.currentRun().snapshot().id;
       for (const turn of swarm.activeTurns()) {
-        if (anchoredTurnIds.has(turn.turnId)) continue;
+        // Coordinator-assigned turns are already anchored by their team_board_post tool result;
+        // only peer-to-peer handoffs need standalone gear:member-turn transcript entries.
+        if (!swarm.isPeerTurn(turn.turnId) || anchoredTurnIds.has(turn.turnId)) continue;
         anchoredTurnIds.add(turn.turnId);
         const anchorEntry = projectTurnForHistory(turn, runId, "anchor", turn.turnId);
         historyIndex.recordAnchor(anchorEntry);

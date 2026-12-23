@@ -231,13 +231,16 @@ export function renderTeamActivityTree(options: {
     }
   }
 
+  const standaloneSingle = !showHeader && branches.length === 1;
+
   branches.forEach((branch, index) => {
     const isLastBranch = index === branches.length - 1;
-    const branchConnector = theme.fg("dim", isLastBranch ? "└─ " : "├─ ");
-    const childIndent = theme.fg("dim", isLastBranch ? "   " : "│  ");
+    const branchConnector = standaloneSingle ? "" : theme.fg("dim", isLastBranch ? "└─ " : "├─ ");
+    const childIndent = standaloneSingle ? "  " : theme.fg("dim", isLastBranch ? "   " : "│  ");
     const branchStartRow = lines.length;
 
-    const head = branchHeaderLine(branch, theme, Math.max(8, safeWidth - 3), spinnerFrame, now);
+    const headWidth = standaloneSingle ? safeWidth : Math.max(8, safeWidth - 3);
+    const head = branchHeaderLine(branch, theme, headWidth, spinnerFrame, now);
     lines.push(`${branchConnector}${head}`);
 
     const expanded = isBranchExpanded(branch, globalExpanded, expansionStore);

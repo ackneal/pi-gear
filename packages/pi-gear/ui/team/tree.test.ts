@@ -174,4 +174,18 @@ test("renderTeamActivityTree handles narrow widths (40 cols) and cleared retry i
   });
   assert.ok(narrow.lines.every((l) => visibleWidth(l) <= 40));
   assert.doesNotMatch(narrow.lines.join("\n"), /Retrying model request/);
+
+  const standalone = renderTeamActivityTree({
+    title: "Standalone peer turn",
+    branches: [branches[0]!],
+    theme,
+    width: 80,
+    spinnerFrame: "⠋",
+    now,
+    globalExpanded: false,
+    expansionStore: new BranchExpansionStore(),
+    showHeader: false,
+  });
+  assert.match(standalone.lines[0]!.replace(/<[^>]+>/g, ""), /^✓ researcher-auth · Inspect architecture/);
+  assert.doesNotMatch(standalone.lines[0]!, /└─ /);
 });

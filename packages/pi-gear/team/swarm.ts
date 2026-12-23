@@ -101,6 +101,7 @@ export class SessionSwarm {
   private turnTrackersById = new Map<string, MemberTurnTracker>();
   private settledTurnsById = new Map<string, MemberTurnSnapshot>();
   private turnIdByPostMember = new Map<string, string>();
+  private peerTurnIds = new Set<string>();
   private runningPeerTurnIds = new Set<string>();
   private cohortTurnIds = new Set<string>();
   private activeWorkerScopes = new Map<string, Map<number, WorkerWriteScope>>();
@@ -191,6 +192,10 @@ export class SessionSwarm {
     return this.runningPeerTurnIds.size > 0;
   }
 
+  isPeerTurn(turnId: string): boolean {
+    return this.peerTurnIds.has(turnId);
+  }
+
   subscribe(listener: (snapshot: SwarmStatusSnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -262,6 +267,7 @@ export class SessionSwarm {
     this.turnTrackersById = new Map();
     this.settledTurnsById = new Map();
     this.turnIdByPostMember = new Map();
+    this.peerTurnIds = new Set();
     this.runningPeerTurnIds = new Set();
     this.cohortTurnIds = new Set();
     this.activeWorkerScopes = new Map();
@@ -304,6 +310,7 @@ export class SessionSwarm {
     this.turnTrackersById.clear();
     this.settledTurnsById.clear();
     this.turnIdByPostMember.clear();
+    this.peerTurnIds.clear();
     this.runningPeerTurnIds.clear();
     this.cohortTurnIds.clear();
     this.activeWorkerScopes.clear();
@@ -472,6 +479,7 @@ export class SessionSwarm {
     const turnTrackers = this.turnTrackersById;
     const settledTurns = this.settledTurnsById;
     const turnByPostMember = this.turnIdByPostMember;
+    const peerTurns = this.peerTurnIds;
     const runningPeerTurns = this.runningPeerTurnIds;
     const turnId = randomUUID();
     const isPeerHandoff = !deliveries.some((delivery) => delivery.post.author === "coordinator");
@@ -499,6 +507,7 @@ export class SessionSwarm {
       turnByPostMember.set(`${delivery.post.sequence}:${member}`, turnId);
     }
     if (isPeerHandoff) {
+      peerTurns.add(turnId);
       runningPeerTurns.add(turnId);
       if (!this.disposed && this.run === run) {
         this.publishMemberTurnCard(tracker.snapshot());
@@ -706,6 +715,9 @@ export class SessionSwarm {
 
   private publishMemberTurnCard(turn: MemberTurnSnapshot): void {
     if (!this.pi) return;
+    // When appendEntry is available, team/index.ts persists UI-only gear:member-turn entries
+    // for peer handoffs instead of injecting model-context custom messages.
+    if (typeof this.pi.appendEntry === "function") return;
     try {
       this.pi.sendMessage(
         {
