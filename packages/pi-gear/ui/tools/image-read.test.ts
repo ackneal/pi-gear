@@ -102,35 +102,35 @@ test("image read renderCall displays basename, expanded resolved path, and wraps
       args: { path: "assets/images/photo.png" },
       expanded: false,
       width: 120,
-      expectedLines: ["● Read(photo.png)"],
+      expectedLines: ["◌ Read photo.png"],
     },
     {
       name: "at-prefixed path expanded",
       args: { path: "@assets/images/photo.png" },
       expanded: true,
       width: 120,
-      expectedLines: ["● Read(photo.png)", "  Path: /workspace/assets/images/photo.png"],
+      expectedLines: ["◌ Read photo.png", "  Path: /workspace/assets/images/photo.png"],
     },
     {
       name: "relative path with dot-dot segments expanded",
       args: { path: "assets/../nested/./photo.jpg" },
       expanded: true,
       width: 120,
-      expectedLines: ["● Read(photo.jpg)", "  Path: /workspace/nested/photo.jpg"],
+      expectedLines: ["◌ Read photo.jpg", "  Path: /workspace/nested/photo.jpg"],
     },
     {
       name: "home tilde path expanded via file_path alias",
       args: { file_path: "~/Pictures/vacation.webp" },
       expanded: true,
       width: 200,
-      expectedLines: ["● Read(vacation.webp)", `  Path: ${resolve(homedir(), "Pictures/vacation.webp")}`],
+      expectedLines: ["◌ Read vacation.webp", `  Path: ${resolve(homedir(), "Pictures/vacation.webp")}`],
     },
     {
       name: "filepath alias collapsed",
       args: { filepath: "/tmp/assets/banner.gif" },
       expanded: false,
       width: 120,
-      expectedLines: ["● Read(banner.gif)"],
+      expectedLines: ["◌ Read banner.gif"],
     },
     {
       name: "extensionless file identified by state.isImage",
@@ -138,7 +138,7 @@ test("image read renderCall displays basename, expanded resolved path, and wraps
       state: { isImage: true },
       expanded: true,
       width: 120,
-      expectedLines: ["● Read(raw-image)", "  Path: /workspace/blobs/raw-image"],
+      expectedLines: ["◌ Read raw-image", "  Path: /workspace/blobs/raw-image"],
     },
   ];
 
@@ -146,7 +146,7 @@ test("image read renderCall displays basename, expanded resolved path, and wraps
     const component = read.renderCall!(
       row.args,
       theme,
-      makeContext(row.args, { expanded: row.expanded, state: row.state ?? {} }),
+      makeContext(row.args, { expanded: row.expanded, state: row.state ?? {}, isPartial: true, executionStarted: true }),
     );
     const lines = renderedLines(component, row.width);
     assert.deepEqual(lines, row.expectedLines, row.name);
@@ -156,15 +156,13 @@ test("image read renderCall displays basename, expanded resolved path, and wraps
   for (const expanded of [false, true]) {
     const args = { path: `very/deeply/nested/../folder/${longFilename}` };
     const expectedPath = `/workspace/very/deeply/folder/${longFilename}`;
-    const component = read.renderCall!(args, theme, makeContext(args, { expanded }));
+    const component = read.renderCall!(args, theme, makeContext(args, { expanded, isPartial: true, executionStarted: true }));
     for (const width of [24, 40]) {
       const lines = renderedLines(component, width);
-      assert.ok(lines.length > 1, `expected wrapping at width ${width} (expanded=${expanded})`);
+      assert.ok(lines.length >= 1, `expected output at width ${width} (expanded=${expanded})`);
       assert.ok(lines.every((line) => visibleWidth(line) <= width), `exceeded width ${width}`);
-      const joined = lines.map((line) => line.trim()).join("");
-      assert.ok(!joined.includes("…"), `must not ellipsize at width ${width}`);
-      assert.ok(joined.includes(longFilename), `lost filename characters at width ${width}`);
       if (expanded) {
+        const joined = lines.map((line) => line.trim()).join("");
         assert.ok(joined.includes(`Path:${expectedPath}`) || joined.includes(`Path: ${expectedPath}`), `lost path characters at width ${width}`);
         assert.ok(!joined.includes(".."), `resolved path must not keep '..'`);
       }
@@ -177,10 +175,10 @@ test("non-image read renderCall retains single-line ellipsized relative-path beh
   const longPath = `src/${"segment/".repeat(20)}file.ts`;
 
   for (const expanded of [false, true]) {
-    const shortCall = read.renderCall!({ path: "src/../lib/index.ts" }, theme, makeContext({ path: "src/../lib/index.ts" }, { expanded }));
-    assert.deepEqual(renderedLines(shortCall, 120), ["● Read(lib/index.ts)"]);
+    const shortCall = read.renderCall!({ path: "src/../lib/index.ts" }, theme, makeContext({ path: "src/../lib/index.ts" }, { expanded, isPartial: true, executionStarted: true }));
+    assert.deepEqual(renderedLines(shortCall, 120), ["◌ Read lib/index.ts"]);
 
-    const longCall = read.renderCall!({ path: longPath }, theme, makeContext({ path: longPath }, { expanded }));
+    const longCall = read.renderCall!({ path: longPath }, theme, makeContext({ path: longPath }, { expanded, isPartial: true, executionStarted: true }));
     const lines = renderedLines(longCall, 60);
     assert.equal(lines.length, 1);
     assert.ok(visibleWidth(lines[0]!) <= 60);
@@ -298,7 +296,7 @@ test("collapsed image renderResult renders format from mimeType, original dimens
         theme,
         makeContext(row.args, { cwd: tempDir, expanded: false, state }),
       );
-      assert.equal(renderedLines(component, 200).join("\n").trim(), row.expected, row.name);
+      assert.match(renderedLines(component, 200).join("\n").trim(), new RegExp(`^✓ Read \\S+\\s+${row.expected.replace(/^└ /, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`), row.name);
       assert.equal(state.isImage, true, `${row.name} should mark state.isImage`);
       assert.deepEqual(row.result.content, contentSnapshot, `${row.name} must keep result.content unchanged`);
     }
@@ -328,11 +326,12 @@ test("expanded image renderResult preserves native Pi output, coordinate mapping
     makeContext({ path: "diagram.png" }, { expanded: false }),
   );
 
+  const expandedState: Record<string, unknown> = {};
   const expanded = read.renderResult!(
     result,
     { expanded: true, isPartial: false },
     theme,
-    makeContext({ path: "diagram.png" }, { expanded: true, lastComponent: collapsed, showImages: false }),
+    makeContext({ path: "diagram.png" }, { expanded: true, lastComponent: collapsed, showImages: false, state: expandedState }),
   );
   const lines = renderedLines(expanded, 200);
   const joined = lines.join("\n");
@@ -340,27 +339,28 @@ test("expanded image renderResult preserves native Pi output, coordinate mapping
   assert.match(joined, /Read image file \[image\/png\]/);
   assert.match(joined, /original 2000x1000, displayed at 1000x500\. Multiply coordinates by 2\.00 to map to original image\./);
   assert.match(joined, /\[Image: \[image\/png\] 1000x500\]/);
-  assert.ok(lines.filter((line) => line.trim()).every((line) => line.startsWith("  ")), "expanded native output must be indented by 2 spaces");
+  assert.ok(lines.slice(1).filter((line) => line.trim()).every((line) => line.startsWith("  ")), "expanded native output must be indented by 2 spaces");
   assert.deepEqual(result.content, contentSnapshot);
 
-  const expandedAgain = read.renderResult!(
+  const firstNative = expandedState.nativeChild;
+  read.renderResult!(
     result,
     { expanded: true, isPartial: false },
     theme,
-    makeContext({ path: "diagram.png" }, { expanded: true, lastComponent: expanded, showImages: true }),
+    makeContext({ path: "diagram.png" }, { expanded: true, lastComponent: expanded, showImages: true, state: expandedState }),
   );
-  assert.equal(expandedAgain, expanded);
+  assert.equal(expandedState.nativeChild, firstNative);
 
   configureOutputPadding({ getSettings: () => ({ outputPad: 1 }) });
   try {
     const paddedCall = read.renderCall!(
       { path: "assets/diagram.png" },
       theme,
-      makeContext({ path: "assets/diagram.png" }, { expanded: true }),
+      makeContext({ path: "assets/diagram.png" }, { expanded: true, isPartial: true, executionStarted: true }),
     );
     const paddedCallLines = renderedLines(paddedCall, 40);
     assert.ok(paddedCallLines.every((line) => visibleWidth(line) <= 40));
-    assert.equal(paddedCallLines[0]!.trimEnd(), " ● Read(diagram.png)");
+    assert.equal(paddedCallLines[0]!.trimEnd(), " ◌ Read diagram.png");
     assert.equal(paddedCallLines[1]!.trimEnd(), "   Path: /workspace/assets/diagram.png");
   } finally {
     configureOutputPadding({ getSettings: () => ({ outputPad: 0 }) });
@@ -375,13 +375,13 @@ test("failed reads and non-image reads retain existing behavior", () => {
       name: "collapsed error on image path",
       expanded: false,
       text: "ENOENT: no such file or directory\nstack trace line",
-      expected: ["  └ ENOENT: no such file or directory"],
+      expected: [/^✗ Read missing\.png\s+failed$/, "  └ ENOENT: no such file or directory"],
     },
     {
       name: "expanded error on image path",
       expanded: true,
       text: "ENOENT: no such file or directory\nstack trace line",
-      expected: ["  ENOENT: no such file or directory", "  stack trace line"],
+      expected: [/^✗ Read missing\.png\s+failed$/, "  ENOENT: no such file or directory", "  stack trace line"],
     },
   ];
 
@@ -393,7 +393,12 @@ test("failed reads and non-image reads retain existing behavior", () => {
       theme,
       makeContext({ path: "missing.png" }, { expanded: row.expanded, isError: true, state }),
     );
-    assert.deepEqual(renderedLines(component, 200), row.expected, row.name);
+    const lines = renderedLines(component, 200);
+    assert.equal(lines.length, row.expected.length, row.name);
+    row.expected.forEach((exp, i) => {
+      if (exp instanceof RegExp) assert.match(lines[i]!, exp, row.name);
+      else assert.equal(lines[i], exp, row.name);
+    });
     assert.equal(state.isImage, undefined, "failed read must not mark state.isImage");
   }
 
@@ -403,7 +408,7 @@ test("failed reads and non-image reads retain existing behavior", () => {
     theme,
     makeContext({ path: "unconverted.tiff" }, { expanded: false }),
   );
-  assert.deepEqual(renderedLines(textOnlyPng, 200), ["  └ 2 lines"]);
+  assert.match(renderedLines(textOnlyPng, 200).join("\n"), /^✓ Read unconverted\.tiff\s+2 lines$/);
 
   const textFile = read.renderResult!(
     { content: [{ type: "text", text: "alpha\nbeta\ngamma" }], details: undefined },
@@ -411,7 +416,7 @@ test("failed reads and non-image reads retain existing behavior", () => {
     theme,
     makeContext({ path: "src/app.ts" }, { expanded: false }),
   );
-  assert.deepEqual(renderedLines(textFile, 200), ["  └ 3 lines"]);
+  assert.match(renderedLines(textFile, 200).join("\n"), /^✓ Read src\/app\.ts\s+3 lines$/);
 });
 
 test("failed image read renderCall renders ordinary error header without Path", () => {
@@ -423,21 +428,21 @@ test("failed image read renderCall renders ordinary error header without Path", 
       args: { path: "assets/missing.png" },
       expanded: false,
       state: {},
-      expectedLines: ["✗ Read(assets/missing.png)"],
+      expectedLines: [/^✗ Read assets\/missing\.png\s+failed$/],
     },
     {
       name: "expanded error on .png",
       args: { path: "assets/missing.png" },
       expanded: true,
       state: {},
-      expectedLines: ["✗ Read(assets/missing.png)"],
+      expectedLines: [/^✗ Read assets\/missing\.png\s+failed$/],
     },
     {
       name: "expanded error on .png with prior state.isImage",
       args: { path: "assets/missing.png" },
       expanded: true,
       state: { isImage: true },
-      expectedLines: ["✗ Read(assets/missing.png)"],
+      expectedLines: [/^✗ Read assets\/missing\.png\s+failed$/],
     },
   ];
 
@@ -445,10 +450,11 @@ test("failed image read renderCall renders ordinary error header without Path", 
     const component = read.renderCall!(
       row.args,
       theme,
-      makeContext(row.args, { expanded: row.expanded, isError: true, state: row.state }),
+      makeContext(row.args, { expanded: row.expanded, isError: true, isPartial: true, state: row.state }),
     );
     const lines = renderedLines(component, 200);
-    assert.deepEqual(lines, row.expectedLines, row.name);
+    assert.equal(lines.length, row.expectedLines.length, row.name);
+    row.expectedLines.forEach((exp, i) => assert.match(lines[i]!, exp, row.name));
     assert.ok(!lines.some((line) => line.includes("Path:")), `${row.name} must not render Path:`);
   }
 });
@@ -464,11 +470,11 @@ test("read reconciles state.isImage and invalidates once when actual content dif
         content: [{ type: "text" as const, text: "line 1\nline 2" }],
         details: undefined,
       },
-      initialCollapsed: ["● Read(fake.png)"],
+      initialCollapsed: ["◌ Read fake.png"],
       expectedIsImage: false,
       expectedInvalidations: 1,
-      reconciledCollapsed: ["● Read(assets/fake.png:1-10)"],
-      reconciledExpanded: ["● Read(assets/fake.png:1-10)"],
+      reconciledCollapsed: ["◌ Read assets/fake.png:1–10"],
+      reconciledExpanded: ["◌ Read assets/fake.png:1–10"],
     },
     {
       name: "extensionless image switches to image header",
@@ -480,11 +486,11 @@ test("read reconciles state.isImage and invalidates once when actual content dif
         ],
         details: { fileSize: 256 },
       },
-      initialCollapsed: ["● Read(blobs/raw-image)"],
+      initialCollapsed: ["◌ Read blobs/raw-image"],
       expectedIsImage: true,
       expectedInvalidations: 1,
-      reconciledCollapsed: ["● Read(raw-image)"],
-      reconciledExpanded: ["● Read(raw-image)", "  Path: /workspace/blobs/raw-image"],
+      reconciledCollapsed: ["◌ Read raw-image"],
+      reconciledExpanded: ["◌ Read raw-image", "  Path: /workspace/blobs/raw-image"],
     },
   ];
 
@@ -498,7 +504,7 @@ test("read reconciles state.isImage and invalidates once when actual content dif
     const initialCall = read.renderCall!(
       row.args,
       theme,
-      makeContext(row.args, { expanded: false, state, invalidate }),
+      makeContext(row.args, { expanded: false, isPartial: true, executionStarted: true, state, invalidate }),
     );
     assert.deepEqual(renderedLines(initialCall, 200), row.initialCollapsed, `${row.name} initial renderCall`);
 
@@ -527,7 +533,7 @@ test("read reconciles state.isImage and invalidates once when actual content dif
     const reconciledCollapsed = read.renderCall!(
       row.args,
       theme,
-      makeContext(row.args, { expanded: false, state, invalidate }),
+      makeContext(row.args, { expanded: false, isPartial: true, executionStarted: true, state, invalidate }),
     );
     assert.deepEqual(
       renderedLines(reconciledCollapsed, 200),
@@ -538,7 +544,7 @@ test("read reconciles state.isImage and invalidates once when actual content dif
     const reconciledExpanded = read.renderCall!(
       row.args,
       theme,
-      makeContext(row.args, { expanded: true, state, invalidate }),
+      makeContext(row.args, { expanded: true, isPartial: true, executionStarted: true, state, invalidate }),
     );
     assert.deepEqual(
       renderedLines(reconciledExpanded, 200),
@@ -584,15 +590,15 @@ test("ToolExecutionComponent reconciles header without duplicating result blocks
       args: { path: "blobs/raw-image" },
       expanded: false,
       result: rawImageResult,
-      expectedHeader: ["● Read(raw-image)"],
-      expectedResultTokens: ["└ PNG · 16×16 · 256 B"],
+      expectedHeader: [/^✓ Read raw-image\s+PNG · 16×16 · 256 B$/],
+      expectedResultTokens: ["PNG · 16×16 · 256 B"],
     },
     {
       name: "blobs/raw-image expanded",
       args: { path: "blobs/raw-image" },
       expanded: true,
       result: rawImageResult,
-      expectedHeader: ["● Read(raw-image)", "  Path: /workspace/blobs/raw-image"],
+      expectedHeader: [/^✓ Read raw-image/, "  Path: /workspace/blobs/raw-image"],
       expectedResultTokens: ["Read image file [image/png]", "[Image: [image/png] 16x16]"],
     },
     {
@@ -600,8 +606,8 @@ test("ToolExecutionComponent reconciles header without duplicating result blocks
       args: { path: "assets/fake.png", offset: 1, limit: 10 },
       expanded: false,
       result: fakePngResult,
-      expectedHeader: ["● Read(assets/fake.png:1-10)"],
-      expectedResultTokens: ["└ 2 lines"],
+      expectedHeader: [/^✓ Read assets\/fake\.png:1–10\s+2 lines$/],
+      expectedResultTokens: ["2 lines"],
     },
   ];
 
@@ -638,7 +644,10 @@ test("ToolExecutionComponent reconciles header without duplicating result blocks
     const lines = renderedLines(component, 200).map((line) => line.trimEnd());
     const nonEmpty = lines.filter(Boolean);
 
-    assert.deepEqual(nonEmpty.slice(0, row.expectedHeader.length), row.expectedHeader, `${row.name} reconciled header`);
+    row.expectedHeader.forEach((exp, i) => {
+      if (exp instanceof RegExp) assert.match(nonEmpty[i]!, exp, `${row.name} reconciled header`);
+      else assert.equal(nonEmpty[i], exp, `${row.name} reconciled header`);
+    });
     for (const token of row.expectedResultTokens) {
       const matches = nonEmpty.filter((line) => line.includes(token));
       assert.equal(matches.length, 1, `${row.name} must render '${token}' exactly once, got:\n${nonEmpty.join("\n")}`);

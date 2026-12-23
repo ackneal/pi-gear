@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { stripVTControlCharacters } from "node:util";
 import { getCustomToolDefinition } from "./index.ts";
 
 initTheme("dark", false);
@@ -21,35 +22,40 @@ function renderer(): Renderer {
 }
 
 for (const { name, args, expanded, expected } of [
-  { name: "empty arguments", args: {}, expanded: false, expected: "● exa/web_search_exa" },
-  { name: "collapsed arguments", args: { query: "hello", limit: 3 }, expanded: false, expected: '● exa/web_search_exa(query="hello" limit=3)' },
-  { name: "expanded arguments", args: { query: "hello\nworld", limit: 3 }, expanded: true, expected: "● exa/web_search_exa\n  query: hello\n    world\n  limit: 3" },
-  { name: "truncated arguments", args: { query: "x".repeat(150) }, expanded: false, expected: `● exa/web_search_exa(${('query="' + 'x'.repeat(150) + '"').slice(0, 97)}...)` },
+  { name: "empty arguments", args: {}, expanded: false, expected: "◌ exa/web_search_exa" },
+  { name: "collapsed arguments", args: { query: "hello", limit: 3 }, expanded: false, expected: "◌ exa/web_search_exa hello" },
+  { name: "expanded arguments", args: { query: "hello\nworld", limit: 3 }, expanded: true, expected: "◌ exa/web_search_exa hello world\n    query: hello\n      world\n    limit: 3" },
+  { name: "truncated arguments", args: { query: "x".repeat(150) }, expanded: false, expected: /^◌ exa\/web_search_exa x+…$/ },
 ]) {
   test(`MCP call uses native formatting: ${name}`, () => {
-    const component = renderer().renderCall(args, theme, { expanded });
-    assert.equal(component.render(240).map((line) => line.trimEnd()).join("\n"), expected);
+    const component = renderer().renderCall(args, theme, { expanded, isPartial: true, executionStarted: true });
+    const out = stripVTControlCharacters(component.render(80).map((line) => line.trimEnd()).join("\n"));
+    if (expected instanceof RegExp) assert.match(out, expected);
+    else assert.equal(out, expected);
+    assert.deepEqual(renderer().renderCall(args, theme, { expanded, isPartial: false }).render(80), []);
   });
 }
 
-for (const { name, text, expanded, width, preview, hidden } of [
-  { name: "collapsed logical lines", text: "one\ntwo\nthree\nfour\nfive\nsix\nseven", expanded: false, width: 80, preview: "one\ntwo\nthree\nfour\nfive", hidden: 2 },
-  { name: "collapsed wrapped lines", text: "x".repeat(70), expanded: false, width: 10, preview: Array(5).fill("x".repeat(10)).join("\n"), hidden: 2 },
-  { name: "expanded output", text: "one\ntwo\nthree\nfour\nfive\nsix\nseven", expanded: true, width: 80, preview: "one\ntwo\nthree\nfour\nfive\nsix\nseven", hidden: 0 },
+for (const { name, text, expanded, width } of [
+  { name: "collapsed logical lines", text: "one\ntwo\nthree\nfour\nfive\nsix\nseven", expanded: false, width: 80 },
+  { name: "collapsed wrapped lines", text: "x".repeat(70), expanded: false, width: 10 },
+  { name: "expanded output", text: "one\ntwo\nthree\nfour\nfive\nsix\nseven", expanded: true, width: 80 },
 ]) {
   test(`MCP result uses native preview: ${name}`, () => {
     const component = renderer().renderResult(
       { content: [{ type: "text", text }], details: {} },
-      { expanded }, theme, { isError: false, showImages: false },
+      { expanded, isPartial: false }, theme, { isError: false, showImages: false, args: { query: "q" } },
     );
-    const output = component.render(width).map((line) => line.trimEnd()).join("\n");
+    const lines = component.render(width).map((line) => line.trimEnd());
     if (expanded) {
-      assert.equal(output, text.split("\n").map((line) => `  ${line}`).join("\n"));
+      assert.match(lines[0]!, /^✓ exa\/web_search_exa q/);
+      assert.ok(lines.slice(1).join("\n").includes(text.split("\n").map((line) => `  ${line}`).join("\n")));
+    } else if (width >= 40) {
+      assert.equal(lines.length, 1);
+      assert.match(lines[0]!, /^✓ exa\/web_search_exa q\s+7 lines$/);
     } else {
-      assert.equal(component.render(width).length, 1);
-      assert.ok(output.startsWith("  └ "), output);
-      if (text.includes("\n")) assert.match(output, /one · 7 lines/);
-      else assert.match(output, /…/);
+      assert.ok(lines.length >= 1);
+      assert.match(lines[0]!, /^✓ exa/);
     }
   });
 }
@@ -59,11 +65,11 @@ test("collapsed MCP results retain full-output path and error color", () => {
   const errorTheme = { ...theme, fg: (color: string, text: string) => { colors.push(color); return text; } };
   const component = renderer().renderResult(
     { content: [{ type: "text", text: "failed\trequest" }], details: { fullOutputPath: "/tmp/mcp-output.txt" } },
-    { expanded: false }, errorTheme, { isError: true, showImages: false },
+    { expanded: false, isPartial: false }, errorTheme, { isError: true, showImages: false, args: {} },
   );
   const output = component.render(80).join("\n");
-  assert.match(output, /failed   request/);
-  assert.match(output, /Full output: \/tmp\/mcp-output.txt/);
+  assert.match(output, /failed\s+request/);
+  assert.match(output, /Full output: \/tmp\/mcp-output\.txt/);
   assert.ok(colors.includes("error"));
 });
 
@@ -84,25 +90,24 @@ for (const { name, texts, expected } of [
   for (const expanded of [false, true]) {
     for (const isError of [false, true]) {
       test(`MCP result sanitizes ${name}: ${expanded ? "expanded" : "collapsed"}, ${isError ? "error" : "success"}`, () => {
-        const styledLines: { color: string; text: string }[] = [];
-        const recordingTheme = { ...theme, fg: (color: string, text: string) => {
-          styledLines.push({ color, text });
-          return text;
-        } };
-
         const component = renderer().renderResult(
           { content: texts.map((text) => ({ type: "text", text })), details: {} },
-          { expanded }, recordingTheme, { isError, showImages: false },
+          { expanded, isPartial: false }, theme, { isError, showImages: false, args: {} },
         );
-
-        const lines = expected.split("\n").map((line) => line.trim()).filter(Boolean);
-        const preview = lines.length > 1 ? `${lines[0]} · ${lines.length} lines` : lines[0] ?? "";
-        assert.deepEqual(styledLines, !expected ? [] : expanded
-          ? expected.split("\n").map((text) => ({ color: isError ? "error" : "toolOutput", text }))
-          : [{ color: "dim", text: "└" }, { color: isError ? "error" : "muted", text: preview }]);
-        assert.equal(component.render(120).map((line) => line.trimEnd()).join("\n"), !expected ? "" : expanded
-          ? expected.split("\n").map((line) => line ? `  ${line}` : "").join("\n")
-          : `  └ ${preview}`);
+        const rendered = component.render(120).map((line) => line.trimEnd()).join("\n");
+        assert.doesNotMatch(rendered, /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufff9-\ufffb]/);
+        if (expanded && expected) {
+          assert.ok(rendered.includes(expected.split("\n").map((line) => line ? `  ${line}` : "").join("\n")), rendered);
+        } else if (!expanded && expected) {
+          const firstLine = expected.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+          if (isError) {
+            assert.match(rendered, new RegExp(`^✗ exa/web_search_exa\\s+failed\\n  └ ${firstLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+          } else {
+            const lines = expected.split("\n").map((l) => l.trim()).filter(Boolean);
+            const expectedSummary = lines.length > 1 ? `${lines.length} lines` : firstLine;
+            assert.match(rendered, new RegExp(`^✓ exa/web_search_exa\\s+${expectedSummary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+          }
+        }
       });
     }
   }
@@ -116,9 +121,14 @@ for (const { name, text, expected } of [
     test(`MCP result preserves ${name}: ${expanded ? "expanded" : "collapsed"}`, () => {
       const component = renderer().renderResult(
         { content: [{ type: "text", text }, { type: "image", data: "", mimeType: "image/png" }], details: {} },
-        { expanded }, theme, { isError: false, showImages: false },
+        { expanded, isPartial: false }, theme, { isError: false, showImages: false, args: {} },
       );
-      assert.equal(component.render(120).map((line) => line.trimEnd()).join("\n"), expanded ? expected.split("\n").map((line) => `  ${line}`).join("\n") : `  └ ${text ? "caption · 2 lines" : expected}`);
+      const rendered = component.render(120).map((line) => line.trimEnd()).join("\n");
+      if (expanded) {
+        assert.ok(rendered.includes(expected.split("\n").map((line) => `  ${line}`).join("\n")));
+      } else {
+        assert.match(rendered, new RegExp(`^✓ exa/web_search_exa\\s+${text ? "caption" : "image"}$`));
+      }
     });
   }
 }

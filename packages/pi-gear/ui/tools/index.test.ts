@@ -3,7 +3,7 @@ configureOutputPadding({ getSettings: () => ({ outputPad: 0 }) });
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, initTheme } from "@earendil-works/pi-coding-agent";
-import { createSandboxBashTool, executionResult, getCustomToolDefinition, lspToolRenderers, registerFileToolUi, workspaceToolRenderers } from "./index.ts";
+import { createSandboxBashTool, executionResult, getCustomToolDefinition, lspToolRenderers, registerFileToolUi, setupFileToolUi, workspaceToolRenderers } from "./index.ts";
 import * as PiTui from "@earendil-works/pi-tui";
 
 initTheme();
@@ -118,7 +118,7 @@ test("detail bodies wrap without losing diagnostics or source tails", () => {
   const diff = `-${long}\n+${long} DIFF_TAIL`;
   const editDiff = edit.renderResult!({ content: [], details: { diff } } as never, { expanded: true, isPartial: false }, theme, context({ path: "src/index.ts", edits: [{ oldText: long, newText: `${long} DIFF_TAIL` }] }, true));
   const writeBody = `const value = "${long}"; // WRITE_TAIL`;
-  const writeCall = write.renderCall!({ path: "src/example.ts", content: writeBody }, theme, context({ path: "src/example.ts", content: writeBody }, true));
+  const writeCall = write.renderCall!({ path: "src/example.ts", content: writeBody }, theme, { ...context({ path: "src/example.ts", content: writeBody }, true), isPartial: true, executionStarted: true });
 
   for (const component of [editError, editDiff, writeCall]) assertFits(component, 92);
   assert.match(renderedLines(editError, 92).join("\n"), /END_DIAGNOSTIC/);
@@ -132,7 +132,7 @@ test("headers remain a single ellipsized line", () => {
   const registered = new Map<string, any>();
   registerFileToolUi({ getSettings: () => ({ outputPad: 0 }), registerTool: (tool: any) => registered.set(tool.name, tool) } as never, "/workspace");
   const read = registered.get("read") as ReturnType<typeof createReadToolDefinition>;
-  const header = read.renderCall!({ path: `src/${"x".repeat(200)}.ts` }, theme, context({ path: `src/${"x".repeat(200)}.ts` }));
+  const header = read.renderCall!({ path: `src/${"x".repeat(200)}.ts` }, theme, { ...context({ path: `src/${"x".repeat(200)}.ts` }), isPartial: true, executionStarted: true });
   const output = renderedLines(header, 92);
 
   assertFits(header, 92);
@@ -144,13 +144,16 @@ test("workspace find and grep use the project tool UI", () => {
   for (const kind of ["find", "grep"] as const) {
     const renderers = workspaceToolRenderers(kind);
     const args = { path: "src", pattern: "needle" };
-    const call = renderedText(renderers.renderCall!(args as never, theme, context(args)));
-    const collapsed = renderedText(renderers.renderResult!({ content: [{ type: "text", text: "src/file.ts" }] } as never, { expanded: false, isPartial: false }, theme, context(args)));
-    const expanded = renderedText(renderers.renderResult!({ content: [{ type: "text", text: "src/file.ts" }] } as never, { expanded: true, isPartial: false }, theme, context(args, true)));
+    const call = renderedText(renderers.renderCall!(args as never, theme, { ...context(args), isPartial: true, executionStarted: true }));
+    const settledCall = renderedText(renderers.renderCall!(args as never, theme, context(args)));
+    const resultPayload = kind === "find" ? "src/file.ts" : "src/file.ts\n  1: needle";
+    const collapsed = renderedText(renderers.renderResult!({ content: [{ type: "text", text: resultPayload }] } as never, { expanded: false, isPartial: false }, theme, context(args)));
+    const expanded = renderedText(renderers.renderResult!({ content: [{ type: "text", text: resultPayload }] } as never, { expanded: true, isPartial: false }, theme, context(args, true)));
 
-    assert.equal(call, `● ${kind === "find" ? "Find" : "Grep"}(src · needle)`);
-    assert.equal(collapsed, "  └ 1 result");
-    assert.match(expanded, /^\n  src\/file\.ts/);
+    assert.equal(call, `◌ ${kind === "find" ? "Find" : "Grep"} src · needle`);
+    assert.equal(settledCall, "");
+    assert.match(collapsed, new RegExp(`^✓ ${kind === "find" ? "Find" : "Grep"} src · needle\\s+1 ${kind === "find" ? "file" : "match"}$`));
+    assert.match(expanded, /src\/file\.ts/);
   }
 });
 
@@ -158,7 +161,7 @@ test("LSP diagnostics use terminal empty state and collapsible complete results"
   const emptyCollapsed = renderedText(lspResult("diagnostics", {}, { diagnostics: [] }, false));
   const emptyExpanded = renderedText(lspResult("diagnostics", {}, { diagnostics: [] }, true));
   assert.equal(emptyCollapsed, emptyExpanded);
-  assert.match(emptyCollapsed, /^● Diagnostics\n  └ no issues$/);
+  assert.match(emptyCollapsed, /^✓ Diagnostics\s+no issues$/);
   assert.doesNotMatch(emptyCollapsed, /^[+-]/);
   assert.equal(
     renderedText(lspResult("diagnostics", { scope: "changed" }, { diagnostics: [] }, false)),
@@ -166,7 +169,7 @@ test("LSP diagnostics use terminal empty state and collapsible complete results"
   );
   assert.match(
     renderedText(lspResult("diagnostics", { scope: "workspace" }, { diagnostics: [] }, false)),
-    /^● Diagnostics\(workspace\)\n  └ no issues$/,
+    /^✓ Diagnostics workspace\s+no issues$/,
   );
 
   const diagnostics = [
@@ -180,12 +183,12 @@ test("LSP diagnostics use terminal empty state and collapsible complete results"
   const workspaceCollapsed = renderedText(lspResult("diagnostics", { scope: "workspace" }, { diagnostics }, false));
   const workspaceExpanded = renderedText(lspResult("diagnostics", { scope: "workspace" }, { diagnostics }, true));
 
-  assert.match(collapsed, /^● Diagnostics\n  └ 1 error · 1 warning · 2 suggestions$/);
+  assert.match(collapsed, /^✓ Diagnostics\s+1 error · 1 warning · 2 suggestions$/);
   assert.equal(changed, collapsed);
   assert.doesNotMatch(changed, /changed/);
   assert.doesNotMatch(collapsed, /mismatched types/);
-  assert.match(workspaceCollapsed, /^● Diagnostics\(workspace\)\n  └ 1 error · 1 warning · 2 suggestions$/);
-  assert.match(workspaceExpanded, /^● Diagnostics\(workspace\)\n  └ 1 error · 1 warning · 2 suggestions/m);
+  assert.match(workspaceCollapsed, /^✓ Diagnostics workspace\s+1 error · 1 warning · 2 suggestions$/);
+  assert.match(workspaceExpanded, /^✓ Diagnostics workspace\s+1 error · 1 warning · 2 suggestions/m);
   for (const expected of [
     "src/a.rs:12:5 [error rust-analyzer E0308] mismatched types",
     "src/b.rs:30:9 [warning] unused variable `x`",
@@ -206,26 +209,26 @@ test("partial LSP navigation uses a neutral label until action is available", ()
 
 test("LSP navigation renders action labels, result states, complete locations, and plurals", () => {
   const cases = [
-    { action: "definition", empty: "● Definition\n  └ no result", one: "● Definition\n  └ 1 location" },
-    { action: "references", empty: "● References\n  └ no results", one: "● References\n  └ 1 location" },
+    { action: "definition", empty: /^✓ Definition\s+no result$/, one: /^✓ Definition\s+1 location$/ },
+    { action: "references", empty: /^✓ References\s+no results$/, one: /^✓ References\s+1 location$/ },
   ] as const;
 
   for (const { action, empty, one } of cases) {
     const emptyCollapsed = renderedText(lspResult("navigation", { action }, { locations: [] }, false));
     const emptyExpanded = renderedText(lspResult("navigation", { action }, { locations: [] }, true));
     assert.equal(emptyCollapsed, emptyExpanded, action);
-    assert.equal(emptyCollapsed, empty, action);
+    assert.match(emptyCollapsed, empty, action);
     assert.doesNotMatch(emptyCollapsed, /navigation/, action);
 
     const oneLocation = [{ path: "src/foo.ts", line: 42, column: 5 }];
     const oneCollapsed = renderedText(lspResult("navigation", { action }, { locations: oneLocation }, false));
-    assert.equal(oneCollapsed, one, action);
+    assert.match(oneCollapsed, one, action);
 
     const locations = [...oneLocation, { path: "src/bar.ts", line: 18, column: 3 }];
     const collapsed = renderedText(lspResult("navigation", { action }, { locations }, false));
     const expanded = renderedText(lspResult("navigation", { action }, { locations }, true));
-    assert.match(collapsed, new RegExp(`^● ${action === "definition" ? "Definition" : "References"}\n  └ 2 locations$`), action);
-    assert.match(expanded, new RegExp(`^● ${action === "definition" ? "Definition" : "References"}\n  └ 2 locations`), action);
+    assert.match(collapsed, new RegExp(`^✓ ${action === "definition" ? "Definition" : "References"}\\s+2 locations$`), action);
+    assert.match(expanded, new RegExp(`^✓ ${action === "definition" ? "Definition" : "References"}\\s+2 locations`), action);
     assert.match(expanded, /src\/foo\.ts:42:5/, action);
     assert.match(expanded, /src\/bar\.ts:18:3/, action);
     assert.doesNotMatch(expanded, /navigation/, action);
@@ -239,16 +242,21 @@ test("file and execution headers use bold title-case labels", () => {
   const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => `<bold>${text}</bold>` } as never;
   const bash = createSandboxBashTool("/workspace", { exec: async () => ({ exitCode: 0 }) });
   const cases = [
-    { tool: registered.get("read"), args: { path: "src/a.ts", offset: 2, limit: 3 }, expanded: false, expected: ["● <bold>Read</bold>(src/a.ts:2-4)"] },
-    { tool: registered.get("edit"), args: { path: "src/a.ts" }, expanded: true, expected: ["● <bold>Edit</bold>(src/a.ts)"] },
-    { tool: registered.get("write"), args: { path: "src/a.ts" }, expanded: false, expected: ["● <bold>Write</bold>(src/a.ts)"] },
-    { tool: bash, args: { command: "echo hello" }, expanded: false, expected: ["● <bold>Bash</bold>(echo hello)"] },
-    { tool: bash, args: { command: "echo hello" }, expanded: true, expected: ["● <bold>Bash</bold>", "  echo hello"] },
+    { tool: registered.get("read"), args: { path: "src/a.ts", offset: 2, limit: 3 }, expanded: false, expected: ["◌ <bold>Read</bold> src/a.ts:2–4"] },
+    { tool: registered.get("edit"), args: { path: "src/a.ts" }, expanded: true, expected: ["◌ <bold>Edit</bold> src/a.ts"] },
+    { tool: registered.get("write"), args: { path: "src/a.ts" }, expanded: false, expected: ["◌ <bold>Write</bold> src/a.ts"] },
+    { tool: bash, args: { command: "echo hello" }, expanded: false, expected: [/^◌ <bold>Bash<\/bold> echo hello\s+\d+ms$/] },
+    { tool: bash, args: { command: "echo hello" }, expanded: true, expected: [/^◌ <bold>Bash<\/bold>\s+\d+ms$/, "  echo hello"] },
   ];
 
   for (const { tool, args, expanded, expected } of cases) {
-    const component = tool.renderCall!(args, plainTheme, context(args, expanded));
-    assert.deepEqual(renderedLines(component, 200), expected);
+    const component = tool.renderCall!(args, plainTheme, { ...context(args, expanded), isPartial: true, executionStarted: true });
+    const lines = renderedLines(component, 200);
+    assert.equal(lines.length, expected.length);
+    expected.forEach((exp, i) => {
+      if (exp instanceof RegExp) assert.match(lines[i]!, exp);
+      else assert.equal(lines[i], exp);
+    });
   }
 });
 
@@ -258,8 +266,9 @@ test("file and execution headers use bold title-case labels", () => {
     try {
       const tool = getCustomToolDefinition("bash", "/workspace")!;
       const command = "x".repeat(211) + "\necho tail";
-      const ctx = { ...context({ command }, true), state: { startedAt: Date.now() } };
-      const call = tool.renderCall!({ command }, theme, ctx);
+      const state: Record<string, unknown> = { startedAt: Date.now() };
+      const ctx = { ...context({ command }, true), state };
+      const call = tool.renderCall!({ command }, theme, { ...ctx, isPartial: true, executionStarted: true });
       for (const width of [20, 40, 80]) {
         const lines = call.render(width);
         assert.ok(lines.at(-1)?.trim(), "command must not add a blank row before the native result spacer");
@@ -267,19 +276,58 @@ test("file and execution headers use bold title-case labels", () => {
         assert.equal(lines.slice(1).map(line => line.trim()).join(""), command.replace(/\n/g, ""));
         assert.ok(lines.slice(1).filter(line => line.trim()).every(line => line.startsWith(" ".repeat(outputPad + 2))));
       }
-      let previous: unknown;
+      let previousNative: unknown;
       for (let i = 0; i < 2; i++) {
-        const result = tool.renderResult!({ content: [{ type: "text", text: "first\nsecond" }], details: { fullOutputPath: "/tmp/output" } }, { expanded: true, isPartial: false }, theme, { ...ctx, lastComponent: previous } as never);
-        assert.ok(result instanceof PiTui.Container);
-        if (previous) assert.equal(result, previous);
+        const result = tool.renderResult!({ content: [{ type: "text", text: "first\nsecond" }], details: { fullOutputPath: "/tmp/output" } }, { expanded: true, isPartial: false }, theme, ctx as never);
+        assert.ok(state.nativeChild instanceof PiTui.Container);
+        if (previousNative) assert.equal(state.nativeChild, previousNative);
         const lines = result.render(40).map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
-        assert.ok(lines.filter(line => line.trim()).every(line => line.startsWith(" ".repeat(outputPad + 2))));
+        assert.ok(lines.slice(1).filter(line => line.trim()).every(line => line.startsWith(" ".repeat(outputPad + 2))));
         assert.match(lines.join("\n"), /Took/);
         assert.match(lines.join("\n"), /Full output/);
-        previous = result;
+        previousNative = state.nativeChild;
       }
     } finally {
       configureOutputPadding({ getSettings: () => ({ outputPad: 0 }) });
     }
   }
+});
+
+test("setupFileToolUi registers presentation-only resolver for MCP and native bash without double-wrapping", () => {
+  let resolver: ((name: string, next: () => any) => any) | undefined;
+  const registeredTools = new Map<string, any>();
+  let sessionStartHandler: ((event: any, ctx: any) => void) | undefined;
+
+  setupFileToolUi({
+    on: (event: string, handler: any) => {
+      if (event === "session_start") sessionStartHandler = handler;
+    },
+    getSettings: () => ({ outputPad: 0 }),
+    registerTool: (tool: any) => registeredTools.set(tool.name, tool),
+    registerToolRenderer: (fn: any) => { resolver = fn; },
+  } as never);
+
+  assert.ok(sessionStartHandler);
+  assert.ok(resolver);
+  sessionStartHandler!({}, { cwd: "/workspace" });
+
+  // Owned tool (read) is returned as-is without double-wrapping
+  const ownedRead = registeredTools.get("read");
+  assert.strictEqual(resolver!("read", () => ownedRead), ownedRead);
+
+  // Unregistered/disconnected mcp__* gets a compact MCP renderer
+  const mcpRenderer = resolver!("mcp__github__get_issue", () => undefined);
+  assert.ok(mcpRenderer?.renderResult);
+  const mcpRendered = renderedText(mcpRenderer.renderResult({ content: [{ type: "text", text: "Issue body" }], details: {} }, { expanded: false, isPartial: false }, theme, context({ owner: "a", repo: "b" })));
+  assert.match(mcpRendered, /^✓ github\/get_issue/);
+
+  // Native bash (when sandbox is disabled) gets presentation-only wrapper
+  const nativeBash = resolver!("bash", () => undefined);
+  assert.ok(nativeBash?.renderResult);
+  const bashRendered = renderedText(nativeBash.renderResult({ content: [], details: { exitCode: 0 } }, { expanded: false, isPartial: false }, theme, { ...context({ command: "true" }), durationMs: 1200 }));
+  assert.match(bashRendered, /^✓ Bash true\s+1\.2s$/);
+
+  // Unknown specialized tool passes through to next()
+  const unknown = { renderShell: "default" };
+  assert.strictEqual(resolver!("custom_unknown_tool", () => unknown), unknown);
 });

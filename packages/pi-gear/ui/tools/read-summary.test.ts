@@ -28,6 +28,7 @@ test("read summaries count file lines rather than continuation notices", () => {
       argsComplete: true, isPartial: false, showImages: false, toolCallId: row.name,
       durationMs: undefined, outputPad: 0, keyText: () => "", keyHint: () => "",
     });
-    assert.equal(component.render(100).join("\n").trim(), `└ ${row.expected} lines`, row.name);
+    const suffix = row.details?.truncation?.truncated ? " \\(truncated\\)" : "";
+    assert.match(component.render(100).join("\n").trim(), new RegExp(`^✓ Read file\\.ts:1–12\\s+${row.expected} lines${suffix}$`), row.name);
   }
 });
