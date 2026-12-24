@@ -13,6 +13,7 @@ import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
 import { formatSwarmBoardReport } from "../ui/team/report.ts";
 import {
   emptyRenderCall,
+  PeerTurnRedrawDriver,
   renderBoardListResult,
   renderBoardPostResult,
   renderBoardReadResult,
@@ -66,9 +67,16 @@ export function resolveSubagentExtensionOptions(
   };
 }
 
+export interface TeamWidgetController {
+  readonly swarm: SessionSwarm;
+  isExpanded(): boolean;
+  toggle(): void;
+}
+
 export interface SubagentServices {
   settings: SubagentSettings;
   swarm: SessionSwarm;
+  teamWidget: TeamWidgetController;
 }
 
 const TEAM_ACTIONS = [
@@ -145,23 +153,45 @@ export function setupSubagents(
 
   const historyIndex = new TeamHistoryIndex();
   const anchoredTurnIds = new Set<string>();
-  let widgetMounted = false;
+  let widgetExpanded = false;
+  let widgetMode: "none" | "driver" | "expanded" = "none";
   let disposed = false;
 
   const syncTeamWidget = (ctx = sessionContext) => {
     if (disposed) return;
+    if (!swarm.hasActiveTurns()) {
+      widgetExpanded = false;
+    }
     const ui = ctx?.ui;
     if (!ui?.setWidget) return;
-    const needed = swarm.hasActiveTurns();
-    if (needed) {
-      if (!widgetMounted) {
-        widgetMounted = true;
-        ui.setWidget("gear:team", (tui, theme) => new TeamActivityWidget(swarm, tui, theme));
-      }
-    } else if (widgetMounted) {
-      widgetMounted = false;
+    const nextMode: "none" | "driver" | "expanded" = widgetExpanded && swarm.hasActiveTurns()
+      ? "expanded"
+      : swarm.hasRunningPeerTurns()
+        ? "driver"
+        : "none";
+    if (nextMode === widgetMode) return;
+    widgetMode = nextMode;
+    if (nextMode === "expanded") {
+      ui.setWidget("gear:team", (tui, theme) => new TeamActivityWidget(swarm, tui, theme));
+    } else if (nextMode === "driver") {
+      ui.setWidget("gear:team", (tui) => new PeerTurnRedrawDriver(swarm, tui));
+    } else {
       ui.setWidget("gear:team", undefined);
     }
+  };
+
+  const teamWidget: TeamWidgetController = {
+    swarm,
+    isExpanded: () => widgetExpanded && swarm.hasActiveTurns(),
+    toggle: () => {
+      if (disposed || !swarm.hasActiveTurns()) {
+        widgetExpanded = false;
+        syncTeamWidget();
+        return;
+      }
+      widgetExpanded = !widgetExpanded;
+      syncTeamWidget();
+    },
   };
 
   const rehydrateHistory = (ctx: ExtensionContext | undefined) => {
@@ -225,7 +255,8 @@ export function setupSubagents(
   let hasSessionStarted = false;
   pi.on("session_start", async (_event, ctx) => {
     if (hasSessionStarted) {
-      widgetMounted = false;
+      widgetExpanded = false;
+      widgetMode = "none";
       sharedBranchExpansion.clear();
       anchoredTurnIds.clear();
       await swarm.reset();
@@ -247,8 +278,9 @@ export function setupSubagents(
     disposed = true;
     unsubscribeTurns();
     unsubscribeSettled();
-    if (widgetMounted) {
-      widgetMounted = false;
+    if (widgetMode !== "none") {
+      widgetExpanded = false;
+      widgetMode = "none";
       sessionContext?.ui?.setWidget?.("gear:team", undefined);
     }
     sharedBranchExpansion.clear();
@@ -356,5 +388,5 @@ export function setupSubagents(
     });
   }
 
-  return { settings, swarm };
+  return { settings, swarm, teamWidget };
 }

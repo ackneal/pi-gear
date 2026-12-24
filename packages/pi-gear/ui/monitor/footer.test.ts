@@ -4,6 +4,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { TaskRecord } from "pi-rostrix";
 import type { Theme } from "../team/format.ts";
 import {
+  createMonitorFooterComponent,
   renderFooterLine1,
   renderFooterLine2,
   renderMonitorFooter,
@@ -167,4 +168,67 @@ test("renderFooterLine2 and renderMonitorFooter preserve native Line 2 stats and
   assert.ok(line2.includes("claude-sonnet-4-6 • medium"));
   assert.equal(lines.length, 3);
   assert.equal(lines[2], "ext-a ext-b");
+});
+
+test("monitor footer renders active team status and toggles on mouse click inside its hit range", () => {
+  let expanded = false;
+  let toggles = 0;
+  const now = Date.now();
+  const component = createMonitorFooterComponent(
+    () => makeSnapshot({
+      team: {
+        activeCount: 2,
+        focusMember: "researcher",
+        oldestStartedAt: now - 14_000,
+        expanded,
+      },
+    }),
+    mockTheme,
+    () => {
+      toggles += 1;
+      expanded = !expanded;
+    },
+  );
+
+  const lines1 = component.render(160);
+  const label = "▸ ◌ 2 team (14s)";
+  const col = lines1[0]!.indexOf(label);
+  assert.ok(col >= 0, `expected "${label}" in "${lines1[0]}"`);
+
+  // Click outside team segment -> unhandled
+  const miss = component.handleMouse?.({
+    type: "click",
+    button: "left",
+    x: 2,
+    y: 0,
+    screenX: 2,
+    screenY: 0,
+    width: 160,
+    height: 2,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.equal(miss, undefined);
+  assert.equal(toggles, 0);
+
+  // Click inside team segment -> toggles expanded state
+  const hit = component.handleMouse?.({
+    type: "click",
+    button: "left",
+    x: col + 2,
+    y: 0,
+    screenX: col + 2,
+    screenY: 0,
+    width: 160,
+    height: 2,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.deepEqual(hit, { handled: true });
+  assert.equal(toggles, 1);
+
+  const lines2 = component.render(160);
+  assert.ok(lines2[0]!.includes("▾ ◌ 2 team (14s)"), lines2[0] ?? "");
 });

@@ -2,12 +2,14 @@ import {
   truncateToWidth,
   visibleWidth,
   type Component,
+  type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { Theme } from "../team/format.ts";
 import {
   formatCwd,
   formatTokens,
   type MonitorSnapshot,
+  type TeamStatusSnapshot,
 } from "./state.ts";
 
 function formatDurationCompact(ms: number): string {
@@ -67,12 +69,27 @@ function formatBranchDiff(snapshot: MonitorSnapshot): string | undefined {
   return `⎇ ${branch}${diffSummary}`;
 }
 
-export function renderFooterLine1(
+function formatTeamStatusSummary(team: TeamStatusSnapshot | undefined, now: number): string | undefined {
+  if (!team || team.activeCount <= 0) return undefined;
+  const chevron = team.expanded ? "▾" : "▸";
+  const label = team.activeCount === 1 && team.focusMember
+    ? team.focusMember
+    : `${team.activeCount} team`;
+  const elapsedMs = team.oldestStartedAt !== undefined ? Math.max(0, now - team.oldestStartedAt) : 0;
+  return elapsedMs > 0 ? `${chevron} ◌ ${label} (${formatDurationCompact(elapsedMs)})` : `${chevron} ◌ ${label}`;
+}
+
+interface FooterLine1Result {
+  readonly line: string;
+  readonly teamHitRange?: { readonly startCol: number; readonly endCol: number } | undefined;
+}
+
+function renderFooterLine1WithHit(
   snapshot: MonitorSnapshot,
   theme: Theme,
   width: number,
   now = Date.now(),
-): string {
+): FooterLine1Result {
   const sep = theme.fg("dim", " │ ");
   const cwdText = formatCwd(snapshot.cwd, snapshot.home);
   const workspace = `${theme.fg("accent", `(${snapshot.activeAgent})`)} ${theme.fg("dim", cwdText)}${snapshot.sessionName ? theme.fg("dim", ` • ${snapshot.sessionName}`) : ""}`;
@@ -88,22 +105,56 @@ export function renderFooterLine1(
     parts.push(theme.fg("warning", runningText));
   }
 
+  let teamHitRange: { startCol: number; endCol: number } | undefined;
+  const teamText = formatTeamStatusSummary(snapshot.team, now);
+  if (teamText) {
+    const prefix = parts.join(sep) + sep;
+    const styledTeam = theme.fg(snapshot.team?.expanded ? "accent" : "warning", teamText);
+    const startCol = visibleWidth(prefix);
+    const endCol = startCol + visibleWidth(styledTeam);
+    teamHitRange = { startCol, endCol };
+    parts.push(styledTeam);
+  }
+
   const leftText = parts.join(sep);
   const activityText = formatTurnsAndToolsSummary(snapshot);
   if (!activityText) {
-    return truncateToWidth(leftText, width, width >= 20 ? theme.fg("dim", "...") : "");
+    const line = truncateToWidth(leftText, width, width >= 20 ? theme.fg("dim", "...") : "");
+    const visibleLimit = visibleWidth(line);
+    const clampedHit = teamHitRange && teamHitRange.startCol < visibleLimit
+      ? { startCol: teamHitRange.startCol, endCol: Math.min(teamHitRange.endCol, visibleLimit) }
+      : undefined;
+    return { line, teamHitRange: clampedHit };
   }
 
   const rightText = theme.fg(snapshot.tools.activeTools.length > 0 ? "accent" : "dim", activityText);
   const rightWidth = visibleWidth(rightText);
   if (width < rightWidth + 2) {
-    return truncateToWidth(leftText, width, "");
+    const line = truncateToWidth(leftText, width, "");
+    const visibleLimit = visibleWidth(line);
+    const clampedHit = teamHitRange && teamHitRange.startCol < visibleLimit
+      ? { startCol: teamHitRange.startCol, endCol: Math.min(teamHitRange.endCol, visibleLimit) }
+      : undefined;
+    return { line, teamHitRange: clampedHit };
   }
 
   const maxLeftWidth = Math.max(0, width - rightWidth - 1);
   const truncatedLeft = truncateToWidth(leftText, maxLeftWidth, theme.fg("dim", "..."));
-  const padding = " ".repeat(Math.max(1, width - visibleWidth(truncatedLeft) - rightWidth));
-  return `${truncatedLeft}${padding}${rightText}`;
+  const visibleLeft = visibleWidth(truncatedLeft);
+  const clampedHit = teamHitRange && teamHitRange.startCol < visibleLeft
+    ? { startCol: teamHitRange.startCol, endCol: Math.min(teamHitRange.endCol, visibleLeft) }
+    : undefined;
+  const padding = " ".repeat(Math.max(1, width - visibleLeft - rightWidth));
+  return { line: `${truncatedLeft}${padding}${rightText}`, teamHitRange: clampedHit };
+}
+
+export function renderFooterLine1(
+  snapshot: MonitorSnapshot,
+  theme: Theme,
+  width: number,
+  now = Date.now(),
+): string {
+  return renderFooterLine1WithHit(snapshot, theme, width, now).line;
 }
 
 export function renderFooterLine2(snapshot: MonitorSnapshot, theme: Theme, width: number): string {
@@ -195,13 +246,49 @@ export function renderMonitorFooter(
 export function createMonitorFooterComponent(
   getSnapshot: () => MonitorSnapshot,
   theme: Theme,
+  onToggleTeam?: () => void,
 ): Component & {
   dispose?(): void;
 } {
+  let lastTeamHit: { readonly startCol: number; readonly endCol: number } | undefined;
+
   return {
     invalidate() {},
     render(width: number): string[] {
-      return renderMonitorFooter(getSnapshot(), theme, width);
+      const snapshot = getSnapshot();
+      const now = Date.now();
+      const line1 = renderFooterLine1WithHit(snapshot, theme, width, now);
+      lastTeamHit = line1.teamHitRange;
+      const lines = [
+        line1.line,
+        renderFooterLine2(snapshot, theme, width),
+      ];
+      if (snapshot.extensionStatuses.size > 0) {
+        const statusLine = Array.from(snapshot.extensionStatuses.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([, text]) => text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim())
+          .join(" ");
+        if (statusLine) {
+          lines.push(truncateToWidth(statusLine, width, theme.fg("dim", "...")));
+        }
+      }
+      return lines;
+    },
+    handleMouse(event: TuiMouseEvent) {
+      if (
+        !onToggleTeam
+        || event.type !== "click"
+        || event.button !== "left"
+        || event.y !== 0
+        || !lastTeamHit
+      ) {
+        return undefined;
+      }
+      if (event.x >= lastTeamHit.startCol && event.x < lastTeamHit.endCol) {
+        onToggleTeam();
+        return { handled: true };
+      }
+      return undefined;
     },
   };
 }
