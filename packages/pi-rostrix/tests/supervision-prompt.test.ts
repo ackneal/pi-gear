@@ -9,7 +9,7 @@ const { buildSystemPrompt } = await import(new URL("./core/system-prompt.js", im
 
 function options(overrides: Partial<NormalizedBuildSystemPromptOptions> = {}): NormalizedBuildSystemPromptOptions {
   return {
-    cwd: process.cwd(), selectedTools: [], toolSnippets: {}, toolGuidelines: {},
+    cwd: process.cwd(), selectedTools: [], hiddenTools: [], toolSnippets: {}, toolGuidelines: {},
     promptGuidelines: [], appendSystemPrompt: "Existing appendix", sections: { existing: "Existing section" },
     contextFiles: [], skills: [], ...overrides,
   };
@@ -87,7 +87,7 @@ test("runtime owns supervision prompts independently of profiles and custom tool
         }
         const input = options({ selectedTools: row.selected });
         const event: BeforeAgentStartEvent = {
-          type: "before_agent_start", prompt: "Work", systemPromptOptions: input,
+          type: "before_agent_start", messageType: "user", prompt: "Work", systemPromptOptions: input,
           get systemPrompt() { return buildSystemPrompt(input); },
         };
         for (const handler of handlers.get("before_agent_start") ?? []) await handler(event);

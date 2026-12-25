@@ -204,7 +204,7 @@ test("researcher child removes stale Firecrawl prompt instructions if the key di
   const runner = new ExtensionRunner(result.extensions, result.runtime, root, {} as never, {} as never);
   const errors: unknown[] = [];
   runner.onError((err: unknown) => errors.push(err));
-  const beforeStart = await runner.emitBeforeAgentStart("inspect", undefined, promptOptions);
+  const beforeStart = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "inspect" }, promptOptions);
 
   assert.deepEqual(result.errors, []);
   assert.deepEqual(errors, []);

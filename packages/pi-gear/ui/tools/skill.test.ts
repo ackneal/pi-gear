@@ -26,6 +26,7 @@ function context(args: Record<string, unknown>, expanded = false) {
     args, cwd: "/workspace", expanded, isError: false, lastComponent: undefined,
     state: {}, executionStarted: false, invalidate: () => {}, argsComplete: true,
     isPartial: false, showImages: false, toolCallId: "skill-test",
+    durationMs: undefined, outputPad: 0, keyText: () => "", keyHint: () => "",
   };
 }
 
@@ -45,8 +46,8 @@ test("read calls identify exact skill basenames, ranges, aliases, and status", (
     { args: { path: "skills/testing/SKILL.md" }, state: { isPartial: true }, expected: "[skill] · testing" },
     { args: { path: "skills/testing/SKILL.md" }, state: { isPartial: true, executionStarted: true }, expected: "[skill] ◌ testing" },
     { args: { path: "skills/testing/SKILL.md" }, state: { isError: true }, expected: "[skill] ✗ testing" },
-    { args: { path: "skills/testing/skill.md" }, expected: "● Read(skills/testing/skill.md)" },
-    { args: { path: "skills/SKILL.md.txt", offset: 2, limit: 2 }, expected: "● Read(skills/SKILL.md.txt:2-3)" },
+    { args: { path: "skills/testing/skill.md" }, state: { isPartial: true, executionStarted: true }, expected: "◌ Read skills/testing/skill.md" },
+    { args: { path: "skills/SKILL.md.txt", offset: 2, limit: 2 }, state: { isPartial: true, executionStarted: true }, expected: "◌ Read skills/SKILL.md.txt:2–3" },
   ];
   for (const row of cases) {
     const component = read.renderCall!(row.args, theme, { ...context(row.args), ...row.state });
@@ -157,7 +158,8 @@ test("skill cards do not stack tool padding on their own inset", () => {
   register(1);
   try {
     for (const path of ["skills/testing/SKILL.md", "notes.txt"]) {
-      const component = read.renderCall!({ path }, theme, context({ path }));
+      const ctx = path === "notes.txt" ? { ...context({ path }), isPartial: true, executionStarted: true } : context({ path });
+      const component = read.renderCall!({ path }, theme, ctx);
       const line = component.render(100).map(stripVTControlCharacters).find((value) => value.trim())!;
       assert.ok(line.startsWith(" "), path);
       assert.ok(!line.startsWith("  "), path);
@@ -169,18 +171,18 @@ test("skill cards do not stack tool padding on their own inset", () => {
 
 test("errors use normal error results and ordinary reads retain their rendering", () => {
   const cases = [
-    { path: "skills/testing/SKILL.md", expanded: false, isError: true, expected: "└ First failure" },
-    { path: "skills/testing/SKILL.md", expanded: true, isError: true, expected: "First failure\n  Second failure" },
-    { path: "notes.txt", expanded: false, isError: true, expected: "└ First failure" },
-    { path: "notes.txt", expanded: true, isError: true, expected: "First failure\n  Second failure" },
-    { path: "notes.txt", expanded: false, isError: false, expected: "└ 2 lines" },
-    { path: "notes.txt", expanded: true, isError: false, expected: "First failure\n  Second failure" },
+    { path: "skills/testing/SKILL.md", expanded: false, isError: true, match: /^✗ Read skills\/testing\/SKILL\.md\s+failed\n\s+└ First failure$/ },
+    { path: "skills/testing/SKILL.md", expanded: true, isError: true, match: /^✗ Read skills\/testing\/SKILL\.md\s+failed\n\s+First failure\n\s+Second failure$/ },
+    { path: "notes.txt", expanded: false, isError: true, match: /^✗ Read notes\.txt\s+failed\n\s+└ First failure$/ },
+    { path: "notes.txt", expanded: true, isError: true, match: /^✗ Read notes\.txt\s+failed\n\s+First failure\n\s+Second failure$/ },
+    { path: "notes.txt", expanded: false, isError: false, match: /^✓ Read notes\.txt\s+2 lines$/ },
+    { path: "notes.txt", expanded: true, isError: false, match: /^✓ Read notes\.txt\s+2 lines\n\s+First failure\n\s+Second failure$/ },
   ];
   for (const row of cases) {
     const args = { path: row.path };
     const result = { content: [{ type: "text" as const, text: "First failure\nSecond failure" }], details: undefined };
     const component = read.renderResult!(result, { expanded: row.expanded, isPartial: false }, theme, { ...context(args, row.expanded), isError: row.isError });
-    assert.equal(text(component), row.expected, JSON.stringify(row));
+    assert.match(text(component), row.match, JSON.stringify(row));
     assert.ok(!(component instanceof Box));
   }
 });
@@ -246,8 +248,8 @@ test("supplementary files inside a skill directory render with skill UI in colla
         name: "outside skill directory retains ordinary read call",
         args: { path: "outside/notes.md" },
         expanded: false,
-        state: {},
-        expected: "● Read(outside/notes.md)",
+        state: { isPartial: true, executionStarted: true },
+        expected: "◌ Read outside/notes.md",
         isBox: false,
       },
     ];
@@ -266,7 +268,7 @@ test("supplementary files inside a skill directory render with skill UI in colla
       details?: Record<string, unknown>;
       expanded: boolean;
       isError?: boolean;
-      expected: string;
+      expected: string | RegExp;
       isBox: boolean;
     }[] = [
       {
@@ -317,7 +319,7 @@ test("supplementary files inside a skill directory render with skill UI in colla
         source: "First failure\nSecond failure",
         expanded: false,
         isError: true,
-        expected: "└ First failure",
+        expected: /^✗ Read skills\/to-artifact\/references\/jira\.md\s+failed\n\s+└ First failure$/,
         isBox: false,
       },
       {
@@ -326,7 +328,7 @@ test("supplementary files inside a skill directory render with skill UI in colla
         source: "First failure\nSecond failure",
         expanded: true,
         isError: true,
-        expected: "First failure\n  Second failure",
+        expected: /^✗ Read skills\/to-artifact\/references\/jira\.md\s+failed\n\s+First failure\n\s+Second failure$/,
         isBox: false,
       },
     ];
@@ -335,7 +337,8 @@ test("supplementary files inside a skill directory render with skill UI in colla
       const ctx = { ...context(row.args, row.expanded), cwd: root, isError: row.isError ?? false };
       const component = read.renderResult!({ content: [{ type: "text" as const, text: row.source }], details: row.details }, { expanded: row.expanded, isPartial: false }, theme, ctx);
       assert.equal(component instanceof Box, row.isBox, row.name);
-      assert.equal(text(component), row.expected, row.name);
+      if (row.expected instanceof RegExp) assert.match(text(component), row.expected, row.name);
+      else assert.equal(text(component), row.expected, row.name);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -467,16 +470,16 @@ test("skill resolution handles real directories, cwd inside skill dir, symlinked
         cwd: root,
         path: "skills/loop-skill/notes.txt",
         source: "Loop fallback",
-        expectedCall: "● Read(skills/loop-skill/notes.txt)",
-        expectedCollapsedResult: "└ 1 line",
-        expectedExpandedResult: "Loop fallback",
+        expectedCall: "◌ Read skills/loop-skill/notes.txt",
+        expectedCollapsedResult: /^✓ Read skills\/loop-skill\/notes\.txt\s+1 line$/,
+        expectedExpandedResult: /^✓ Read skills\/loop-skill\/notes\.txt\s+1 line\n\s+Loop fallback$/,
         isBox: false,
       },
     ];
 
     for (const row of cases) {
       const args = { path: row.path };
-      const callComponent = read.renderCall!(args, theme, { ...context(args), cwd: row.cwd });
+      const callComponent = read.renderCall!(args, theme, { ...context(args), cwd: row.cwd, ...(row.isBox ? {} : { isPartial: true, executionStarted: true }) });
       assert.equal(text(callComponent), row.expectedCall, `${row.name} (call)`);
       assert.equal(callComponent instanceof Box, row.isBox, `${row.name} (call box)`);
 
@@ -487,7 +490,11 @@ test("skill resolution handles real directories, cwd inside skill dir, symlinked
           theme,
           { ...context(args, false), cwd: row.cwd },
         );
-        assert.equal(text(collapsedComponent), row.expectedCollapsedResult, `${row.name} (collapsed)`);
+        if (row.expectedCollapsedResult instanceof RegExp) {
+          assert.match(text(collapsedComponent), row.expectedCollapsedResult, `${row.name} (collapsed)`);
+        } else {
+          assert.equal(text(collapsedComponent), row.expectedCollapsedResult, `${row.name} (collapsed)`);
+        }
         assert.equal(collapsedComponent instanceof Box, false, `${row.name} (collapsed box)`);
       }
 
@@ -497,7 +504,11 @@ test("skill resolution handles real directories, cwd inside skill dir, symlinked
         theme,
         { ...context(args, true), cwd: row.cwd },
       );
-      assert.equal(text(expandedComponent), row.expectedExpandedResult, `${row.name} (expanded)`);
+      if (row.expectedExpandedResult instanceof RegExp) {
+        assert.match(text(expandedComponent), row.expectedExpandedResult, `${row.name} (expanded)`);
+      } else {
+        assert.equal(text(expandedComponent), row.expectedExpandedResult, `${row.name} (expanded)`);
+      }
       assert.equal(expandedComponent instanceof Box, row.isBox, `${row.name} (expanded box)`);
     }
   } finally {
@@ -528,13 +539,13 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
       name: string;
       render: () => Component;
       isBox: boolean;
-      expectedLines: string[];
+      expectedLines: (string | RegExp)[];
     }[] = [
       {
         name: "ordinary read call",
-        render: () => read.renderCall!({ path: "outside/notes.txt" }, theme, { ...context({ path: "outside/notes.txt" }), cwd: root }),
+        render: () => read.renderCall!({ path: "outside/notes.txt" }, theme, { ...context({ path: "outside/notes.txt" }), cwd: root, isPartial: true, executionStarted: true }),
         isBox: false,
-        expectedLines: [" ● Read(outside/notes.txt)"],
+        expectedLines: [" ◌ Read outside/notes.txt"],
       },
       {
         name: "ordinary read collapsed result",
@@ -545,7 +556,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "outside/notes.txt" }), cwd: root },
         ),
         isBox: false,
-        expectedLines: ["   └ 2 lines"],
+        expectedLines: [/^ ✓ Read outside\/notes\.txt\s+2 lines$/],
       },
       {
         name: "ordinary read collapsed error",
@@ -556,7 +567,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "outside/notes.txt" }), cwd: root, isError: true },
         ),
         isBox: false,
-        expectedLines: ["   └ First failure"],
+        expectedLines: [/^ ✗ Read outside\/notes\.txt\s+failed$/, "   └ First failure"],
       },
       {
         name: "ordinary read expanded error",
@@ -567,7 +578,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "outside/notes.txt" }, true), cwd: root, isError: true },
         ),
         isBox: false,
-        expectedLines: ["   First failure", "   Second failure"],
+        expectedLines: [/^ ✗ Read outside\/notes\.txt\s+failed$/, "   First failure", "   Second failure"],
       },
       {
         name: "supplementary file collapsed partial result",
@@ -589,7 +600,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "skills/to-artifact/references/jira.md" }), cwd: root, isError: true },
         ),
         isBox: false,
-        expectedLines: ["   └ First failure"],
+        expectedLines: [/^ ✗ Read skills\/to-artifact\/references\/jira\.md\s+failed$/, "   └ First failure"],
       },
       {
         name: "supplementary file expanded error",
@@ -600,7 +611,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "skills/to-artifact/references/jira.md" }, true), cwd: root, isError: true },
         ),
         isBox: false,
-        expectedLines: ["   First failure", "   Second failure"],
+        expectedLines: [/^ ✗ Read skills\/to-artifact\/references\/jira\.md\s+failed$/, "   First failure", "   Second failure"],
       },
       {
         name: "SKILL.md collapsed partial result",
@@ -622,7 +633,7 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
           { ...context({ path: "skills/to-artifact/SKILL.md" }), cwd: root, isError: true },
         ),
         isBox: false,
-        expectedLines: ["   └ First failure"],
+        expectedLines: [/^ ✗ Read skills\/to-artifact\/SKILL\.md\s+failed$/, "   └ First failure"],
       },
       {
         name: "supplementary file Box call does not double-pad",
@@ -691,10 +702,10 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
         render: () => read.renderCall!(
           { path: "skills/to-artifact/assets/diagram.png" },
           theme,
-          { ...context({ path: "skills/to-artifact/assets/diagram.png" }), cwd: root },
+          { ...context({ path: "skills/to-artifact/assets/diagram.png" }), cwd: root, isPartial: true, executionStarted: true },
         ),
         isBox: false,
-        expectedLines: [" ● Read(diagram.png)"],
+        expectedLines: [" ◌ Read diagram.png"],
       },
     ];
 
@@ -705,7 +716,11 @@ test("outputPad = 1 aligns non-Box skill results with ordinary reads without dou
         .render(200)
         .map((line) => stripVTControlCharacters(line).trimEnd())
         .filter((line) => line.trim() !== "");
-      assert.deepEqual(renderedLines, row.expectedLines, row.name);
+      assert.equal(renderedLines.length, row.expectedLines.length, row.name);
+      row.expectedLines.forEach((expected, i) => {
+        if (expected instanceof RegExp) assert.match(renderedLines[i]!, expected, row.name);
+        else assert.equal(renderedLines[i], expected, row.name);
+      });
       if (row.isBox) {
         for (const line of renderedLines) {
           assert.ok(line.startsWith(" ") && !line.startsWith("  "), `${row.name}: unexpected Box padding`);

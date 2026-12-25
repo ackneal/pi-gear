@@ -28,7 +28,7 @@ function fixture(beforeFactory = () => {}, beforeMount = () => {}) {
     start() { events.push("start"); }, stop() { events.push("stop"); },
     async drainInput() {}, write() {}, columns: 80, rows: 24, kittyProtocolActive: false,
     moveBy() {}, hideCursor() {}, showCursor() {}, clearLine() {}, clearFromCursor() {},
-    clearScreen() {}, setTitle() {}, setProgress() {},
+    clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {},
   };
   const tui = new TuiMainScreen(terminal);
   let editor: (ExtensionEditorComponent & { dispose?(): void }) | undefined;

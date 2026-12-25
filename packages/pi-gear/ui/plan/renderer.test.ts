@@ -14,7 +14,7 @@ function result(action: string, params: Record<string, unknown>, next: TaskState
   return { content: [{ type: "text", text: feedback }], details: { tool: "task_state", action, params, version: 2, state: next } };
 }
 
-function normalized(lines: string[]): string {
+function normalized(lines: readonly string[]): string {
   return lines.map((line) => line.trim()).join("\n").trim();
 }
 

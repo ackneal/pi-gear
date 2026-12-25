@@ -77,6 +77,7 @@ setTimeout(() => process.exit(2), 7000).unref();
       };
       Promise.resolve(factory(
         {
+          mode: "regular",
           stop() { externalStopped = true; events.push("stop"); },
           start() { externalStopped = false; events.push("start"); },
           requestRender() {},

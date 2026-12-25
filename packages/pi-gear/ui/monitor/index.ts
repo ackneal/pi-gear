@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 import type { Runtime } from "pi-rostrix";
+import type { TeamWidgetController } from "../../team/index.ts";
 import { createMonitorFooterComponent } from "./footer.ts";
 import { readWorkspaceGitSnapshot } from "./git-status.ts";
 import {
@@ -9,10 +10,12 @@ import {
   type MonitorSnapshot,
   type SessionEntryLike,
   type SessionUsageSnapshot,
+  type TeamStatusSnapshot,
 } from "./state.ts";
 
 export interface WorkspaceMonitorServices {
   readonly runtime: Runtime;
+  readonly team?: TeamWidgetController | undefined;
 }
 
 const MUTATING_TOOLS = new Set(["write", "edit", "bash"]);
@@ -26,6 +29,7 @@ export function setupWorkspaceMonitor(
   let currentTui: TUI | undefined;
   let branchUnsubscribe: (() => void) | undefined;
   let tasksUnsubscribe: (() => void) | undefined;
+  let teamUnsubscribe: (() => void) | undefined;
   let tickTimer: ReturnType<typeof setInterval> | undefined;
   let gitRefreshSeq = 0;
   let cachedActiveAgentId = "default";
@@ -75,6 +79,23 @@ export function setupWorkspaceMonitor(
     const contextTokens = contextUsage ? contextUsage.tokens : cachedSessionUsage.contextTokens;
     const contextPercent = contextUsage ? contextUsage.percent : cachedSessionUsage.contextPercent;
 
+    let team: TeamStatusSnapshot | undefined;
+    if (services.team) {
+      const active = services.team.swarm.activeTurns();
+      if (active.length > 0) {
+        let oldest = active[0]!;
+        for (const turn of active) {
+          if (turn.run.startedAt < oldest.run.startedAt) oldest = turn;
+        }
+        team = {
+          activeCount: active.length,
+          focusMember: oldest.member,
+          oldestStartedAt: oldest.run.startedAt,
+          expanded: services.team.isExpanded(),
+        };
+      }
+    }
+
     return {
       cwd: ctx?.cwd ?? process.cwd(),
       home: process.env.HOME || process.env.USERPROFILE,
@@ -82,6 +103,7 @@ export function setupWorkspaceMonitor(
       git: state.git,
       activeAgent: cachedActiveAgentId,
       tasks: services.runtime.tasks.listTasks(),
+      ...(team ? { team } : {}),
       tools: state.toolTracker.snapshot(),
       sessionUsage: {
         ...cachedSessionUsage,
@@ -105,15 +127,17 @@ export function setupWorkspaceMonitor(
     };
   };
 
-  const syncTicker = () => {
-    const hasRunning = services.runtime.tasks
+  const hasRunningWork = () =>
+    services.runtime.tasks
       .listTasks()
-      .some((task) => task.status === "running" || task.status === "pending");
+      .some((task) => task.status === "running" || task.status === "pending")
+    || Boolean(services.team?.swarm.hasActiveTurns());
+
+  const syncTicker = () => {
+    const hasRunning = hasRunningWork();
     if (hasRunning && !tickTimer) {
       tickTimer = setInterval(() => {
-        const stillRunning = services.runtime.tasks
-          .listTasks()
-          .some((task) => task.status === "running" || task.status === "pending");
+        const stillRunning = hasRunningWork();
         if (!stillRunning && tickTimer) {
           clearInterval(tickTimer);
           tickTimer = undefined;
@@ -137,6 +161,8 @@ export function setupWorkspaceMonitor(
     branchUnsubscribe = undefined;
     tasksUnsubscribe?.();
     tasksUnsubscribe = undefined;
+    teamUnsubscribe?.();
+    teamUnsubscribe = undefined;
     if (currentCtx?.hasUI && currentCtx.mode === "tui") {
       if (restoreFooter) {
         currentCtx.ui.setFooter(undefined);
@@ -159,7 +185,16 @@ export function setupWorkspaceMonitor(
       });
       branchUnsubscribe = localBranchUnsubscribe;
 
-      const component = createMonitorFooterComponent(buildSnapshot, theme);
+      const component = createMonitorFooterComponent(
+        buildSnapshot,
+        theme,
+        services.team
+          ? () => {
+              services.team?.toggle();
+              requestRender();
+            }
+          : undefined,
+      );
       return {
         ...component,
         dispose() {
@@ -177,6 +212,10 @@ export function setupWorkspaceMonitor(
     );
     refreshSessionCache(ctx);
     tasksUnsubscribe = services.runtime.tasks.subscribe("*", () => {
+      syncTicker();
+      requestRender();
+    });
+    teamUnsubscribe = services.team?.swarm.subscribeTurns(() => {
       syncTicker();
       requestRender();
     });

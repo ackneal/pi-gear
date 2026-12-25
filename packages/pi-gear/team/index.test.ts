@@ -224,3 +224,67 @@ test("all three builtin teammates inherit user skills and resolve extension opti
     void runtime.dispose();
   }
 });
+
+test("gear:member-turn entry renderer returns undefined for settled/malformed entries and degrades unsettled anchors", async () => {
+  const entryRenderers = new Map<string, (entry: { data?: unknown }, options: { expanded: boolean }, theme: unknown) => unknown>();
+  const handlers = new Map<string, Array<(event: unknown, ctx?: ExtensionContext) => unknown>>();
+  const pi = {
+    registerTool() {},
+    registerCommand() {},
+    registerEntryRenderer(type: string, fn: (entry: { data?: unknown }, options: { expanded: boolean }, theme: unknown) => unknown) {
+      entryRenderers.set(type, fn);
+    },
+    on(event: string, fn: (event: unknown, ctx?: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {};
+    },
+    sendMessage() {},
+  } as unknown as ExtensionAPI;
+
+  const runtime: Runtime = init(pi, { autoRegisterTaskTools: false, autoRegisterAgentControls: false, autoLoadDefinitions: false });
+  setupSubagents(pi, undefined, runtime);
+  try {
+    const renderer = entryRenderers.get("gear:member-turn");
+    assert.ok(renderer, "Expected gear:member-turn entry renderer");
+
+    const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+    assert.equal(renderer({ data: undefined }, { expanded: false }, plainTheme), undefined);
+    assert.equal(
+      renderer(
+        {
+          data: {
+            kind: "settled",
+            runId: "r1",
+            anchorId: "t1",
+            turn: { turnId: "t1", member: "worker-1", role: "worker", task: "Done", run: { status: "success", startedAt: 1, finishedAt: 2, activities: [] } },
+          },
+        },
+        { expanded: false },
+        plainTheme,
+      ),
+      undefined,
+    );
+
+    const anchorComp = renderer(
+      {
+        data: {
+          kind: "anchor",
+          runId: "r1",
+          anchorId: "t-orphan",
+          turn: { turnId: "t-orphan", member: "worker-1", role: "worker", task: "Crashed turn", run: { status: "running", startedAt: 1, activities: [] } },
+        },
+      },
+      { expanded: false },
+      plainTheme,
+    ) as { render(width: number): string[] } | undefined;
+    assert.ok(anchorComp);
+    const renderedAnchor = anchorComp.render(100);
+    assert.match(renderedAnchor.join("\n").trim(), /^\? worker-1 · Crashed turn\s+unknown/);
+    assert.doesNotMatch(renderedAnchor[0]!, /└─ /);
+  } finally {
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn({ type: "session_shutdown" });
+    await runtime.dispose();
+  }
+});

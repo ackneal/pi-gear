@@ -22,6 +22,13 @@ export interface SessionUsageSnapshot {
   readonly contextPercent: number | null;
 }
 
+export interface TeamStatusSnapshot {
+  readonly activeCount: number;
+  readonly focusMember?: string | undefined;
+  readonly oldestStartedAt?: number | undefined;
+  readonly expanded: boolean;
+}
+
 export interface MonitorSnapshot {
   readonly cwd: string;
   readonly home?: string | undefined;
@@ -29,6 +36,7 @@ export interface MonitorSnapshot {
   readonly git: WorkspaceGitSnapshot;
   readonly activeAgent: string;
   readonly tasks: readonly TaskRecord[];
+  readonly team?: TeamStatusSnapshot | undefined;
   readonly tools: ToolStatsSnapshot;
   readonly sessionUsage: SessionUsageSnapshot;
   readonly model?: {

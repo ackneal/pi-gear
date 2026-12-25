@@ -46,6 +46,7 @@ export function setupRequestCommand(pi: ExtensionAPI, options: RequestCommandOpt
   const baseTool = createBashTool(process.cwd());
   const renderers = executionToolRenderers(baseTool, {
     label: "Command",
+    composeInsideResult: true,
   });
 
   let session = new AbortController();

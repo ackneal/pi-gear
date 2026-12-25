@@ -10,6 +10,7 @@ import {
   highlightCode,
   renderDiff,
   type AgentToolResult,
+  type BashOperations,
   type ExtensionAPI,
   type Theme,
   type ToolDefinition,
@@ -19,9 +20,29 @@ import { statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { stripVTControlCharacters } from "node:util";
-import type { BashOperations } from "@earendil-works/pi-coding-agent";
-import { Box, Markdown, Container, Spacer, Text, getCapabilities, getImageDimensions, imageFallback, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
+import {
+  Box,
+  Container,
+  Markdown,
+  Spacer,
+  Text,
+  getCapabilities,
+  getImageDimensions,
+  imageFallback,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
+} from "@earendil-works/pi-tui";
 import type { NormalizedDiagnostic, SourceLocation } from "../../lsp/types.ts";
+import {
+  formatCompactToolRow,
+  parseArgsObject,
+  presentTool,
+  sanitizeMultiline,
+  type ActivityStatus,
+  type ToolPresentation,
+} from "../activity/presentation.ts";
 import { statusMark, summaryLine, titleCase, titleLine, toolStatus, type ToolStatus } from "./row.ts";
 
 type AnyDefinition = ToolDefinition<any, any, any>;
@@ -38,11 +59,20 @@ type AnyContext = {
   isPartial: boolean;
   showImages: boolean;
   toolCallId: string;
+  durationMs?: number | undefined;
+  outputPad?: number | undefined;
 };
 type AnyResult = AgentToolResult<any>;
 
 type TextMode = "compact" | "wrap" | "detail";
 type TextBlock = { value: string; mode: TextMode; truncatedHint: string | undefined };
+
+const OWNED_RENDERERS = new WeakSet<object>();
+
+function markOwned<T extends object>(renderer: T): T {
+  OWNED_RENDERERS.add(renderer);
+  return renderer;
+}
 
 class CompactText {
   private blocks: TextBlock[];
@@ -75,17 +105,39 @@ class CompactText {
   invalidate(): void {}
 }
 
+class CompactRowComponent implements Component {
+  private readonly presentation: ToolPresentation;
+  private readonly theme: Theme;
+  private readonly detail: Component | undefined;
+
+  constructor(presentation: ToolPresentation, theme: Theme, detail?: Component) {
+    this.presentation = presentation;
+    this.theme = theme;
+    this.detail = detail;
+  }
+
+  render(width: number): string[] {
+    const lines = formatCompactToolRow(this.presentation, this.theme, width);
+    if (!this.detail) return lines;
+    return [...lines, ...this.detail.render(width)];
+  }
+
+  invalidate(): void {
+    this.detail?.invalidate();
+  }
+}
+
 function truncateOneLine(line: string, lineWidth: number, hint?: string): string[] {
   if (visibleWidth(line) <= lineWidth) return [line];
-  // Default: single ellipsized line. With a hint (e.g. "(truncated)"), reserve
-  // room for it so the marker stays visible instead of being cut off.
   if (!hint) return [truncateToWidth(line, lineWidth, "…")];
   const hintWidth = visibleWidth(hint);
   if (hintWidth >= lineWidth) return [truncateToWidth(line, lineWidth, "…")];
   return [truncateToWidth(line, Math.max(1, lineWidth - hintWidth), "…") + hint];
 }
 
-function empty(): CompactText { return new CompactText(""); }
+function empty(): CompactText {
+  return new CompactText("");
+}
 
 function clean(value: unknown): string {
   return typeof value === "string"
@@ -133,13 +185,6 @@ function readRange(args: Record<string, unknown>): string {
   return limit === undefined ? `:${start}` : `:${start}-${start + limit - 1}`;
 }
 
-function readLineCount(result: AnyResult, text: string): number {
-  const outputLines = result.details?.truncation?.outputLines;
-  if (typeof outputLines === "number") return outputLines;
-  const content = text.replace(/\n\n\[\d+ more lines? in file\. Use offset=\d+ to continue\.\]$/, "");
-  return content === "" ? 0 : content.split("\n").length;
-}
-
 function headerText(status: ToolStatus, label: string, target: string, theme: Theme): string {
   return titleLine(status, titleCase(label), target, theme);
 }
@@ -156,22 +201,24 @@ function outputLines(text: string): string[] {
   return stripVTControlCharacters(text).split(/\r\n|[\r\n]/).map((line) => line.trim()).filter(Boolean);
 }
 
-/** Collapsed errors keep one line; the full message stays available when expanded. */
-function errorResult(text: string, options: ToolRenderResultOptions, theme: Theme): CompactText {
-  if (!text.trim()) return empty();
-  if (options.expanded) return new CompactText(theme.fg("error", text), "detail");
-  return summary(outputLines(text)[0] ?? "", theme, "error");
+function textResult(result: AnyResult): string {
+  return result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
 }
 
-function parseArgsObject(rawArgs: unknown): Record<string, unknown> {
-  if (rawArgs && typeof rawArgs === "object") return rawArgs as Record<string, unknown>;
-  if (typeof rawArgs === "string") {
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (parsed && typeof parsed === "object") return parsed;
-    } catch {}
+function activityStatusFromContext(context: Pick<AnyContext, "isError" | "isPartial" | "executionStarted">): ActivityStatus {
+  return toolStatus(context);
+}
+
+function observedDuration(context: AnyContext): number | undefined {
+  if (typeof context.durationMs === "number" && Number.isFinite(context.durationMs)) {
+    return context.durationMs;
   }
-  return {};
+  const state = contextState(context);
+  if (state && typeof state.startedAt === "number") {
+    const end = typeof state.endedAt === "number" ? state.endedAt : Date.now();
+    return Math.max(0, end - state.startedAt);
+  }
+  return undefined;
 }
 
 type SkillTarget = {
@@ -218,22 +265,40 @@ function skillBox(component: Component, theme: Theme, previous?: unknown): Box {
   return box;
 }
 
-function fileCall(label: string) {
+type ImageContentItem = { type: "image"; data: string; mimeType: string };
+
+function resolveImageFileSize(result: AnyResult, args: Record<string, unknown>, cwd: string): number | undefined {
+  const detailSize = result.details?.fileSize;
+  if (typeof detailSize === "number" && Number.isFinite(detailSize) && detailSize >= 0) {
+    return detailSize;
+  }
+  const rawPath = clean(args.file_path ?? args.path ?? args.filepath);
+  if (!rawPath) return undefined;
+  try {
+    const stats = statSync(resolveFilePath(rawPath, cwd), { throwIfNoEntry: false });
+    return stats?.isFile() ? stats.size : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function fileCall(kind: FileToolKind) {
   return (rawArgs: unknown, theme: Theme, context: AnyContext) => {
     const args = parseArgsObject(rawArgs ?? context?.args);
-    if (label === "READ" && !context.isError) {
+    if (kind === "read" && !context.isError) {
       const rawTarget = clean(args.file_path ?? args.path ?? args.filepath);
       const state = contextState(context);
       const isImage = typeof state?.isImage === "boolean" ? state.isImage : isImagePath(rawTarget);
       if (isImage) {
+        if (!context.isPartial) return empty();
         const absolutePath = rawTarget ? resolveFilePath(rawTarget, context.cwd) : "";
         const filename = absolutePath ? basename(absolutePath) : "<path>";
-        const title = headerText(toolStatus(context), label, filename, theme);
-        if (!context.expanded || !absolutePath) return new CompactText(title, "wrap");
-        return CompactText.headerAndDetail(title, theme.fg("muted", `Path: ${absolutePath}`), undefined, "wrap");
+        const pres = presentTool({ name: "read", args: { ...args, path: filename }, status: activityStatusFromContext(context), cwd: context.cwd });
+        const detail = context.expanded && absolutePath ? new CompactText(theme.fg("muted", `Path: ${absolutePath}`), "detail") : undefined;
+        return new CompactRowComponent({ ...pres, target: filename }, theme, detail);
       }
     }
-    const skill = label === "READ" ? resolveSkillTarget(args, context.cwd) : undefined;
+    const skill = kind === "read" ? resolveSkillTarget(args, context.cwd) : undefined;
     if (skill) {
       const status = toolStatus(context);
       const state = status === "success" ? "" : `${statusMark(status, theme)} `;
@@ -246,197 +311,36 @@ function fileCall(label: string) {
       ), theme, context.lastComponent);
     }
 
-    const suffix = label === "READ" ? readRange(args) : "";
-    return header(toolStatus(context), label, `${displayPath(args.file_path ?? args.path ?? args.filepath, context.cwd)}${suffix}`, theme);
-  };
-}
+    if (!context.isPartial) return empty();
 
-function textResult(result: AnyResult): string {
-  return result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-}
-
-const count = (value: number, noun: string): string => `${value} ${value === 1 ? noun : `${noun}s`}`;
-
-function diagnosticsSummary(diagnostics: readonly NormalizedDiagnostic[]): string {
-  const errors = diagnostics.filter(({ severity }) => severity === "error").length;
-  const warnings = diagnostics.filter(({ severity }) => severity === "warning").length;
-  const suggestions = diagnostics.length - errors - warnings;
-  return [
-    errors > 0 ? count(errors, "error") : undefined,
-    warnings > 0 ? count(warnings, "warning") : undefined,
-    suggestions > 0 ? count(suggestions, "suggestion") : undefined,
-  ].filter((item): item is string => item !== undefined).join(" · ");
-}
-
-function diagnosticLine(diagnostic: NormalizedDiagnostic): string {
-  const identity = [diagnostic.severity, diagnostic.source, diagnostic.code].filter(Boolean).join(" ");
-  return `${diagnostic.path}:${diagnostic.line}:${diagnostic.column} [${identity}] ${diagnostic.message}`;
-}
-
-function navigationLabel(args: unknown): "DEFINITION" | "REFERENCES" | "NAVIGATION" {
-  const action = parseArgsObject(args).action;
-  if (action === "definition") return "DEFINITION";
-  if (action === "references") return "REFERENCES";
-  return "NAVIGATION";
-}
-
-function lspCall(kind: "diagnostics" | "navigation") {
-  return (rawArgs: unknown, theme: Theme, context: AnyContext) => {
-    const label = kind === "diagnostics" ? "DIAGNOSTICS" : navigationLabel(rawArgs ?? context.args);
-    if (!context.isPartial && !context.isError) return empty();
-    return header(toolStatus(context), label, "", theme);
-  };
-}
-
-function diagnosticsResult(result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) {
-  if (context.isError) return errorResult(textResult(result), options, theme);
-
-  const diagnostics = Array.isArray(result.details?.diagnostics)
-    ? result.details.diagnostics as NormalizedDiagnostic[]
-    : [];
-  const qualifier = parseArgsObject(context.args).scope === "workspace" ? "workspace" : "";
-  const title = headerText(toolStatus(context), "DIAGNOSTICS", qualifier, theme);
-  if (diagnostics.length === 0) return new CompactText(`${title}\n${summaryLine("no issues", theme)}`);
-
-  const head = `${title}\n${summaryLine(diagnosticsSummary(diagnostics), theme)}`;
-  if (!options.expanded) return new CompactText(head);
-  return CompactText.headerAndDetail(head, `\n${diagnostics.map(diagnosticLine).join("\n")}`);
-}
-
-function navigationResult(result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) {
-  if (context.isError) return errorResult(textResult(result), options, theme);
-
-  const label = navigationLabel(context.args);
-  const locations = Array.isArray(result.details?.locations)
-    ? result.details.locations as SourceLocation[]
-    : [];
-  const status = headerText(toolStatus(context), label, "", theme);
-  if (locations.length === 0) {
-    return new CompactText(`${status}\n${summaryLine(label === "DEFINITION" ? "no result" : "no results", theme)}`);
-  }
-
-  const title = `${status}\n${summaryLine(count(locations.length, "location"), theme)}`;
-  if (!options.expanded) return new CompactText(title);
-  const lines = locations.map(({ path, line, column }) => `${path}:${line}:${column}`).join("\n");
-  return CompactText.headerAndDetail(title, `\n${lines}`);
-}
-
-type WorkspaceToolKind = "find" | "grep";
-
-function workspaceCall(kind: WorkspaceToolKind) {
-  return (rawArgs: unknown, theme: Theme, context: AnyContext) => {
-    const args = parseArgsObject(rawArgs ?? context?.args);
-    const label = kind.toUpperCase();
-    const path = displayPath(args.path ?? ".", context.cwd);
-    const query = clean(args.pattern);
-    const target = [path === "." ? undefined : path, query || undefined].filter(Boolean).join(" · ");
-    return header(toolStatus(context), label, target, theme);
-  };
-}
-
-function workspaceResult() {
-  return (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
-    const text = textResult(result);
-    if (context.isError) return errorResult(text, options, theme);
-    if (!text) return empty();
-    if (!options.expanded) return summary(count(outputLines(text).length, "result"), theme);
-    return new CompactText(theme.fg("toolOutput", `\n${text}`), "detail");
-  };
-}
-
-export function workspaceToolRenderers(
-  kind: WorkspaceToolKind,
-): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
-  const callFn = workspaceCall(kind);
-  const resultFn = workspaceResult();
-
-  return { renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) };
-}
-
-export function lspToolRenderers(
-  kind: "diagnostics" | "navigation",
-): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
-  const callFn = lspCall(kind);
-  const resultFn = kind === "diagnostics" ? diagnosticsResult : navigationResult;
-
-  return { renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) };
-}
-
-type ImageContentItem = { type: "image"; data: string; mimeType: string };
-
-function imageFormatLabel(mimeType: string | undefined): string | undefined {
-  if (!mimeType) return undefined;
-  const subtype = mimeType.split(";")[0]?.trim().split("/")[1]?.trim();
-  return subtype ? subtype.toUpperCase() : undefined;
-}
-
-function imageDimensionsText(image: ImageContentItem, text: string): string | undefined {
-  const resizedMatch = text.match(/original (\d+)x(\d+)/);
-  if (resizedMatch && Number(resizedMatch[1]) > 0 && Number(resizedMatch[2]) > 0) {
-    return `${resizedMatch[1]}\u00d7${resizedMatch[2]}`;
-  }
-
-  try {
-    const dims = getImageDimensions(image.data, image.mimeType);
-    if (dims && dims.widthPx > 0 && dims.heightPx > 0) {
-      return `${dims.widthPx}\u00d7${dims.heightPx}`;
+    const pres = presentTool({ name: kind, args, status: activityStatusFromContext(context), cwd: context.cwd });
+    if (kind === "write" && context.expanded) {
+      const body = formatWriteContent(args, theme, context);
+      return new CompactRowComponent(pres, theme, body ? new CompactText(body, "detail") : undefined);
     }
-  } catch {}
-  return undefined;
+    return new CompactRowComponent(pres, theme);
+  };
 }
 
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) {
-    const kb = bytes / 1024;
-    return `${(kb < 10 ? kb.toFixed(1) : Math.round(kb).toString()).replace(/\.0$/, "")} KB`;
-  }
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
-  }
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1).replace(/\.0$/, "")} GB`;
+function formatWriteContent(args: Record<string, unknown>, theme: Theme, context: AnyContext): string {
+  if (typeof args.content !== "string" || !args.content) return "";
+  const content = args.content.replace(/\r\n?/g, "\n").replace(/\t/g, "  ");
+  const language = getLanguageFromPath(clean(args.file_path ?? args.path ?? args.filepath));
+  const lines = language
+    ? highlightCode(content, language)
+    : content.split("\n").map((line) => theme.fg("toolOutput", line));
+  const shown = context.expanded ? lines : lines.slice(0, 10);
+  const remaining = lines.length - shown.length;
+  return `${shown.join("\n")}${remaining > 0 ? theme.fg("muted", `\n... (${remaining} more lines)`) : ""}`;
 }
 
-function resolveImageFileSize(result: AnyResult, args: Record<string, unknown>, cwd: string): number | undefined {
-  const detailSize = result.details?.fileSize;
-  if (typeof detailSize === "number" && Number.isFinite(detailSize) && detailSize >= 0) {
-    return detailSize;
-  }
-
-  const rawPath = clean(args.file_path ?? args.path ?? args.filepath);
-  if (!rawPath) return undefined;
-
-  try {
-    const stats = statSync(resolveFilePath(rawPath, cwd), { throwIfNoEntry: false });
-    return stats?.isFile() ? stats.size : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function imageSummaryText(
-  image: ImageContentItem,
-  text: string,
-  result: AnyResult,
-  args: Record<string, unknown>,
-  cwd: string,
-): string {
-  const format = imageFormatLabel(image.mimeType);
-  const dimensions = imageDimensionsText(image, text);
-  const bytes = resolveImageFileSize(result, args, cwd);
-  const size = bytes !== undefined ? formatByteSize(bytes) : undefined;
-
-  return [format, dimensions, size].filter((part): part is string => Boolean(part)).join(" · ");
-}
-
-function fileResult(kind: "read" | "edit" | "write", base: AnyDefinition) {
+function fileResult(kind: FileToolKind, base: AnyDefinition) {
   return (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
+    const args = parseArgsObject(context.args);
     const text = textResult(result);
-    if (context.isError) return errorResult(text, options, theme);
 
     if (kind === "read") {
-      const args = parseArgsObject(context.args);
-      const skill = resolveSkillTarget(args, context.cwd);
+      const skill = !context.isError ? resolveSkillTarget(args, context.cwd) : undefined;
       if (skill && result.content.every((item) => item.type === "text")) {
         if (!options.expanded) {
           return result.details?.truncation?.truncated || /\[(?:Showing|Output truncated|\d+ more lines? in file\.)/.test(text)
@@ -461,89 +365,158 @@ function fileResult(kind: "read" | "edit" | "write", base: AnyDefinition) {
         body.addChild(new Spacer(1));
         return skillBox(body, theme, context.lastComponent);
       }
+    }
 
-      const imageItem = result.content.find((item): item is ImageContentItem => item.type === "image");
-      const state = contextState(context);
-      if (!options.isPartial && state) {
-        const hasImage = imageItem !== undefined;
-        const rawTarget = clean(args.file_path ?? args.path ?? args.filepath);
-        const previous = typeof state.isImage === "boolean" ? state.isImage : isImagePath(rawTarget);
-        state.isImage = hasImage;
-        if (previous !== hasImage) {
-          queueMicrotask(() => context.invalidate?.());
+    if (options.isPartial) return empty();
+
+    const status: ActivityStatus = context.isError ? "error" : "success";
+    const imageItem = kind === "read" ? result.content.find((item): item is ImageContentItem => item.type === "image") : undefined;
+    const state = contextState(context);
+    if (!context.isError && kind === "read" && state) {
+      const hasImage = imageItem !== undefined;
+      const rawTarget = clean(args.file_path ?? args.path ?? args.filepath);
+      const previous = typeof state.isImage === "boolean" ? state.isImage : isImagePath(rawTarget);
+      state.isImage = hasImage;
+      if (previous !== hasImage) {
+        queueMicrotask(() => context.invalidate?.());
+      }
+    }
+
+    const imageFileSize = imageItem ? resolveImageFileSize(result, args, context.cwd) : undefined;
+    const pres = presentTool({
+      name: kind,
+      args,
+      result,
+      status,
+      cwd: context.cwd,
+      ...(imageFileSize !== undefined ? { imageFileSize } : {}),
+    });
+
+    if (context.isError) {
+      if (!options.expanded) return new CompactRowComponent(pres, theme);
+      return new CompactRowComponent({ ...pres, detailPreview: undefined }, theme, text.trim() ? new CompactText(theme.fg("error", text), "detail") : undefined);
+    }
+
+    if (!options.expanded) {
+      return new CompactRowComponent(pres, theme);
+    }
+
+    if (kind === "read") {
+      if (base.renderResult) {
+        const nativeLast = state?.nativeChild instanceof Text ? state.nativeChild : undefined;
+        const nativeComp = base.renderResult(result, options, theme, { ...context, lastComponent: nativeLast } as never);
+        if (state) state.nativeChild = nativeComp;
+        const detail = indentDetails(nativeComp, true);
+        if (imageItem) {
+          const rawTarget = clean(args.file_path ?? args.path ?? args.filepath);
+          const absPath = rawTarget ? resolveFilePath(rawTarget, context.cwd) : "";
+          const container = new Container();
+          if (absPath) container.addChild(new CompactText(theme.fg("muted", `Path: ${absPath}`), "detail"));
+          container.addChild(detail);
+          return new CompactRowComponent(pres, theme, container);
         }
+        return new CompactRowComponent(pres, theme, detail);
       }
-
-      if (options.expanded && base.renderResult) {
-        const lastComponent = context.lastComponent instanceof Text ? context.lastComponent : undefined;
-        return indentDetails(base.renderResult(result, options, theme, { ...context, lastComponent } as never), true);
-      }
-
-      if (imageItem) {
-        const summaryText = imageSummaryText(imageItem, text, result, args, context.cwd);
-        return summaryText ? summary(summaryText, theme) : empty();
-      }
-
-      return summary(count(readLineCount(result, text), "line"), theme);
+      return new CompactRowComponent(pres, theme, text ? new CompactText(theme.fg("toolOutput", text), "detail") : undefined);
     }
 
     if (kind === "edit") {
-      if (typeof result.details?.diff !== "string") return empty();
-      if (!options.expanded) return summary(diffStat(result.details.diff), theme);
-      return new CompactText(renderDiff(result.details.diff, { filePath: displayPath((context.args as Record<string, unknown>).path, context.cwd) }), "detail");
+      const diff = typeof result.details?.diff === "string" ? result.details.diff : undefined;
+      const detail = diff
+        ? new CompactText(renderDiff(diff, { filePath: displayPath(args.path ?? args.file_path ?? args.filepath, context.cwd) }), "detail")
+        : undefined;
+      return new CompactRowComponent(pres, theme, detail);
     }
 
-    const content = parseArgsObject(context.args).content;
-    if (options.expanded || typeof content !== "string") return empty();
-    return summary(`Wrote ${count(content.split("\n").length, "line")}`, theme);
+    const body = formatWriteContent(args, theme, context);
+    return new CompactRowComponent(pres, theme, body ? new CompactText(body, "detail") : undefined);
   };
 }
 
-function diffStat(diff: string): string {
-  const lines = diff.split("\n");
-  const added = lines.filter((line) => line.startsWith("+") && !line.startsWith("+++")).length;
-  const removed = lines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length;
-  return `+${added} −${removed}`;
+function diagnosticLine(diagnostic: NormalizedDiagnostic): string {
+  const identity = [diagnostic.severity, diagnostic.source, diagnostic.code].filter(Boolean).join(" ");
+  return `${diagnostic.path}:${diagnostic.line}:${diagnostic.column} [${identity}] ${diagnostic.message}`;
 }
 
-function formatWriteContent(args: Record<string, unknown>, theme: Theme, context: AnyContext): string {
-  if (typeof args.content !== "string" || !args.content) return "";
-  const content = args.content.replace(/\r\n?/g, "\n").replace(/\t/g, "  ");
-  const language = getLanguageFromPath(clean(args.file_path ?? args.path ?? args.filepath));
-  const lines = language
-    ? highlightCode(content, language)
-    : content.split("\n").map((line) => theme.fg("toolOutput", line));
-  const shown = context.expanded ? lines : lines.slice(0, 10);
-  const remaining = lines.length - shown.length;
-  return `${shown.join("\n")}${remaining > 0 ? theme.fg("muted", `\n... (${remaining} more lines)`) : ""}`;
+export function lspToolRenderers(
+  kind: "diagnostics" | "navigation",
+): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
+  const callFn = (rawArgs: unknown, theme: Theme, context: AnyContext) => {
+    if (!context.isPartial) return empty();
+    const args = parseArgsObject(rawArgs ?? context.args);
+    return new CompactRowComponent(presentTool({ name: kind, args, status: activityStatusFromContext(context), cwd: context.cwd }), theme);
+  };
+
+  const resultFn = (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
+    if (options.isPartial) return empty();
+    const args = parseArgsObject(context.args);
+    const status: ActivityStatus = context.isError ? "error" : "success";
+    const pres = presentTool({ name: kind, args, result, status, cwd: context.cwd });
+    if (context.isError || !options.expanded) {
+      if (context.isError && options.expanded) {
+        const text = textResult(result);
+        return new CompactRowComponent({ ...pres, detailPreview: undefined }, theme, text.trim() ? new CompactText(theme.fg("error", text), "detail") : undefined);
+      }
+      return new CompactRowComponent(pres, theme);
+    }
+
+    if (kind === "diagnostics") {
+      const diagnostics = Array.isArray(result.details?.diagnostics) ? (result.details.diagnostics as NormalizedDiagnostic[]) : [];
+      const detail = diagnostics.length > 0 ? new CompactText(diagnostics.map(diagnosticLine).join("\n"), "detail") : undefined;
+      return new CompactRowComponent(pres, theme, detail);
+    }
+
+    const locations = Array.isArray(result.details?.locations) ? (result.details.locations as SourceLocation[]) : [];
+    const detail = locations.length > 0
+      ? new CompactText(locations.map(({ path, line, column }) => `${path}:${line}:${column}`).join("\n"), "detail")
+      : undefined;
+    return new CompactRowComponent(pres, theme, detail);
+  };
+
+  return markOwned({ renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) });
 }
 
-function writeCall(rawArgs: unknown, theme: Theme, context: AnyContext) {
-  const args = parseArgsObject(rawArgs ?? context?.args);
-  const title = headerText(
-    toolStatus(context),
-    "WRITE",
-    displayPath(args.file_path ?? args.path ?? args.filepath, context.cwd),
-    theme,
-  );
-  if (!context.expanded) return new CompactText(title);
+type WorkspaceToolKind = "find" | "grep";
 
-  const body = formatWriteContent(args, theme, context);
-  return body ? CompactText.headerAndDetail(title, body) : new CompactText(title);
+export function workspaceToolRenderers(
+  kind: WorkspaceToolKind,
+): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
+  const callFn = (rawArgs: unknown, theme: Theme, context: AnyContext) => {
+    if (!context.isPartial) return empty();
+    const args = parseArgsObject(rawArgs ?? context.args);
+    return new CompactRowComponent(presentTool({ name: kind, args, status: activityStatusFromContext(context), cwd: context.cwd }), theme);
+  };
+
+  const resultFn = (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
+    if (options.isPartial) return empty();
+    const args = parseArgsObject(context.args);
+    const status: ActivityStatus = context.isError ? "error" : "success";
+    const pres = presentTool({ name: kind, args, result, status, cwd: context.cwd });
+    const text = textResult(result);
+    if (!options.expanded) {
+      return new CompactRowComponent(pres, theme);
+    }
+    const detail = text.trim()
+      ? new CompactText(theme.fg(context.isError ? "error" : "toolOutput", text), "detail")
+      : undefined;
+    return new CompactRowComponent({ ...pres, detailPreview: undefined }, theme, detail);
+  };
+
+  return markOwned({ renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) });
 }
 
 export function executionCall(labelOverride?: string) {
   return (rawArgs: unknown, theme: Theme, context: AnyContext) => {
-    const state = context?.state && typeof context.state === "object"
-      ? (context.state as Record<string, unknown>)
-      : undefined;
+    const state = contextState(context);
     if (context?.executionStarted && state && state.startedAt === undefined) {
       state.startedAt = Date.now();
       state.endedAt = undefined;
     }
     const args = parseArgsObject(rawArgs ?? context?.args);
     const rawCommand = args.command ?? args.cmd;
-    const command = typeof rawCommand === "string" ? stripVTControlCharacters(rawCommand).replace(/\r\n?/g, "\n").replace(/\t/g, "  ") : "...";
+    const command = typeof rawCommand === "string"
+      ? stripVTControlCharacters(rawCommand).replace(/\r\n?/g, "\n").replace(/\t/g, "  ")
+      : "...";
     const label = labelOverride ?? "BASH";
     const status = toolStatus(context);
     if (!context.expanded) {
@@ -563,8 +536,8 @@ export type BaseResultRenderer = {
 
 export function executionResult(base: BaseResultRenderer) {
   return (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
-    if (!options.isPartial && context.state && typeof context.state === "object") {
-      const state = context.state as Record<string, unknown>;
+    const state = contextState(context);
+    if (!options.isPartial && state) {
       if (state.interval !== undefined) {
         clearInterval(state.interval as ReturnType<typeof setInterval>);
         delete state.interval;
@@ -572,10 +545,12 @@ export function executionResult(base: BaseResultRenderer) {
       state.endedAt ??= Date.now();
     }
     if (options.expanded) {
-      return base.renderResult ? indentDetails(base.renderResult(result, options, theme, context as never), true) : empty();
+      const nativeLast = state?.nativeChild;
+      const comp = base.renderResult ? base.renderResult(result, options, theme, { ...context, lastComponent: nativeLast } as never) : empty();
+      if (state) state.nativeChild = comp;
+      return indentDetails(comp, true);
     }
 
-    // The native shell renderer reuses lastComponent as a Container on expansion.
     const container = new Container();
     const last = outputLines(textResult(result)).at(-1);
     if (last) container.addChild(summary(last, theme, context.isError ? "error" : "muted"));
@@ -585,12 +560,80 @@ export function executionResult(base: BaseResultRenderer) {
 
 export function executionToolRenderers(
   base: BaseResultRenderer,
-  options: { label?: string } = {},
+  options: { label?: string; composeInsideResult?: boolean } = {},
 ): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
-  const callFn = executionCall(options.label);
-  const resultFn = executionResult(base);
+  if (options.composeInsideResult) {
+    const callFn = executionCall(options.label);
+    const resultFn = executionResult(base);
+    return markOwned({ renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) });
+  }
 
-  return { renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) };
+  const callFn = (rawArgs: unknown, theme: Theme, context: AnyContext) => {
+    const state = contextState(context);
+    if (context?.executionStarted && state && state.startedAt === undefined) {
+      state.startedAt = Date.now();
+      state.endedAt = undefined;
+    }
+    if (!context.isPartial) return empty();
+    const args = parseArgsObject(rawArgs ?? context?.args);
+    const pres = presentTool({
+      name: "bash",
+      args,
+      status: activityStatusFromContext(context),
+      cwd: context.cwd,
+      durationMs: observedDuration(context),
+    });
+    if (options.label) {
+      return new CompactRowComponent({ ...pres, label: titleCase(options.label) }, theme);
+    }
+    if (context.expanded) {
+      const rawCommand = args.command ?? args.cmd;
+      const cmd = typeof rawCommand === "string" ? sanitizeMultiline(rawCommand) : "...";
+      return new CompactRowComponent({ ...pres, target: "" }, theme, new CompactText(theme.fg("text", cmd), "detail"));
+    }
+    return new CompactRowComponent(pres, theme);
+  };
+
+  const resultFn = (result: AnyResult, renderOptions: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
+    const state = contextState(context);
+    if (!renderOptions.isPartial && state) {
+      if (state.interval !== undefined) {
+        clearInterval(state.interval as ReturnType<typeof setInterval>);
+        delete state.interval;
+      }
+      state.endedAt ??= Date.now();
+    }
+
+    if (renderOptions.isPartial) {
+      const last = outputLines(textResult(result)).at(-1);
+      return last ? summary(last, theme, context.isError ? "error" : "muted") : empty();
+    }
+
+    const args = parseArgsObject(context.args);
+    const status: ActivityStatus = context.isError ? "error" : "success";
+    const pres = presentTool({
+      name: "bash",
+      args,
+      result,
+      status,
+      cwd: context.cwd,
+      durationMs: observedDuration(context),
+    });
+    const labelPres = options.label ? { ...pres, label: titleCase(options.label) } : pres;
+
+    if (!renderOptions.expanded) {
+      return new CompactRowComponent(labelPres, theme);
+    }
+
+    const nativeLast = state?.nativeChild;
+    const nativeComp = base.renderResult
+      ? base.renderResult(result, renderOptions, theme, { ...context, lastComponent: nativeLast } as never)
+      : empty();
+    if (state) state.nativeChild = nativeComp;
+    return new CompactRowComponent({ ...labelPres, detailPreview: undefined }, theme, indentDetails(nativeComp, true));
+  };
+
+  return markOwned({ renderShell: "self", renderCall: paddedRenderer(callFn), renderResult: paddedRenderer(resultFn) });
 }
 
 type FileToolKind = "read" | "edit" | "write";
@@ -604,10 +647,10 @@ function createFileToolDefinition(
     : kind === "edit"
       ? (createEditToolDefinition(cwd) as AnyDefinition)
       : createWriteToolDefinition(cwd);
-  const callFn = kind === "write" ? writeCall : fileCall(kind.toUpperCase());
+  const callFn = fileCall(kind);
   const resultFn = fileResult(kind, base);
 
-  return {
+  return markOwned({
     ...base,
     renderShell: "self",
     renderCall: (args, theme, context) => {
@@ -618,7 +661,7 @@ function createFileToolDefinition(
       const component = resultFn(result, options, theme, context);
       return component instanceof Box ? component : padOutput(component);
     },
-  };
+  });
 }
 
 export function registerFileToolUi(
@@ -634,12 +677,12 @@ export function registerFileToolUi(
 function decorateSandboxBash(
   base: AnyDefinition,
 ): AnyDefinition {
-  return {
+  return markOwned({
     ...base,
     ...executionToolRenderers(base),
     name: "bash",
     label: "bash (sandboxed)",
-  };
+  });
 }
 
 export function createSandboxBashTool(
@@ -649,75 +692,71 @@ export function createSandboxBashTool(
   return decorateSandboxBash(createBashToolDefinition(cwd, { operations }));
 }
 
+function createMcpRenderer(name: string): Pick<AnyDefinition, "renderShell" | "renderCall" | "renderResult"> {
+  const renderCall = paddedRenderer((rawArgs: unknown, theme: Theme, context: AnyContext) => {
+    if (!context.isPartial) return empty();
+    const args = parseArgsObject(rawArgs ?? context.args);
+    const pres = presentTool({ name, args, status: activityStatusFromContext(context), cwd: context.cwd });
+    if (context.expanded && Object.keys(args).length > 0) {
+      const lines = Object.entries(args)
+        .filter(([k]) => !/token|secret|password|key|auth/i.test(k))
+        .map(([key, value]) => {
+          const valueText = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
+          return `  ${key}: ${sanitizeMultiline(valueText).split("\n").join("\n    ")}`;
+        });
+      return new CompactRowComponent(pres, theme, new CompactText(theme.fg("muted", lines.join("\n")), "detail"));
+    }
+    return new CompactRowComponent(pres, theme);
+  });
+
+  const renderResult = paddedRenderer((result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
+    if (options.isPartial) return empty();
+    const args = parseArgsObject(context.args);
+    const status: ActivityStatus = context.isError ? "error" : "success";
+    const pres = presentTool({ name, args, result, status, cwd: context.cwd });
+
+    let output = result.content
+      .filter((item) => item.type === "text")
+      .map((item) => sanitizeMultiline(item.text || ""))
+      .join("\n");
+    if (!getCapabilities().images || !context.showImages) {
+      const images = result.content
+        .filter((item) => item.type === "image")
+        .map((image) => imageFallback(image.mimeType ?? "image/unknown", getImageDimensions(image.data, image.mimeType) ?? undefined));
+      output = [output, ...images].filter(Boolean).join("\n");
+    }
+    output = output.trim();
+
+    if (!options.expanded) {
+      const fullPath = result.details?.fullOutputPath;
+      const detail = fullPath ? summary(`Full output: ${fullPath}`, theme) : undefined;
+      return new CompactRowComponent(pres, theme, detail);
+    }
+
+    const container = new Container();
+    if (output) {
+      const styled = output.split("\n").map((line) => theme.fg(context.isError ? "error" : "toolOutput", line)).join("\n");
+      container.addChild(new Text(styled, 2, 0));
+    }
+    if (result.details?.fullOutputPath) {
+      container.addChild(new Text(theme.fg("muted", `Full output: ${result.details.fullOutputPath}`), 2, 0));
+    }
+    return new CompactRowComponent({ ...pres, detailPreview: undefined }, theme, container);
+  });
+
+  return markOwned({ renderShell: "self", renderCall, renderResult });
+}
+
 function createMcpDefinition(name: string, cwd: string): AnyDefinition {
-  const base = createReadToolDefinition(cwd);
+  const base = createReadToolDefinition(cwd) as AnyDefinition;
   const parts = name.slice("mcp__".length).split("__");
   const label = `${parts.shift()}/${parts.join("__")}`;
-  return {
+  return markOwned({
     ...base,
     name,
     label,
-    renderShell: "self",
-    renderCall: (rawArgs: unknown, theme: Theme, context: AnyContext) => {
-      const args = rawArgs ?? context.args;
-      const entries = args == null ? [] : typeof args === "object" && !Array.isArray(args)
-        ? Object.entries(args) : [["args", args]];
-      const status = toolStatus(context);
-      let text = titleLine(status, label, "", theme);
-      if (entries.length > 0) {
-        if (context.expanded) {
-          const lines = entries.map(([key, value]) => {
-            const valueText = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
-            return `  ${key}: ${valueText.replace(/\t/g, "   ").replace(/\r/g, "").split("\n").join("\n    ")}`;
-          });
-          text += `\n${theme.fg("muted", lines.join("\n"))}`;
-        } else {
-          const pairs = entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" ");
-          text = titleLine(status, label, pairs.length > 100 ? `${pairs.slice(0, 97)}...` : pairs, theme);
-        }
-      }
-      const component = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
-      component.setText(text);
-      return component;
-    },
-    renderResult: (result: AnyResult, options: ToolRenderResultOptions, theme: Theme, context: AnyContext) => {
-      const component = context.lastComponent instanceof Container ? context.lastComponent : new Container();
-      component.clear();
-      // Match Pi's binary filter; its sanitizeBinaryOutput helper is not a public export.
-      let output = result.content.filter((item) => item.type === "text")
-        .map((item) => stripVTControlCharacters((item.text || "")
-          // Node's stripper misses Pi's general OSC strings and colon-separated SGR parameters.
-          .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|\u009c)/g, "")
-          .replace(/(?:\x1b\[|\u009b)\d{1,4}(?:[;:]\d{0,4})*m/g, ""))
-          .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFF9-\uFFFB]/g, "").replace(/\r/g, "").replace(/\t/g, "   "))
-        .join("\n");
-      if (!getCapabilities().images || !context.showImages) {
-        const images = result.content.filter((item) => item.type === "image").map((image) =>
-          imageFallback(image.mimeType ?? "image/unknown", getImageDimensions(image.data, image.mimeType) ?? undefined));
-        output = [output, ...images].filter(Boolean).join("\n");
-      }
-      output = output.trim();
-      if (!output) return component;
-
-      if (!options.expanded) {
-        const lines = outputLines(output);
-        const text = lines.length > 1 ? `${lines[0]} · ${count(lines.length, "line")}` : lines[0] ?? "";
-        component.addChild(summary(text, theme, context.isError ? "error" : "muted"));
-        if (result.details?.fullOutputPath) {
-          component.addChild(summary(`Full output: ${result.details.fullOutputPath}`, theme));
-        }
-        return component;
-      }
-
-      const styled = output.replace(/\t/g, "   ").split("\n")
-        .map((line) => theme.fg(context.isError ? "error" : "toolOutput", line)).join("\n");
-      component.addChild(new Text(styled, 2, 0));
-      if (result.details?.fullOutputPath) {
-        component.addChild(new Text(theme.fg("muted", `Full output: ${result.details.fullOutputPath}`), 2, 0));
-      }
-      return component;
-    },
-  };
+    ...createMcpRenderer(name),
+  });
 }
 
 export function getCustomToolDefinition(name: string, cwd: string = process.cwd()): AnyDefinition | undefined {
@@ -729,21 +768,36 @@ export function getCustomToolDefinition(name: string, cwd: string = process.cwd(
   }
   if (name === "find" || name === "grep") {
     const base: AnyDefinition = createReadToolDefinition(cwd);
-    return { ...base, name, ...workspaceToolRenderers(name) };
+    return markOwned({ ...base, name, ...workspaceToolRenderers(name) });
   }
   if (name === "diagnostics" || name === "navigation") {
     const base: AnyDefinition = createReadToolDefinition(cwd);
-    return { ...base, name, ...lspToolRenderers(name) };
+    return markOwned({ ...base, name, ...lspToolRenderers(name) });
   }
   if (name.startsWith("mcp__")) {
-    const definition = createMcpDefinition(name, cwd);
-    definition.renderCall = paddedRenderer(definition.renderCall!);
-    definition.renderResult = paddedRenderer(definition.renderResult!);
-    return definition;
+    return createMcpDefinition(name, cwd);
   }
   return undefined;
 }
 
 export function setupFileToolUi(pi: ExtensionAPI): void {
-  pi.on("session_start", (_event, ctx) => registerFileToolUi(pi, ctx.cwd));
+  let currentCwd = process.cwd();
+  pi.on("session_start", (_event, ctx) => {
+    currentCwd = ctx.cwd;
+    registerFileToolUi(pi, ctx.cwd);
+  });
+
+  pi.registerToolRenderer?.((name, next) => {
+    const existing = next();
+    if (existing && (OWNED_RENDERERS.has(existing) || existing.renderCall || existing.renderResult)) {
+      return existing;
+    }
+    if (name.startsWith("mcp__")) {
+      return createMcpRenderer(name);
+    }
+    if (name === "bash") {
+      return executionToolRenderers(createBashToolDefinition(currentCwd));
+    }
+    return existing;
+  });
 }

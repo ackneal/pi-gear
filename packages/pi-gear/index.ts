@@ -59,6 +59,6 @@ export async function setupExtension(
   if (child) return;
 
   const subagents = setupSubagents(pi, workspace, runtime, config);
-  setupWorkspaceMonitor(pi, { runtime });
+  setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
   setupCommands(pi, { execution, subagents, lsp, workspace, runtime });
 }
