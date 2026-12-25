@@ -627,3 +627,82 @@ test("historical renderMemberTurnMessage without onToggle requests render on cli
   assert.deepEqual(collapseResult, { handled: true, render: true });
   assert.doesNotMatch(comp.render(120).join("\n"), /Read packages\/pi-gear\/ui\/tools\/index\.ts/);
 });
+
+test("renderBoardPostResult restores historical teammate tree after restart and expands on click", () => {
+  const historicalPost = {
+    sequence: 1,
+    author: "coordinator",
+    createdAt: 1_700_000_000_000,
+    summary: "Peer handoff smoke test",
+    assign: ["researcher"],
+    refs: [],
+    detailRef: "post-ref-restart-1",
+  };
+  const historicalTurn: MemberTurnSnapshot = {
+    turnId: "hist-board-turn-1",
+    member: "researcher",
+    role: "researcher",
+    task: "Peer handoff smoke test",
+    run: {
+      status: "success",
+      startedAt: 1_000,
+      finishedAt: 2_500,
+      activities: [
+        { kind: "tool", id: "t1", name: "read", args: { path: "packages/pi-gear/ui/team/tree.ts" }, status: "success", startedAt: 1_100, finishedAt: 1_200 },
+      ],
+      result: "Handed off to reviewer",
+    },
+  };
+
+  // Fresh swarm after pi restart (new empty run -> postInCurrentRun is false)
+  const freshSwarm = {
+    currentRun: () => ({
+      snapshot: () => ({ id: "fresh-run", status: "open" as const }),
+      listPosts: () => [],
+      memberState: () => "waiting" as const,
+    }),
+    getTurn: () => undefined,
+    getTurnForPost: () => undefined,
+    subscribeTurns: () => () => {},
+    hasRunningPeerTurns: () => false,
+  };
+  const history = {
+    getTurnForPost: (post: { sequence: number; detailRef?: string }, member: string) =>
+      post.detailRef === historicalPost.detailRef && member === "researcher" ? historicalTurn : undefined,
+  };
+
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: JSON.stringify(historicalPost) }], details: historicalPost },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    {
+      args: { summary: historicalPost.summary, assign: historicalPost.assign },
+      isError: false,
+      lastComponent: undefined,
+      invalidate: () => {},
+    },
+    freshSwarm as never,
+    history,
+  );
+
+  const collapsed = component.render(120).join("\n");
+  assert.match(collapsed, /Team · Peer handoff smoke test/);
+  assert.match(collapsed, /✓ researcher · Peer handoff smoke test/);
+  assert.doesNotMatch(collapsed, /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
+
+  const click = component.handleMouse?.({
+    type: "click",
+    button: "left",
+    x: 4,
+    y: 1,
+    screenX: 4,
+    screenY: 1,
+    width: 120,
+    height: 10,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  });
+  assert.deepEqual(click, { handled: true, render: true });
+  assert.match(component.render(120).join("\n"), /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
+});

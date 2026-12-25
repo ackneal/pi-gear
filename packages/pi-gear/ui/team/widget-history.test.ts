@@ -3,6 +3,7 @@ import test from "node:test";
 import type { MemberTurnSnapshot } from "../../team/swarm.ts";
 import { presentTool } from "../activity/presentation.ts";
 import {
+  boardPostKey,
   GEAR_MEMBER_TURN_ENTRY_TYPE,
   MAX_PROJECTED_ACTIVITIES,
   MAX_PROJECTED_ENTRY_BYTES,
@@ -171,4 +172,53 @@ test("TeamHistoryIndex rehydrates from active branch and prevents cross-branch s
   assert.equal(index.hasAnchorOnBranch("turn-branch-a"), false);
   assert.equal(index.recordSettled(settled), false);
   assert.equal(index.getTurn("turn-branch-a"), undefined);
+});
+
+test("TeamHistoryIndex persists coordinator-assigned board turns via postKeys and disambiguates repeated sequences after reset", () => {
+  const index = new TeamHistoryIndex();
+  const postRun1 = { sequence: 1, createdAt: 1_000, detailRef: "ref-run-1" };
+  const postRun2 = { sequence: 1, createdAt: 2_000, detailRef: "ref-run-2" };
+
+  index.recordBoardAnchor("turn-run-1");
+  const settled1 = projectTurnForHistory(
+    {
+      turnId: "turn-run-1",
+      member: "researcher",
+      role: "researcher",
+      task: "Run 1 check",
+      run: { status: "success", startedAt: 1_000, finishedAt: 1_500, activities: [], result: "Run 1 result" },
+    },
+    "run-1",
+    "settled",
+    "turn-run-1",
+    [boardPostKey(postRun1)],
+  );
+  assert.equal(index.recordSettled(settled1), true);
+
+  index.recordBoardAnchor("turn-run-2");
+  const settled2 = projectTurnForHistory(
+    {
+      turnId: "turn-run-2",
+      member: "researcher",
+      role: "researcher",
+      task: "Run 2 check",
+      run: { status: "success", startedAt: 2_000, finishedAt: 2_400, activities: [], result: "Run 2 result" },
+    },
+    "run-2",
+    "settled",
+    "turn-run-2",
+    [boardPostKey(postRun2)],
+  );
+  assert.equal(index.recordSettled(settled2), true);
+
+  // Simulate pi restart: rehydrate from settled entries only (no standalone anchor entries)
+  const reloaded = new TeamHistoryIndex();
+  reloaded.rehydrate([
+    { type: "custom", customType: GEAR_MEMBER_TURN_ENTRY_TYPE, data: settled1 },
+    { type: "custom", customType: GEAR_MEMBER_TURN_ENTRY_TYPE, data: settled2 },
+  ]);
+
+  assert.equal(reloaded.getTurnForPost(postRun1, "researcher")?.run.result, "Run 1 result");
+  assert.equal(reloaded.getTurnForPost(postRun2, "researcher")?.run.result, "Run 2 result");
+  assert.equal(reloaded.getTurnForPost(postRun1, "reviewer"), undefined);
 });

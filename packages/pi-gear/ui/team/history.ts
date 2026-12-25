@@ -11,7 +11,17 @@ export interface ProjectedMemberTurnEntry {
   readonly kind: "anchor" | "settled";
   readonly runId: string;
   readonly anchorId: string;
+  readonly postKeys?: readonly string[];
   readonly turn: MemberTurnSnapshot;
+}
+
+export function boardPostKey(post: {
+  readonly sequence: number;
+  readonly createdAt?: number;
+  readonly detailRef?: string;
+}): string {
+  if (post.detailRef) return `ref:${post.detailRef}`;
+  return `seq:${post.sequence}:${post.createdAt ?? 0}`;
 }
 
 function safeExcerpt(text: string | undefined, maxChars: number): string | undefined {
@@ -49,6 +59,7 @@ export function projectTurnForHistory(
   runId: string,
   kind: "anchor" | "settled",
   anchorId = snapshot.turnId,
+  postKeys?: readonly string[],
 ): ProjectedMemberTurnEntry {
   const safeActivities = snapshot.run.activities
     .map(sanitizeActivityForHistory)
@@ -86,6 +97,7 @@ export function projectTurnForHistory(
       kind,
       runId,
       anchorId,
+      ...(postKeys && postKeys.length > 0 ? { postKeys: [...postKeys] } : {}),
       turn: {
         turnId: snapshot.turnId,
         member: snapshot.member,
@@ -132,10 +144,12 @@ function isProjectedEntry(data: unknown): data is ProjectedMemberTurnEntry {
 
 export class TeamHistoryIndex {
   private readonly turnsById = new Map<string, MemberTurnSnapshot>();
+  private readonly turnsByPostMember = new Map<string, MemberTurnSnapshot>();
   private readonly anchorsOnBranch = new Set<string>();
 
   rehydrate(branchEntries: readonly SessionBranchEntryLike[]): void {
     this.turnsById.clear();
+    this.turnsByPostMember.clear();
     this.anchorsOnBranch.clear();
 
     for (const entry of branchEntries) {
@@ -146,12 +160,18 @@ export class TeamHistoryIndex {
         this.anchorsOnBranch.add(entry.data.anchorId);
       }
       this.turnsById.set(entry.data.turn.turnId, entry.data.turn);
+      this.indexPostKeys(entry.data);
     }
   }
 
   recordAnchor(entry: ProjectedMemberTurnEntry): void {
     this.anchorsOnBranch.add(entry.anchorId);
     this.turnsById.set(entry.turn.turnId, entry.turn);
+    this.indexPostKeys(entry);
+  }
+
+  recordBoardAnchor(anchorId: string): void {
+    this.anchorsOnBranch.add(anchorId);
   }
 
   recordSettled(entry: ProjectedMemberTurnEntry): boolean {
@@ -159,6 +179,7 @@ export class TeamHistoryIndex {
       return false;
     }
     this.turnsById.set(entry.turn.turnId, entry.turn);
+    this.indexPostKeys(entry);
     return true;
   }
 
@@ -170,8 +191,25 @@ export class TeamHistoryIndex {
     return this.turnsById.get(turnId);
   }
 
+  getTurnForPost(
+    post: { readonly sequence: number; readonly createdAt?: number; readonly detailRef?: string },
+    member: string,
+  ): MemberTurnSnapshot | undefined {
+    return this.turnsByPostMember.get(`${boardPostKey(post)}:${member}`);
+  }
+
   clear(): void {
     this.turnsById.clear();
+    this.turnsByPostMember.clear();
     this.anchorsOnBranch.clear();
+  }
+
+  private indexPostKeys(entry: ProjectedMemberTurnEntry): void {
+    if (!Array.isArray(entry.postKeys)) return;
+    for (const key of entry.postKeys) {
+      if (typeof key === "string" && key.length > 0) {
+        this.turnsByPostMember.set(`${key}:${entry.turn.member}`, entry.turn);
+      }
+    }
   }
 }

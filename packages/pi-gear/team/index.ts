@@ -22,6 +22,7 @@ import {
   renderTeamResult,
 } from "../ui/team/renderer.ts";
 import {
+  boardPostKey,
   GEAR_MEMBER_TURN_ENTRY_TYPE,
   projectTurnForHistory,
   TeamHistoryIndex,
@@ -204,10 +205,14 @@ export function setupSubagents(
     if (typeof pi.appendEntry === "function" && sessionContext) {
       const runId = swarm.currentRun().snapshot().id;
       for (const turn of swarm.activeTurns()) {
-        // Coordinator-assigned turns are already anchored by their team_board_post tool result;
-        // only peer-to-peer handoffs need standalone gear:member-turn transcript entries.
-        if (!swarm.isPeerTurn(turn.turnId) || anchoredTurnIds.has(turn.turnId)) continue;
+        if (anchoredTurnIds.has(turn.turnId)) continue;
         anchoredTurnIds.add(turn.turnId);
+        if (!swarm.isPeerTurn(turn.turnId)) {
+          // Coordinator-assigned turns are anchored by their team_board_post tool result;
+          // track the anchor in memory so settlement persists without emitting a duplicate card.
+          historyIndex.recordBoardAnchor(turn.turnId);
+          continue;
+        }
         const anchorEntry = projectTurnForHistory(turn, runId, "anchor", turn.turnId);
         historyIndex.recordAnchor(anchorEntry);
         pi.appendEntry(GEAR_MEMBER_TURN_ENTRY_TYPE, anchorEntry);
@@ -216,10 +221,11 @@ export function setupSubagents(
     syncTeamWidget(sessionContext);
   });
 
-  const unsubscribeSettled = swarm.subscribeSettled((settled, runId) => {
+  const unsubscribeSettled = swarm.subscribeSettled((settled, runId, posts) => {
     anchoredTurnIds.delete(settled.turnId);
     if (disposed || typeof pi.appendEntry !== "function") return;
-    const settledEntry = projectTurnForHistory(settled, runId, "settled", settled.turnId);
+    const postKeys = posts.map(boardPostKey);
+    const settledEntry = projectTurnForHistory(settled, runId, "settled", settled.turnId, postKeys);
     if (historyIndex.recordSettled(settledEntry)) {
       pi.appendEntry(GEAR_MEMBER_TURN_ENTRY_TYPE, settledEntry);
     }
@@ -366,7 +372,7 @@ export function setupSubagents(
     ...boardTools.post,
     renderShell: "self",
     renderCall: emptyRenderCall,
-    renderResult: (result, options, theme, context) => renderBoardPostResult(result, options, theme, context, swarm),
+    renderResult: (result, options, theme, context) => renderBoardPostResult(result, options, theme, context, swarm, historyIndex),
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
       sessionContext = ctx;
       return boardTools.post.execute(toolCallId, params);

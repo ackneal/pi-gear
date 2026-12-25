@@ -92,7 +92,7 @@ export class SessionSwarm {
   private readonly openMember: SessionSwarmOptions["openMember"];
   private readonly listeners = new Set<(snapshot: SwarmStatusSnapshot) => void>();
   private readonly turnListeners = new Set<() => void>();
-  private readonly settledListeners = new Set<(turn: MemberTurnSnapshot, runId: string) => void>();
+  private readonly settledListeners = new Set<(turn: MemberTurnSnapshot, runId: string, posts: readonly BoardPost[]) => void>();
   private readonly piSubscriptions: Array<() => void> = [];
   private readonly pendingHostDeliveries: HostNotification[] = [];
   private sessions = new Map<string, Promise<RetainedMemberSession>>();
@@ -206,7 +206,7 @@ export class SessionSwarm {
     return () => { this.turnListeners.delete(listener); };
   }
 
-  subscribeSettled(listener: (turn: MemberTurnSnapshot, runId: string) => void): () => void {
+  subscribeSettled(listener: (turn: MemberTurnSnapshot, runId: string, posts: readonly BoardPost[]) => void): () => void {
     this.settledListeners.add(listener);
     return () => { this.settledListeners.delete(listener); };
   }
@@ -624,8 +624,9 @@ export class SessionSwarm {
       }
       if (settled && !this.disposed && this.run === run) {
         const runId = run.snapshot().id;
+        const posts = deliveries.map((delivery) => delivery.post);
         for (const listener of [...this.settledListeners]) {
-          try { listener(settled, runId); } catch {}
+          try { listener(settled, runId, posts); } catch {}
         }
         this.emit();
       }

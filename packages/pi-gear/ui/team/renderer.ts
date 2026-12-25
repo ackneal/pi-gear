@@ -166,9 +166,14 @@ export class PeerTurnRedrawDriver implements Component {
   }
 }
 
+export interface BoardHistoryLookup {
+  getTurnForPost(post: BoardPost, member: string): MemberTurnSnapshot | undefined;
+}
+
 export class BoardAssignResultComponent implements Component {
   private readonly invalidateView: () => void;
   private readonly swarm: SwarmTurnSource;
+  private readonly history: BoardHistoryLookup | undefined;
   private readonly spinner: Spinner;
   private readonly cards = new Map<string, TeamBranchNode>();
   private hitMap: BranchHitRegion[] = [];
@@ -179,9 +184,10 @@ export class BoardAssignResultComponent implements Component {
   private options: ToolRenderResultOptions = { expanded: false, isPartial: false };
   private theme!: Theme;
 
-  constructor(invalidateView: () => void, swarm: SwarmTurnSource) {
+  constructor(invalidateView: () => void, swarm: SwarmTurnSource, history?: BoardHistoryLookup) {
     this.invalidateView = invalidateView;
     this.swarm = swarm;
+    this.history = history;
     this.spinner = new Spinner(() => this.invalidateView());
   }
 
@@ -270,6 +276,29 @@ export class BoardAssignResultComponent implements Component {
       if (cached?.run && cached.run.status !== "running") {
         this.cards.set(member, cached);
         continue;
+      }
+
+      if (!postInCurrentRun) {
+        const historical = this.history?.getTurnForPost(this.post, member);
+        if (historical) {
+          const degraded = historical.run.status === "running";
+          this.cards.set(member, {
+            branchKey: historical.turnId,
+            turnId: historical.turnId,
+            member: historical.member,
+            role: historical.role,
+            task: historical.task,
+            ...(historical.requestDetail ? { requestDetail: historical.requestDetail } : {}),
+            run: degraded
+              ? {
+                  ...historical.run,
+                  status: "unknown",
+                  finishedAt: historical.run.finishedAt ?? historical.run.lastActivityAt ?? historical.run.startedAt,
+                }
+              : historical.run,
+          });
+          continue;
+        }
       }
 
       if (open && !retired && postInCurrentRun) {
@@ -463,6 +492,7 @@ export function renderBoardPostResult(
   theme: Theme,
   context: ToolRenderContext,
   swarm?: SwarmTurnSource,
+  history?: BoardHistoryLookup,
 ): Component {
   if (context.isError) {
     const err = oneLine(firstText(result, "Board post failed"));
@@ -477,7 +507,7 @@ export function renderBoardPostResult(
   if (post && swarm && teammates.length > 0) {
     const component = context.lastComponent instanceof BoardAssignResultComponent
       ? context.lastComponent
-      : new BoardAssignResultComponent(() => context.invalidate?.(), swarm);
+      : new BoardAssignResultComponent(() => context.invalidate?.(), swarm, history);
     component.update(post, teammates, options, theme);
     return padOutput(component);
   }
