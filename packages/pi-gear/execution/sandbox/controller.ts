@@ -336,7 +336,7 @@ export class SandboxController {
     if (
       overrides === undefined &&
       this.effectiveCache !== undefined &&
-      this.effectiveCache.configVersion === currentConfig &&
+      this.effectiveCache.configVersion === loadedConfig &&
       this.effectiveCache.sessionRulesSignature === sessionRulesSignature
     ) {
       return this.effectiveCache.effectiveSandboxConfig;
@@ -367,7 +367,7 @@ export class SandboxController {
 
     if (overrides === undefined) {
       this.effectiveCache = {
-        configVersion: currentConfig,
+        configVersion: loadedConfig,
         sessionRulesSignature,
         effectiveSandboxConfig: mergedConfig,
       };

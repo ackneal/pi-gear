@@ -61,7 +61,7 @@ export class SecurityObserver {
     let knownRisk = 0;
     for (const event of this.events) {
       if (event.decision === "allow") allowed += 1;
-      else denied += 1;
+      else if (event.decision === "deny") denied += 1;
       if (event.risk === "known-risk") knownRisk += 1;
     }
     return {

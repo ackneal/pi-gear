@@ -127,9 +127,15 @@ export class FilesystemAccess {
       operation,
       followFallbackAccess(effectiveConfig, workspace.cwd, target.path),
     );
-    const decision = target.path !== target.canonicalPath && !lexical.explicitDeny && canonical.matchedRule && canonical.decision === "allow"
+    let decision = target.path !== target.canonicalPath && !lexical.explicitDeny && canonical.matchedRule && canonical.decision === "allow"
       ? "allow"
       : mostRestrictiveFilesystemDecision([lexical.decision, canonical.decision]);
+
+    if (decision !== "allow" && !lexical.explicitDeny && !canonical.explicitDeny) {
+      if (await this.withinRuntimeTemp(target)) {
+        decision = "allow";
+      }
+    }
 
     return { ...target, decision };
   }
@@ -337,7 +343,7 @@ export class FilesystemAccess {
     }
   }
 
-  private async withinRuntimeTemp(target: FilesystemAuthorization): Promise<boolean> {
+  private async withinRuntimeTemp(target: { readonly path: string; readonly canonicalPath: string }): Promise<boolean> {
     if (this.tempPrefixes === undefined) {
       const candidate = this.options.sessionTempDir;
       this.tempPrefixes = candidate === undefined

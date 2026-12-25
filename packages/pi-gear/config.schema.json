@@ -67,7 +67,7 @@
             "strictAllowlist": {
               "type": "boolean",
               "default": false,
-              "description": "When true, denies hosts not matched by an allow rule without requesting interactive approval."
+              "description": "When true, denies hosts not matched by an allow rule (equivalent to mode: 'strict')."
             },
             "rules": {
               "type": "array",
@@ -95,6 +95,24 @@
               "default": false,
               "description": "Allows local port binding inside sandboxed Bash (wildcard local bind/inbound on macOS Seatbelt)."
             }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": ["mode", "strictAllowlist"],
+                "properties": {
+                  "mode": { "const": "strict" },
+                  "strictAllowlist": { "const": false }
+                }
+              },
+              {
+                "required": ["mode", "strictAllowlist"],
+                "properties": {
+                  "mode": { "const": "observe" },
+                  "strictAllowlist": { "const": true }
+                }
+              }
+            ]
           }
         }
       }
