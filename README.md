@@ -218,7 +218,10 @@ Shutdown cancels active tasks and disposes the runtime; reload creates a new run
 - Workspace `grep` filters content exposure through filesystem policy. Workspace `find` intentionally provides path discovery without per-file content-read filtering. Pi's builtin recursive `ls` remains outside filesystem-policy guarding.
 - Network observation logs proxied HTTP(S)/SOCKS decisions as best-effort attempt telemetry (without command IDs or full syscall/connection auditing); SRT's macOS violation monitor is best-effort denial telemetry.
 - Researcher queries may be sent to the remote Exa and grep.app MCP services. These MCP connections are separate from sandboxed Bash network policy and approval. Understand this external trust and privacy boundary before using researcher.
-- Sandboxed Bash inherits the host process environment subject to runtime configuration; avoid exposing credentials through environment variables.
+- Sandboxed Bash launches via `/bin/sh -c` with a sanitized runtime environment (stripping secret-like variables and shell startup hooks); `SSH_AUTH_SOCK` is forwarded only when `sandbox.network.allowUnixSockets` is configured. Avoid passing sensitive credentials through environment overrides.
+- `sandbox.network.allowLocalBinding: true` enables wildcard local bind/inbound on macOS Seatbelt; `allowLocalPorts` permits outbound localhost connections on the listed ports; `allowUnixSockets` permits explicit literal socket paths.
+- `filesystem.externalRead` and `filesystem.externalWrite` (`"ask"` or `"deny"`) and `sandbox.enabled` / `sandbox.network.mode` are frozen at session startup so `/gear:sandbox` changes take effect only after restart. Approval-derived rules are tagged `source: "approval"` and cannot override explicit `deny` or configured `read-only` restrictions.
+- Pi's native Bash/MCP/Code Mode output files are written by the host process to `os.tmpdir()` with `0o600` permissions; Gear keeps `/tmp` out of default read/write grants and isolates sandboxed Bash `$TMPDIR` to a per-session scratch directory.
 - Sandbox Runtime currently supports macOS. LSP uses one session working directory as its workspace root and does not discover monorepo roots.
 
 ## Development

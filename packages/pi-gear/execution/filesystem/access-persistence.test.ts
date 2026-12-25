@@ -114,11 +114,15 @@ for (const operation of ["read", "write"] as const) {
 
         await t.test("Bash effective config maps canonical access without widening scope", async () => {
           const sandbox = await createEffectiveSandboxConfig(workspace, policy(fresh.getEffectiveRules(persisted)));
+          const reads = sandbox.filesystem.allowRead ?? [];
           const writes = sandbox.filesystem.allowWrite ?? [];
           const deniedWrites = sandbox.filesystem.denyWrite ?? [];
           const expectedPath = scope === "symlink" ? canonical : pattern;
+          const expectedReadPath = expectedPath.endsWith("/**") ? expectedPath.slice(0, -3) : expectedPath;
+          assert.equal(reads.includes(expectedReadPath), true);
           assert.equal(writes.includes(expectedPath), operation === "write");
-          assert.equal(deniedWrites.includes(expectedPath), operation === "read");
+          // Approval-derived read-only grants do not emit denyWrite (external writes are already default-denied).
+          assert.equal(deniedWrites.includes(expectedPath), false);
           if (scope === "symlink") {
             assert.equal(writes.includes(pattern), false);
             assert.equal(deniedWrites.includes(pattern), false);

@@ -312,8 +312,8 @@ export function presentTool(options: {
     return { status, label, target, ...parsed };
   }
 
-  if (name === "bash" || name === "request_command") {
-    const label = name === "request_command" ? "Command" : "Bash";
+  if (name === "bash") {
+    const label = "Bash";
     const cmd = sanitizeInline(args.command ?? args.cmd) || "...";
     const dur = formatDurationCompact(durationMs);
     const lastLine = nonEmptyLines(text).at(-1);

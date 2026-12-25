@@ -129,6 +129,13 @@ async function workspaceFind(search: WorkspaceSearch, root: string, pattern: str
   return findOutput(paths.slice(0, limit), limit, exhausted && paths.length <= limit);
 }
 
+async function isWithinCanonicalWorkspace(search: WorkspaceSearch, access: FilesystemAccess, requestedRoot: string): Promise<boolean> {
+  if (!isPathWithin(search.root, requestedRoot)) return false;
+  if (typeof access.authorize !== "function") return true;
+  const auth = await access.authorize(requestedRoot, "read");
+  return auth.withinWorkspace;
+}
+
 async function executeFind(
   search: WorkspaceSearch,
   access: FilesystemAccess,
@@ -140,7 +147,7 @@ async function executeFind(
   signal?: AbortSignal,
 ) {
   const requestedRoot = resolve(search.root, rawPath ?? ".");
-  if (isPathWithin(search.root, requestedRoot)) {
+  if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
     await pathInfo(requestedRoot);
     return workspaceFind(search, requestedRoot, pattern, limit);
   }
@@ -300,7 +307,7 @@ async function nativeGrepOutput(
 
 async function executeGrep(search: WorkspaceSearch, access: FilesystemAccess, ctx: ExtensionContext, input: GrepInput, signal?: AbortSignal) {
   const requestedRoot = resolve(search.root, input.path ?? ".");
-  if (isPathWithin(search.root, requestedRoot)) {
+  if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
     const info = await pathInfo(requestedRoot);
     return canUseFffGrep(input.pattern)
       ? workspaceGrep(search, access, requestedRoot, info.isFile(), input)

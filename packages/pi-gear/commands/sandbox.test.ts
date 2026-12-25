@@ -71,3 +71,43 @@ test("handleSandboxCommand requires confirmation to disable sandbox and reports 
   assert.ok(notifications.some((n) => n.includes("read-only fs")));
   assert.ok(!notifications.some((n) => n.includes("Restart Pi")));
 });
+
+test("handleSandboxCommand displays pending-restart diffs and updates persistent status", async () => {
+  const savedConfig: ExtensionConfig = {
+    ...baseConfig,
+    sandbox: { enabled: true, network: { mode: "strict", rules: [], strictAllowlist: true } },
+    filesystem: { rules: [], externalRead: "deny", externalWrite: "ask" },
+  };
+  const seenOptions: string[][] = [];
+  const statuses: Array<[string, string | undefined]> = [];
+
+  const ctx = {
+    hasUI: true,
+    ui: {
+      select: async (_title: string, options: string[]) => {
+        seenOptions.push(options);
+        return options.find((opt) => opt.startsWith("Network:")) ?? "Close";
+      },
+      confirm: async () => true,
+      notify: () => undefined,
+      setStatus: (key: string, text: string | undefined) => { statuses.push([key, text]); },
+    },
+  } as unknown as ExtensionCommandContext;
+
+  await handleSandboxCommand("", ctx, dummyExecution, {
+    startupConfig: baseConfig,
+    loadConfig: async () => baseConfig,
+    saveModes: async () => savedConfig,
+  });
+
+  assert.deepEqual(statuses, [["gear:sandbox", "Sandbox settings pending restart"]]);
+
+  await handleSandboxCommand("", ctx, dummyExecution, {
+    startupConfig: baseConfig,
+    loadConfig: async () => savedConfig,
+    saveModes: async () => savedConfig,
+  });
+
+  assert.ok(seenOptions[1]?.includes("Network: observe (configured: strict, restart required)"));
+  assert.ok(seenOptions[1]?.includes("External read: ask (configured: deny, restart required)"));
+});

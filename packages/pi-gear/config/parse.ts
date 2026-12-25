@@ -77,15 +77,32 @@ const sandboxConfig = (value: unknown): ExtensionConfig["sandbox"] => {
   if (network.mode !== undefined && network.mode !== "observe" && network.mode !== "strict") {
     throw new Error('sandbox.network.mode must be "observe" or "strict"');
   }
+  if (network.mode !== undefined && network.strictAllowlist !== undefined && (network.mode === "strict") !== network.strictAllowlist) {
+    throw new Error("sandbox.network.mode and sandbox.network.strictAllowlist cannot contradict each other");
+  }
   if (network.allowLocalBinding !== undefined && typeof network.allowLocalBinding !== "boolean") {
     throw new Error("sandbox.network.allowLocalBinding must be a boolean");
   }
   const riskDomains = network.riskDomains === undefined
     ? undefined
-    : optionalStringArray(network.riskDomains, "sandbox.network.riskDomains");
+    : Object.freeze(optionalStringArray(network.riskDomains, "sandbox.network.riskDomains").map((host, index) => {
+        if (!validHost(host)) {
+          throw new Error(`sandbox.network.riskDomains[${index}] must be a valid host pattern`);
+        }
+        return host;
+      }));
   const allowUnixSockets = network.allowUnixSockets === undefined
     ? undefined
-    : optionalStringArray(network.allowUnixSockets, "sandbox.network.allowUnixSockets");
+    : Object.freeze(optionalStringArray(network.allowUnixSockets, "sandbox.network.allowUnixSockets").map((socketPath, index) => {
+        if (
+          (!socketPath.startsWith("/") && !socketPath.startsWith("~/")) ||
+          socketPath.split("/").includes("..") ||
+          /[*?[\]{}]/.test(socketPath)
+        ) {
+          throw new Error(`sandbox.network.allowUnixSockets[${index}] must be an absolute literal path`);
+        }
+        return socketPath;
+      }));
   const allowLocalPorts = network.allowLocalPorts === undefined
     ? undefined
     : (() => {

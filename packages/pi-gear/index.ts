@@ -5,6 +5,7 @@ import { loadExtensionConfig } from "./config/index.ts";
 import { setupPromptComposer } from "./context/prompt/index.ts";
 import { setupTaskState } from "./context/state/index.ts";
 import { setupExecution } from "./execution/index.ts";
+import type { SandboxController } from "./execution/sandbox/controller.ts";
 import { setupLifecycle } from "./lifecycle/index.ts";
 import { setupLsp } from "./lsp/index.ts";
 import { builtinAgentDefinitions } from "./agents/definitions.ts";
@@ -20,11 +21,21 @@ export default async function extension(pi: ExtensionAPI): Promise<void> {
 
 export async function setupExtension(
   pi: ExtensionAPI,
-  options: { child: boolean; fffEndpoint?: ((cwd?: string) => string | undefined) | undefined },
+  options: {
+    child: boolean;
+    readOnly?: boolean | undefined;
+    sharedController?: SandboxController | undefined;
+    fffEndpoint?: ((cwd?: string) => string | undefined) | undefined;
+  },
 ): Promise<void> {
-  const { child, fffEndpoint } = options;
+  const { child, readOnly, sharedController, fffEndpoint } = options;
   const config = await loadExtensionConfig();
-  const execution = setupExecution(pi, config, { child });
+  const execution = setupExecution(pi, config, {
+    child,
+    readOnly,
+    sharedController,
+    deferShutdown: !child,
+  });
   const lifecycle = setupLifecycle(pi, { child });
   const fffSource = fffEndpoint
     ? {
@@ -58,7 +69,11 @@ export async function setupExtension(
   // Children share runtime services but cannot spawn another layer of subagents.
   if (child) return;
 
-  const subagents = setupSubagents(pi, workspace, runtime, config);
+  const subagents = setupSubagents(pi, workspace, runtime, config, execution.sandbox.controller);
+  // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
+  pi.on("session_shutdown", async () => {
+    await execution.shutdown();
+  });
   setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
-  setupCommands(pi, { execution, subagents, lsp, workspace, runtime });
+  setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config });
 }

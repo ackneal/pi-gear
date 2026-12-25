@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import type { ExtensionConfig } from "../config/types.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
 import { setupExtension } from "../index.ts";
+import type { SandboxController } from "../execution/sandbox/controller.ts";
 import { setupSubagentSettings, type SubagentSettings } from "./settings.ts";
 import { openTeamMemberSession } from "./member-session.ts";
 import { createTeamBoardTools } from "./board-tools.ts";
@@ -103,11 +104,19 @@ const teamParameters = Type.Object({
   members: Type.Optional(Type.Array(Type.String(), { description: "Teammate IDs to retire when action is retire." })),
 }, { additionalProperties: false });
 
+const isReadOnlyAgent = (agent: ResolvedAgentDefinition): boolean => {
+  const deniedBoth = agent.deniedTools.includes("edit") && agent.deniedTools.includes("write");
+  if (deniedBoth) return true;
+  if (agent.allowedTools === undefined) return false;
+  return !agent.allowedTools.includes("edit") && !agent.allowedTools.includes("write");
+};
+
 export function setupSubagents(
   pi: ExtensionAPI,
   workspace?: WorkspaceServices,
   providedRuntime?: Runtime,
   config?: ExtensionConfig,
+  sharedSandboxController?: SandboxController,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const settings = setupSubagentSettings(pi);
@@ -139,9 +148,15 @@ export function setupSubagents(
       // Pi 1.0.2 exposes the registry, but types its runtime field as private.
       const modelRuntime = ctx?.modelRegistry?.["runtime"];
 
+      const readOnly = isReadOnlyAgent(resolved);
       return openTeamMemberSession(member, run, {
         ...resolveSubagentExtensionOptions(resolved, config),
-        extensionFactories: [(childPi) => setupExtension(childPi, { child: true, fffEndpoint: workspace?.endpoint })],
+        extensionFactories: [(childPi) => setupExtension(childPi, {
+          child: true,
+          readOnly,
+          sharedController: sharedSandboxController,
+          fffEndpoint: workspace?.endpoint,
+        })],
         cwd,
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
         ...(modelSelection?.thinkingLevel ? { thinkingLevel: modelSelection.thinkingLevel } : {}),

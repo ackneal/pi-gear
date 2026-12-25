@@ -1,4 +1,4 @@
-export { appendAllowedFilesystemRule, loadExtensionConfig, updateSandboxModes } from "./loader.ts";
+export { appendAllowedFilesystemRule, extractFrozenSandboxModes, loadExtensionConfig, updateSandboxModes } from "./loader.ts";
 export { parseExtensionConfig } from "./parse.ts";
 export type {
   AccessPolicy,
@@ -6,6 +6,7 @@ export type {
   ExternalAccessMode,
   FilesystemAccess,
   FilesystemRule,
+  FrozenSandboxModes,
   LspConfig,
   LspServerConfig,
   NetworkAccess,

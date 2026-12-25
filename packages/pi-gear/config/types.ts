@@ -61,6 +61,13 @@ export type SecretSource =
   | { readonly source: "env"; readonly name: string }
   | { readonly source: "keychain"; readonly service: string };
 
+export interface FrozenSandboxModes {
+  readonly enabled: boolean;
+  readonly networkMode: NetworkMode;
+  readonly externalRead: ExternalAccessMode;
+  readonly externalWrite: ExternalAccessMode;
+}
+
 export interface ExtensionConfig extends AccessPolicy {
   readonly firecrawl?: { readonly apiKey?: SecretSource };
   readonly $schema?: string;

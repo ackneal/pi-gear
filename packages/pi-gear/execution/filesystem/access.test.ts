@@ -447,7 +447,7 @@ test("project session approvals respect canonical boundaries, follow rules, and 
         ...config, filesystem: { rules: access.getEffectiveRules(rules) },
       });
       assert.ok(sandbox.filesystem.allowWrite?.includes(`${project}/**`), row.name);
-      assert.equal(sandbox.filesystem.allowWrite?.includes(external), row.follow, row.name);
+      assert.equal(sandbox.filesystem.allowWrite?.includes(external), row.follow && !row.deny, row.name);
       if (row.deny) {
         assert.ok(sandbox.filesystem.denyWrite?.includes(row.linked ? external : ordinary), row.name);
       }
@@ -548,6 +548,49 @@ test("getEffectiveRules does not override explicit deny rules with session appro
 
     assert.equal(effective.length, 1);
     assert.equal(effective[0]?.access, "deny");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("externalRead/externalWrite deny modes, frozenModes, and approval read-only + narrower write", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-ext-modes-")));
+  const workspace = join(root, "workspace");
+  const outsideDir = join(root, "outside");
+  const outsideFile = join(outsideDir, "note.txt");
+  await mkdir(workspace);
+  await mkdir(outsideDir);
+  await writeFile(outsideFile, "hello");
+
+  try {
+    const denyConfig = {
+      ...policy(outsideFile, false),
+      filesystem: { rules: [], externalRead: "deny" as const, externalWrite: "deny" as const },
+    };
+    const denyAccess = new FilesystemAccess(workspace, { loadConfig: async () => denyConfig });
+    assert.equal((await denyAccess.authorize(outsideFile, "read")).decision, "deny");
+    assert.equal((await denyAccess.authorize(outsideFile, "write")).decision, "deny");
+
+    // Frozen startup modes take precedence over later config writes on disk.
+    const frozenAccess = new FilesystemAccess(workspace, {
+      loadConfig: async () => denyConfig,
+      frozenModes: { enabled: true, networkMode: "observe", externalRead: "ask", externalWrite: "ask" },
+    });
+    assert.equal((await frozenAccess.authorize(outsideFile, "read")).decision, "ask");
+    assert.equal((await frozenAccess.authorize(outsideFile, "write")).decision, "ask");
+
+    // Approval-derived read-only grant on a directory does not block a narrower read-write grant.
+    const mixedConfig = {
+      ...policy(outsideFile, false),
+      filesystem: {
+        rules: [
+          { path: `${outsideDir}/**`, access: "read-only" as const, source: "approval" as const },
+          { path: outsideFile, access: "read-write" as const, source: "approval" as const },
+        ],
+      },
+    };
+    const mixedAccess = new FilesystemAccess(workspace, { loadConfig: async () => mixedConfig });
+    assert.equal((await mixedAccess.authorize(outsideFile, "write")).decision, "allow");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

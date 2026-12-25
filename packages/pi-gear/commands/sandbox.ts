@@ -65,7 +65,17 @@ export async function handleSandboxCommand(
     if (!target || target.trim().length === 0) return;
     const op = await ctx.ui.select("Access type:", ["read", "write", "Cancel"]);
     if (op !== "read" && op !== "write") return;
-    await execution.filesystem.forWorkspace(ctx.cwd).request(target.trim(), op, op, ctx);
+    const access = execution.filesystem.forWorkspace(ctx.cwd);
+    const before = await access.authorize(target.trim(), op);
+    if (before.decision === "allow") {
+      ctx.ui.notify(`Path is already permitted for ${op}: ${before.path}`, "info");
+      return;
+    }
+    if (before.decision === "deny") {
+      ctx.ui.notify(`Access is blocked by policy or external ${op} deny mode: ${before.path}`, "warning");
+      return;
+    }
+    await access.request(target.trim(), op, op, ctx);
     return;
   }
 
@@ -105,7 +115,20 @@ export async function handleSandboxCommand(
   }
 
   try {
-    await save(update);
+    const updated = await save(update);
+    const pendingDiff =
+      updated.sandbox.enabled !== effective.sandbox.enabled ||
+      effectiveNetworkMode(updated) !== effNet ||
+      (updated.filesystem.externalRead ?? "ask") !== effRead ||
+      (updated.filesystem.externalWrite ?? "ask") !== effWrite;
+    ctx.ui.setStatus?.(
+      "gear:sandbox",
+      pendingDiff
+        ? "Sandbox settings pending restart"
+        : !effective.sandbox.enabled
+          ? "Sandbox disabled (host Bash)"
+          : undefined,
+    );
     ctx.ui.notify("Sandbox settings saved. Restart Pi for mode changes to take effect.", "info");
   } catch (error) {
     ctx.ui.notify(

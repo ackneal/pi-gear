@@ -259,7 +259,8 @@ test("createSandboxConfig compiles default-deny read allowlist, external protect
     const rw = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch") });
     assert.ok(rw.filesystem.denyRead?.includes("/"));
     assert.ok(rw.filesystem.allowRead?.includes(workspace));
-    assert.ok(rw.filesystem.allowRead?.includes(`${external}/**`));
+    assert.ok(rw.filesystem.allowRead?.includes(external));
+  assert.ok(!rw.filesystem.allowRead?.includes(`${external}/**`));
     assert.ok(rw.filesystem.denyRead?.includes(`${external}/**/.env`));
     assert.ok(rw.filesystem.denyWrite?.includes(`${external}/**/*.key`));
     assert.ok(rw.filesystem.denyWrite?.includes("/tmp/claude"));

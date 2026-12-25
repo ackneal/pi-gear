@@ -16,7 +16,7 @@ test("doctor reports only actionable sandbox diagnostics", () => {
   const output = formatDoctor(enabled, [], [], "darwin");
   assert.equal(output, [
     "Sandbox: enabled",
-    "SRT: 0.0.84 (macOS Seatbelt; violation monitor enabled)",
+    "SRT: 0.0.84 (macOS Seatbelt; violation monitor active)",
     "Platform: darwin",
     "Workspace: /workspace",
     "Bash: sandboxed",

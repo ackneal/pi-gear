@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { matchesFilesystemSelector, selectorPath } from "../policy/filesystem.ts";
@@ -88,8 +89,6 @@ const SYSTEM_TOOLCHAIN_READ_DEFAULTS: readonly string[] = [
   "/System",
   "/Library",
   "/dev",
-  "/var",
-  "/tmp",
   "/private/var/db",
   "/private/var/select",
   "/var/select",
@@ -103,7 +102,16 @@ const SYSTEM_TOOLCHAIN_READ_DEFAULTS: readonly string[] = [
 
 const runtimeExecRoot = (): string | undefined => {
   try {
-    return dirname(dirname(realpathSync(process.execPath)));
+    const candidate = normalizeTempAlias(dirname(dirname(realpathSync(process.execPath))));
+    const home = normalizeTempAlias(resolve(homedir()));
+    if (
+      candidate === "/" ||
+      candidate === home ||
+      home.startsWith(`${candidate}/`)
+    ) {
+      return undefined;
+    }
+    return candidate;
   } catch {
     return undefined;
   }
@@ -111,6 +119,23 @@ const runtimeExecRoot = (): string | undefined => {
 
 const rootBasePath = (selector: string): string =>
   selector.endsWith("/**") ? selector.slice(0, -3) : selector;
+
+const entryPath = (entry: string | { readonly path: string; readonly literal: true }): string =>
+  typeof entry === "string" ? entry : entry.path;
+
+const isCoveredByExplicitDeny = (
+  candidate: string | { readonly path: string; readonly literal: true },
+  denies: readonly (string | { readonly path: string; readonly literal: true })[],
+): boolean => {
+  const baseCandidate = rootBasePath(entryPath(candidate));
+  return denies.some((deny) => {
+    const denyStr = entryPath(deny);
+    if (denyStr === "/") return false;
+    const baseDeny = rootBasePath(denyStr);
+    if (baseDeny.includes("*")) return false;
+    return baseCandidate === baseDeny || baseCandidate.startsWith(`${baseDeny}/`);
+  });
+};
 
 const protectedRootPatterns = (
   rules: readonly FilesystemRule[],
@@ -136,12 +161,13 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
   const explicitDenyRead = policy.filesystem.rules
     .filter((rule) => rule.access === "deny")
     .map((rule) => normalizedSelectorPath(rule.path, workspace));
+  // Approval-derived read-only grants do not restrict narrower write grants.
   const explicitDenyWrite = policy.filesystem.rules
-    .filter((rule) => rule.access === "deny" || rule.access === "read-only")
+    .filter((rule) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
     .map((rule) => normalizedSelectorPath(rule.path, workspace));
   const grantedReadRules = policy.filesystem.rules
     .filter((rule) => rule.access === "read-only" || rule.access === "read-write")
-    .map((rule) => normalizedSelectorPath(rule.path, workspace));
+    .map((rule) => rootBasePath(normalizedSelectorPath(rule.path, workspace)));
   const grantedWriteRules = runtime.readOnly
     ? []
     : policy.filesystem.rules
@@ -157,12 +183,12 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
     workspace,
     ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
     ...grantedReadRules,
-  ])];
+  ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitDenyRead));
   const allowWrite = [...new Set([
     ...(runtime.readOnly ? [] : [workspace]),
     ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
     ...grantedWriteRules,
-  ])];
+  ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitDenyWrite));
   const denyRead = [...new Set(["/", ...explicitDenyRead, ...protectedPatterns])];
   const denyWrite = [...new Set([
     ...(runtime.readOnly ? [workspace] : []),
@@ -254,13 +280,31 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
 
   const followedAllowRead = followedRules
     .filter(([rule]) => rule.access === "read-only" || rule.access === "read-write")
-    .map(([, path]) => path);
+    .map(([, path]) => rootBasePath(path));
   const followedAllowWrite = runtime.readOnly
     ? []
     : followedRules
         .filter(([rule]) => rule.access === "read-write")
         .map(([, path]) => path);
   const followedProtected = protectedRootPatterns(policy.filesystem.rules, followedAllowRead);
+  const followedDenyRead = followedRules
+    .filter(([rule]) => rule.access === "deny")
+    .map(([, path]) => path);
+  const followedDenyWrite = followedRules
+    .filter(([rule]) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
+    .map(([, path]) => path);
+  const explicitPolicyDenyRead = [
+    ...policy.filesystem.rules
+      .filter((rule) => rule.access === "deny")
+      .map((rule) => normalizedSelectorPath(rule.path, normalizeTempAlias(workspaceRoot))),
+    ...followedDenyRead,
+  ];
+  const explicitPolicyDenyWrite = [
+    ...policy.filesystem.rules
+      .filter((rule) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
+      .map((rule) => normalizedSelectorPath(rule.path, normalizeTempAlias(workspaceRoot))),
+    ...followedDenyWrite,
+  ];
 
   return {
     ...config,
@@ -269,25 +313,21 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
       allowRead: [...new Set([
         ...(config.filesystem.allowRead ?? []),
         ...followedAllowRead,
-      ])],
+      ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitPolicyDenyRead)),
       allowWrite: [...new Set([
         ...(config.filesystem.allowWrite ?? []),
         ...followedAllowWrite,
-      ])],
+      ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitPolicyDenyWrite)),
       denyRead: [...new Set([
         ...(config.filesystem.denyRead ?? []),
         ...deniedFiles,
         ...followedProtected,
-        ...followedRules
-          .filter(([rule]) => rule.access === "deny")
-          .map(([, path]) => path),
+        ...followedDenyRead,
       ])],
       denyWrite: [...new Set([
         ...(config.filesystem.denyWrite ?? []),
         ...followedProtected,
-        ...followedRules
-          .filter(([rule]) => rule.access === "deny" || rule.access === "read-only")
-          .map(([, path]) => path),
+        ...followedDenyWrite,
       ])],
     },
   };

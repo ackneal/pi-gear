@@ -5,12 +5,13 @@ import {
   type AccessPolicy,
   type FilesystemAccess as FilesystemRuleAccess,
   type FilesystemRule,
+  type FrozenSandboxModes,
 } from "../../config/index.ts";
 import { realpath } from "node:fs/promises";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
-import { type TempDirSource } from "../sandbox/config.ts";
+import { normalizeTempAlias, type TempDirSource } from "../sandbox/config.ts";
 import {
-  evaluateFilesystem,
+  evaluateFilesystemDetailed,
   followFallbackAccess,
   mostRestrictiveFilesystemDecision,
   type FilesystemDecision,
@@ -38,8 +39,11 @@ export interface SessionFilesystemApproval {
   readonly access: FilesystemRuleAccess;
 }
 
+const GLOB_METACHAR_PATTERN = /[*?[\]{}]/;
+
 export interface FilesystemAccessOptions {
   readonly sessionTempDir?: string | undefined;
+  readonly frozenModes?: FrozenSandboxModes | undefined;
   readonly tempSource?: TempDirSource;
   readonly loadConfig?: () => Promise<AccessPolicy>;
   readonly confirmationQueue?: ConfirmationQueue;
@@ -101,21 +105,31 @@ export class FilesystemAccess {
       (this.options.loadConfig ?? loadExtensionConfig)(),
       this.workspace,
     ]);
-    const effectiveConfig = { ...config, filesystem: { rules: this.getEffectiveRules(config.filesystem.rules, operation) } };
+    const effectiveConfig: AccessPolicy = {
+      ...config,
+      filesystem: {
+        ...config.filesystem,
+        ...(this.options.frozenModes === undefined ? {} : {
+          externalRead: this.options.frozenModes.externalRead,
+          externalWrite: this.options.frozenModes.externalWrite,
+        }),
+        rules: this.getEffectiveRules(config.filesystem.rules, operation),
+      },
+    };
     const normalized = normalizeToolPath(path, workspace.cwd);
     const selected = operation === "read" ? await selectReadPath(normalized) : normalized;
     const target = await resolveAccessTarget(selected, workspace);
-    const lexicalDecision = evaluateFilesystem(effectiveConfig, workspace.cwd, target.path, operation);
-    const canonicalDecision = evaluateFilesystem(
+    const lexical = evaluateFilesystemDetailed(effectiveConfig, workspace.cwd, target.path, operation);
+    const canonical = evaluateFilesystemDetailed(
       effectiveConfig,
       workspace.canonicalRoot,
       target.canonicalPath,
       operation,
       followFallbackAccess(effectiveConfig, workspace.cwd, target.path),
     );
-    const decision = target.path !== target.canonicalPath && lexicalDecision === "ask" && canonicalDecision === "allow"
+    const decision = target.path !== target.canonicalPath && !lexical.explicitDeny && canonical.matchedRule && canonical.decision === "allow"
       ? "allow"
-      : mostRestrictiveFilesystemDecision([lexicalDecision, canonicalDecision]);
+      : mostRestrictiveFilesystemDecision([lexical.decision, canonical.decision]);
 
     return { ...target, decision };
   }
@@ -195,6 +209,9 @@ export class FilesystemAccess {
       const projectRoot = await detectProjectRoot(authorization.path, { boundary: workspace.canonicalRoot });
       const ruleAccess: FilesystemRuleAccess = operation === "read" ? "read-only" : "read-write";
       const projectPattern = projectRoot !== undefined ? `${projectRoot.replace(/\/+$/, "")}/**` : undefined;
+      const canonicalProjectRoot = projectRoot !== undefined
+        ? (await resolveAccessTarget(projectRoot, workspace)).canonicalPath
+        : undefined;
 
       const choice = await promptFilesystemAccess({
         path: authorization.path,
@@ -212,6 +229,7 @@ export class FilesystemAccess {
         label,
         ruleAccess,
         projectPattern,
+        canonicalProjectRoot,
         ctx,
         () => !queueSignal.aborted && this.generation === promptGeneration,
       );
@@ -224,6 +242,7 @@ export class FilesystemAccess {
     label: string,
     ruleAccess: FilesystemRuleAccess,
     projectPattern: string | undefined,
+    expectedCanonicalProjectRoot: string | undefined,
     ctx: ExtensionContext,
     isCurrent: () => boolean,
   ): Promise<FilesystemAuthorization> {
@@ -245,19 +264,22 @@ export class FilesystemAccess {
     if (current.decision === "allow") return current;
 
     const pattern = project ? projectPattern! : authorization.path;
-    const target = await resolveAccessTarget(project ? pattern.slice(0, -3) : pattern, await this.workspace);
+    const rawTarget = project ? pattern.slice(0, -3) : pattern;
+    const target = await resolveAccessTarget(rawTarget, await this.workspace);
     if (!isCurrent()) return authorization;
-    if (!project && target.canonicalPath !== authorization.canonicalPath) {
+    const expectedCanonical = project ? expectedCanonicalProjectRoot : authorization.canonicalPath;
+    if (expectedCanonical !== undefined && target.canonicalPath !== expectedCanonical) {
       if (ctx.hasUI) ctx.ui.notify(`Target changed before approval; please re-request access: ${authorization.path}`, "warning");
       return authorization;
     }
 
-    const isSymlink = !project && target.path !== target.canonicalPath;
-    const approvedPattern = project ? projectPattern! : isSymlink ? target.canonicalPath : pattern;
+    const isSymlink = normalizeTempAlias(target.path) !== target.canonicalPath;
     const canonicalPattern = project ? `${target.canonicalPath}/**` : target.canonicalPath;
+    const approvedPattern = isSymlink ? canonicalPattern : pattern;
 
     const permanent = choice === "always-allow-file" || choice === "always-allow-project";
-    if (permanent && !project && target.canonicalPath.includes("*")) {
+    const hasGlobChars = GLOB_METACHAR_PATTERN.test(target.canonicalPath) || (!isSymlink && GLOB_METACHAR_PATTERN.test(rawTarget));
+    if (permanent && hasGlobChars) {
       if (ctx.hasUI) ctx.ui.notify(`Cannot permanently approve path containing wildcard characters: ${target.canonicalPath}`, "warning");
       return authorization;
     }
@@ -271,10 +293,9 @@ export class FilesystemAccess {
       if (!persisted || !isCurrent()) return authorization;
     }
 
-    // Keep alias spellings out of session approvals when symlinked so retargeting cannot reuse an old grant.
-    if (!isSymlink) this.addSessionApproval(pattern, ruleAccess);
-    // Policy selectors cannot represent literal stars in a resolved filename.
-    if (!target.canonicalPath.includes("*")) this.addSessionApproval(canonicalPattern, ruleAccess);
+    // Keep alias spellings and glob metacharacters out of session approvals so rules cannot widen unexpectedly.
+    if (!isSymlink && !GLOB_METACHAR_PATTERN.test(rawTarget)) this.addSessionApproval(pattern, ruleAccess);
+    if (!GLOB_METACHAR_PATTERN.test(target.canonicalPath)) this.addSessionApproval(canonicalPattern, ruleAccess);
     ctx.ui.notify(
       `User ${permanent ? "permanently approved" : "approved"} outside-workspace${project ? " project" : ""} access: ${label} ${approvedPattern}`,
       "info",
@@ -340,15 +361,16 @@ export class FilesystemAccess {
       const existingIndex = rules.findIndex((r) => r.path === approval.pattern);
       if (existingIndex >= 0) {
         const existing = rules[existingIndex]!;
-        // Explicit deny must always take precedence over session approval.
+        // Explicit deny and explicit policy read-only restrictions must always take precedence over session approval.
         if (existing.access === "deny") continue;
+        if (existing.access === "read-only" && existing.source !== "approval") continue;
 
         const access: FilesystemRuleAccess = existing.access === "read-write" || approval.access === "read-write"
           ? "read-write"
           : approval.access;
-        rules[existingIndex] = { ...existing, path: existing.path, access };
+        rules[existingIndex] = { ...existing, path: existing.path, access, source: "approval" };
       } else {
-        rules.push({ path: approval.pattern, access: approval.access });
+        rules.push({ path: approval.pattern, access: approval.access, source: "approval" });
       }
     }
     return rules;

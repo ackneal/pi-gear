@@ -11,7 +11,12 @@ export interface SandboxProcessCallbacks {
   readonly onCleanupFailure: () => void;
   readonly onExecutionPrevented: (command: string, reason: string) => void;
   readonly customConfigFor: () => Promise<SandboxRuntimeConfig>;
+  readonly getGeneration?: () => number;
+  readonly getSessionTempDir?: () => string | undefined;
+  readonly allowSshAuthSock?: () => boolean;
 }
+
+const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -65,12 +70,17 @@ export function createSandboxedBashOperations(
 
       let wrappedCommand: string;
       const commandId = randomUUID();
+      const startGeneration = callbacks.getGeneration?.();
+      const sessionTempDir = callbacks.getSessionTempDir?.();
+      const innerCommand = sessionTempDir !== undefined
+        ? `export TMPDIR=${shellQuote(sessionTempDir)}; ${command}`
+        : command;
       try {
         const customConfig = await callbacks.customConfigFor();
         if (options.signal?.aborted) {
           throw new Error("Command cancelled");
         }
-        wrappedCommand = await sandbox.wrapWithSandbox(command, "bash", customConfig, options.signal, {
+        wrappedCommand = await sandbox.wrapWithSandbox(innerCommand, "bash", customConfig, options.signal, {
           commandId,
           commandText: command,
         });
@@ -83,7 +93,7 @@ export function createSandboxedBashOperations(
       if (options.signal?.aborted) {
         throw new Error("Command cancelled");
       }
-      if (!callbacks.isAvailable()) {
+      if (!callbacks.isAvailable() || (startGeneration !== undefined && callbacks.getGeneration?.() !== startGeneration)) {
         throw executionDidNotRun(callbacks, command, `Sandbox unavailable: ${callbacks.unavailableReason()}`);
       }
 
@@ -95,7 +105,10 @@ export function createSandboxedBashOperations(
         const child = spawn(commandShell(), ["-c", wrappedCommand], {
           cwd,
           detached: true,
-          env: commandEnvironment(options.env),
+          env: commandEnvironment(options.env, process.env, {
+            sessionTempDir,
+            allowSshAuthSock: callbacks.allowSshAuthSock?.(),
+          }),
           stdio: ["ignore", "pipe", "pipe"],
         });
         const abort = (): void => {

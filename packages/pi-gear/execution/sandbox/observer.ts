@@ -16,6 +16,14 @@ export interface SecurityEvent {
 
 const MAX_RETAINED_EVENTS = 200;
 
+export interface SecurityObserverStats {
+  readonly retained: number;
+  readonly failures: number;
+  readonly allowed: number;
+  readonly denied: number;
+  readonly knownRisk: number;
+}
+
 export class SecurityObserver {
   private readonly events: SecurityEvent[] = [];
   private readonly alertedHosts = new Set<string>();
@@ -47,8 +55,22 @@ export class SecurityObserver {
     return this.events.slice(-Math.max(0, limit));
   }
 
-  stats(): { readonly retained: number; readonly failures: number } {
-    return { retained: this.events.length, failures: this.failureCount };
+  stats(): SecurityObserverStats {
+    let allowed = 0;
+    let denied = 0;
+    let knownRisk = 0;
+    for (const event of this.events) {
+      if (event.decision === "allow") allowed += 1;
+      else denied += 1;
+      if (event.risk === "known-risk") knownRisk += 1;
+    }
+    return {
+      retained: this.events.length,
+      failures: this.failureCount,
+      allowed,
+      denied,
+      knownRisk,
+    };
   }
 
   clear(): void {

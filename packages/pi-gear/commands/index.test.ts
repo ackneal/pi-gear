@@ -46,7 +46,7 @@ test("doctor formats configured LSP server statuses", () => {
 
   assert.equal(output, [
     "Sandbox: enabled",
-    "SRT: 0.0.84 (macOS Seatbelt; violation monitor enabled)",
+    "SRT: 0.0.84 (unsupported on linux)",
     "Platform: linux",
     "Workspace: /workspace",
     "Bash: sandboxed",

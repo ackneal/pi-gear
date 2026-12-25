@@ -162,6 +162,46 @@ test("LSP configuration rejects duplicate extensions, invalid timeouts, and extr
   }), /invalid keys/);
 });
 
+test("network mode, riskDomains, and allowUnixSockets enforce strict validation", () => {
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: { network: { mode: "observe", strictAllowlist: true } },
+  }), /cannot contradict/);
+
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: { network: { riskDomains: ["not a valid host!"] } },
+  }), /valid host pattern/);
+
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: { network: { allowUnixSockets: ["relative.sock"] } },
+  }), /absolute literal path/);
+
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: { network: { allowUnixSockets: ["/tmp/*.sock"] } },
+  }), /absolute literal path/);
+
+  const parsed = parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: {
+      network: {
+        mode: "strict",
+        strictAllowlist: true,
+        riskDomains: ["pastebin.com", "*.ngrok.io"],
+        allowUnixSockets: ["/tmp/app.sock"],
+        allowLocalPorts: [3000],
+        allowLocalBinding: false,
+      },
+    },
+    filesystem: { externalRead: "deny", externalWrite: "deny", rules: [] },
+  });
+  assert.equal(parsed.sandbox.network.mode, "strict");
+  assert.equal(parsed.filesystem.externalRead, "deny");
+  assert.equal(parsed.filesystem.externalWrite, "deny");
+});
+
 test("filesystem rules accept an optional boolean follow flag", () => {
   const withFollow = parseExtensionConfig({
     ...validConfig() as object,

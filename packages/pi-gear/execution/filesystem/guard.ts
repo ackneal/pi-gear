@@ -57,33 +57,42 @@ export function setupFilesystemGuard(
     const guarded = event as GuardedToolEvent;
     const path = guarded.input.path ?? ".";
     const nested = event.parentToolCallId !== undefined;
-    const operations: readonly FilesystemOperation[] = guarded.toolName === "edit"
-      ? ["read", "write"]
-      : [filesystemOperations[guarded.toolName]];
     try {
       const access = forWorkspace(ctx.cwd);
-      for (const operation of operations) {
-        const authorization = await access.request(
-          path,
-          operation,
-          guarded.toolName,
-          ctx,
-          undefined,
-          nested ? { allowPrompt: false } : undefined,
-        );
-        guarded.input.path = authorization.path;
-        if (authorization.decision === "deny") {
-          return block(guarded.toolName, authorization.path, "Access is not permitted.", ctx);
+      if (guarded.toolName === "edit") {
+        const readCheck = await access.authorize(path, "read");
+        if (readCheck.decision === "deny") {
+          return block(guarded.toolName, readCheck.path, "Access is not permitted.", ctx);
         }
-        if (authorization.decision === "ask") {
-          return block(
-            guarded.toolName,
-            authorization.path,
-            nested
-              ? "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first."
-              : "Outside-workspace access was denied.",
-            ctx,
-          );
+      }
+
+      const operation = filesystemOperations[guarded.toolName];
+      const authorization = await access.request(
+        path,
+        operation,
+        guarded.toolName,
+        ctx,
+        undefined,
+        nested ? { allowPrompt: false } : undefined,
+      );
+      guarded.input.path = authorization.path;
+      if (authorization.decision === "deny") {
+        return block(guarded.toolName, authorization.path, "Access is not permitted.", ctx);
+      }
+      if (authorization.decision === "ask") {
+        return block(
+          guarded.toolName,
+          authorization.path,
+          nested
+            ? "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first."
+            : "Outside-workspace access was denied.",
+          ctx,
+        );
+      }
+      if (guarded.toolName === "edit") {
+        const postReadCheck = await access.authorize(authorization.path, "read");
+        if (postReadCheck.decision !== "allow") {
+          return block(guarded.toolName, postReadCheck.path, "Access is not permitted.", ctx);
         }
       }
     } catch {
