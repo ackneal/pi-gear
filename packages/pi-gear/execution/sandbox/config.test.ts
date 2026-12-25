@@ -113,7 +113,7 @@ test("the OS temp dir becomes a runtime writable root", async () => {
     const config = createSandboxConfig(workspace, barePolicy, { tempDir: path });
 
     // A bare directory entry grants the whole subtree, mirroring how the workspace root works.
-    assert.deepEqual(config.filesystem.allowWrite, [workspace, path]);
+    assert.deepEqual(config.filesystem.allowWrite, [normalizeTempAlias(workspace), path]);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
@@ -237,4 +237,37 @@ test("a failing temp dir source degrades to a warning", async () => {
   });
   assert.equal(failed.path, undefined);
   assert.match(failed.warning ?? "", /getconf exploded/);
+});
+
+test("createSandboxConfig compiles default-deny read allowlist, external protected patterns, and readOnly mode", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-resource-config-")));
+  const workspace = join(root, "workspace");
+  const external = join(root, "external");
+  try {
+    await Promise.all([mkdir(workspace), mkdir(external)]);
+    const resourcePolicy: AccessPolicy = {
+      filesystem: {
+        rules: [
+          { path: "**/.env", access: "deny" },
+          { path: "**/*.key", access: "deny" },
+          { path: `${external}/**`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    };
+
+    const rw = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch") });
+    assert.ok(rw.filesystem.denyRead?.includes("/"));
+    assert.ok(rw.filesystem.allowRead?.includes(workspace));
+    assert.ok(rw.filesystem.allowRead?.includes(`${external}/**`));
+    assert.ok(rw.filesystem.denyRead?.includes(`${external}/**/.env`));
+    assert.ok(rw.filesystem.denyWrite?.includes(`${external}/**/*.key`));
+    assert.ok(rw.filesystem.denyWrite?.includes("/tmp/claude"));
+
+    const ro = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch"), readOnly: true });
+    assert.deepEqual(ro.filesystem.allowWrite, [join(root, "scratch")]);
+    assert.ok(ro.filesystem.denyWrite?.includes(workspace));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

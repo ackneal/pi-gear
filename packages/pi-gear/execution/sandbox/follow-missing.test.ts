@@ -37,7 +37,7 @@ for (const access of ["read-write", "read-only", "deny"] as const) {
           const assertBoundary = (config: Awaited<ReturnType<typeof createEffectiveSandboxConfig>>, mapped: string): void => {
             const paths = [...new Set([lexical, mapped])];
             assert.deepEqual(config.filesystem.allowWrite, access === "read-write" ? [workspace, ...paths] : [workspace]);
-            assert.deepEqual(config.filesystem.denyRead, access === "deny" ? paths : []);
+            assert.deepEqual(config.filesystem.denyRead, ["/", ...(access === "deny" ? paths : [])]);
             // Ignore only the runtime's unrelated home-log write restrictions.
             assert.deepEqual(config.filesystem.denyWrite?.filter((path) => path.startsWith(`${root}/`)), access === "read-write" ? [] : paths);
           };

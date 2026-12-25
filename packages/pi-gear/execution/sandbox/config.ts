@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { matchesFilesystemSelector, selectorPath } from "../policy/filesystem.ts";
@@ -12,9 +13,11 @@ export const validateRuntimePath = (path: string, source: string): string => {
   return path;
 };
 
-/** macOS aliases /tmp to /private/tmp; canonicalize before policy building so the alias cannot bypass rules. */
+/** macOS aliases /tmp -> /private/tmp and /var -> /private/var; canonicalize before policy building so the alias cannot bypass rules. */
 export const normalizeTempAlias = (path: string, platform: NodeJS.Platform = process.platform): string =>
-  platform === "darwin" && (path === "/tmp" || path.startsWith("/tmp/")) ? `/private${path}` : path;
+  platform === "darwin" && (path === "/tmp" || path.startsWith("/tmp/") || path === "/var" || path.startsWith("/var/"))
+    ? `/private${path}`
+    : path;
 
 const normalizedSelectorPath = (selector: string, workspace: string): string =>
   normalizeTempAlias(selectorPath(selector, workspace));
@@ -71,36 +74,110 @@ export const resolveRuntimeTempDir = async (options: RuntimeTempOptions = {}): P
 };
 
 export interface RuntimeWritePaths {
-  /** Validated process temp directory; an implementation detail, never written back to config. */
+  /** Validated session-private temp directory; an implementation detail, never written back to config. */
   readonly tempDir?: string | undefined;
+  /** Restricts sandboxed Bash writes to session scratch only (e.g. read-only reviewer role). */
+  readonly readOnly?: boolean | undefined;
 }
 
+const SYSTEM_TOOLCHAIN_READ_DEFAULTS: readonly string[] = [
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/System",
+  "/Library",
+  "/dev",
+  "/var",
+  "/tmp",
+  "/private/var/db",
+  "/private/var/select",
+  "/var/select",
+  "/private/etc",
+  "/etc",
+  "/opt/homebrew",
+  "/usr/local",
+  "/Applications/Xcode.app/Contents/Developer",
+  "/Applications/Xcode.app/Contents/SharedFrameworks",
+];
+
+const runtimeExecRoot = (): string | undefined => {
+  try {
+    return dirname(dirname(realpathSync(process.execPath)));
+  } catch {
+    return undefined;
+  }
+};
+
+const rootBasePath = (selector: string): string =>
+  selector.endsWith("/**") ? selector.slice(0, -3) : selector;
+
+const protectedRootPatterns = (
+  rules: readonly FilesystemRule[],
+  grantedRoots: readonly string[],
+): string[] => {
+  const wildcardDenies = rules.filter((rule) => rule.access === "deny" && rule.path.startsWith("**/"));
+  if (wildcardDenies.length === 0) return [];
+  const patterns: string[] = [];
+  for (const root of grantedRoots) {
+    const cleanRoot = rootBasePath(root).replace(/\/+$/, "");
+    if (!cleanRoot || cleanRoot.includes("*")) continue;
+    for (const rule of wildcardDenies) {
+      patterns.push(`${cleanRoot}/${rule.path}`);
+    }
+  }
+  return patterns;
+};
+
 export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy, runtime: RuntimeWritePaths = {}): SandboxRuntimeConfig => {
-  const workspace = validateRuntimePath(workspaceRoot, "workspace root");
-  if (!isAbsolute(workspace)) throw new Error("workspace root must be absolute");
-  const denyRead = policy.filesystem.rules
+  const rawWorkspace = validateRuntimePath(workspaceRoot, "workspace root");
+  if (!isAbsolute(rawWorkspace)) throw new Error("workspace root must be absolute");
+  const workspace = normalizeTempAlias(rawWorkspace);
+  const explicitDenyRead = policy.filesystem.rules
     .filter((rule) => rule.access === "deny")
     .map((rule) => normalizedSelectorPath(rule.path, workspace));
-  const denyWrite = policy.filesystem.rules
+  const explicitDenyWrite = policy.filesystem.rules
     .filter((rule) => rule.access === "deny" || rule.access === "read-only")
     .map((rule) => normalizedSelectorPath(rule.path, workspace));
-  const allowWrite = [...new Set([
+  const grantedReadRules = policy.filesystem.rules
+    .filter((rule) => rule.access === "read-only" || rule.access === "read-write")
+    .map((rule) => normalizedSelectorPath(rule.path, workspace));
+  const grantedWriteRules = runtime.readOnly
+    ? []
+    : policy.filesystem.rules
+        .filter((rule) => rule.access === "read-write")
+        .map((rule) => normalizedSelectorPath(rule.path, workspace));
+  const grantedRoots = [...new Set([workspace, ...grantedReadRules])];
+  const protectedPatterns = protectedRootPatterns(policy.filesystem.rules, grantedRoots);
+
+  const execRoot = runtimeExecRoot();
+  const allowRead = [...new Set([
+    ...SYSTEM_TOOLCHAIN_READ_DEFAULTS,
+    ...(execRoot !== undefined ? [execRoot] : []),
     workspace,
-    // Runtime temp exception; read access is already host-wide via allowRead: [], so no extra read rule.
     ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
-    ...policy.filesystem.rules
-      .filter((rule) => rule.access === "read-write")
-      .map((rule) => normalizedSelectorPath(rule.path, workspace)),
+    ...grantedReadRules,
+  ])];
+  const allowWrite = [...new Set([
+    ...(runtime.readOnly ? [] : [workspace]),
+    ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
+    ...grantedWriteRules,
+  ])];
+  const denyRead = [...new Set(["/", ...explicitDenyRead, ...protectedPatterns])];
+  const denyWrite = [...new Set([
+    ...(runtime.readOnly ? [workspace] : []),
+    ...explicitDenyWrite,
+    ...protectedPatterns,
+    selectorPath("~/.npm/_logs", workspace),
+    selectorPath("~/.claude/debug", workspace),
+    "/tmp/claude",
+    "/private/tmp/claude",
   ])];
   return {
     filesystem: {
-      // The current policy intentionally permits host reads and protects sensitive paths with denyRead.
-      allowRead: [],
-      // Workspace and explicit read-write policy roots are writable; /tmp is configured as one such root.
+      allowRead,
       allowWrite,
       denyRead,
-      // SRT injects persistent home writes; keep them outside the write boundary.
-      denyWrite: [...denyWrite, selectorPath("~/.npm/_logs", workspace), selectorPath("~/.claude/debug", workspace)],
+      denyWrite,
     },
     network: {
       allowedDomains: policy.sandbox.network.rules.filter((rule) => rule.access === "allow").map((rule) => rule.host),
@@ -160,25 +237,39 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
   ]);
   const followedRules = [...followedPaths.entries()];
 
+  const followedAllowRead = followedRules
+    .filter(([rule]) => rule.access === "read-only" || rule.access === "read-write")
+    .map(([, path]) => path);
+  const followedAllowWrite = runtime.readOnly
+    ? []
+    : followedRules
+        .filter(([rule]) => rule.access === "read-write")
+        .map(([, path]) => path);
+  const followedProtected = protectedRootPatterns(policy.filesystem.rules, followedAllowRead);
+
   return {
     ...config,
     filesystem: {
       ...config.filesystem,
+      allowRead: [...new Set([
+        ...(config.filesystem.allowRead ?? []),
+        ...followedAllowRead,
+      ])],
       allowWrite: [...new Set([
         ...(config.filesystem.allowWrite ?? []),
-        ...followedRules
-          .filter(([rule]) => rule.access === "read-write")
-          .map(([, path]) => path),
+        ...followedAllowWrite,
       ])],
       denyRead: [...new Set([
         ...(config.filesystem.denyRead ?? []),
         ...deniedFiles,
+        ...followedProtected,
         ...followedRules
           .filter(([rule]) => rule.access === "deny")
           .map(([, path]) => path),
       ])],
       denyWrite: [...new Set([
         ...(config.filesystem.denyWrite ?? []),
+        ...followedProtected,
         ...followedRules
           .filter(([rule]) => rule.access === "deny" || rule.access === "read-only")
           .map(([, path]) => path),

@@ -17,10 +17,23 @@ const disabledStatus: SandboxStatus = Object.freeze({
 });
 
 export interface SandboxSetupOptions {
+  readonly child?: boolean;
+  readonly sessionTempDir?: string;
+  readonly readOnly?: boolean;
+  readonly sharedController?: SandboxController;
   readonly confirmationQueue?: ConfirmationQueue;
   readonly createController?: () => SandboxController;
   readonly getEffectiveFilesystemRules?: (cwd: string, baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[];
 }
+
+let activeParentController: SandboxController | undefined;
+
+const isReadOnlySession = (pi: ExtensionAPI, options: SandboxSetupOptions): boolean => {
+  if (options.readOnly !== undefined) return options.readOnly;
+  if (!options.child || typeof pi.getActiveTools !== "function") return false;
+  const tools = pi.getActiveTools();
+  return !tools.includes("edit") && !tools.includes("write");
+};
 
 export function setupSandbox(
   pi: ExtensionAPI,
@@ -40,23 +53,50 @@ export function setupSandbox(
   }
 
   let activeCwd = process.cwd();
+  let readOnly = options.readOnly ?? false;
   const confirmationQueue = options.confirmationQueue ?? new ConfirmationQueue();
   const getEffectiveRules = options.getEffectiveFilesystemRules
     ? (baseRules: readonly FilesystemRule[]) => options.getEffectiveFilesystemRules!(activeCwd, baseRules)
     : undefined;
+
+  const shared = options.sharedController ?? (options.child ? activeParentController : undefined);
+  if (options.child && shared !== undefined) {
+    const childSession = shared.forChildSession({
+      sessionTempDir: options.sessionTempDir,
+      getEffectiveFilesystemRules: getEffectiveRules,
+      get readOnly() {
+        return readOnly;
+      },
+      get cwd() {
+        return activeCwd;
+      },
+    });
+    pi.on("session_start", (_event, ctx) => {
+      activeCwd = ctx.cwd;
+      readOnly = isReadOnlySession(pi, options);
+      pi.registerTool(createSandboxBashTool(ctx.cwd, childSession.operations));
+    });
+    pi.on("user_bash", () => ({ operations: childSession.operations }));
+    return { status: () => childSession.status() };
+  }
 
   const createController = options.createController ?? (() => new SandboxController(
     undefined,
     undefined,
     confirmationQueue,
     getEffectiveRules,
+    { sessionTempDir: options.sessionTempDir, readOnly: options.readOnly },
   ));
   const controller = createController();
+  if (!options.child) activeParentController = controller;
+
   pi.on("session_start", async (_event, ctx) => {
     activeCwd = ctx.cwd;
+    readOnly = isReadOnlySession(pi, options);
     await controller.start(ctx);
   });
   pi.on("session_shutdown", async () => {
+    if (activeParentController === controller) activeParentController = undefined;
     await controller.shutdown();
   });
 

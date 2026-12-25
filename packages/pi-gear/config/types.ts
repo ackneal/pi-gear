@@ -1,4 +1,5 @@
 export type FilesystemAccess = "deny" | "read-only" | "read-write";
+export type ExternalAccessMode = "ask" | "deny";
 export type NetworkAccess = "allow" | "deny";
 
 export interface FilesystemRule {
@@ -6,6 +7,8 @@ export interface FilesystemRule {
   readonly access: FilesystemAccess;
   /** When true, the rule's access also applies to the symlink-resolved target of a matching path. */
   readonly follow?: boolean;
+  /** Distinguishes interactive approval grants from explicit policy restrictions. */
+  readonly source?: "policy" | "approval";
 }
 
 export interface NetworkRule {
@@ -16,6 +19,8 @@ export interface NetworkRule {
 export interface AccessPolicy {
   readonly filesystem: {
     readonly rules: readonly FilesystemRule[];
+    readonly externalRead?: ExternalAccessMode;
+    readonly externalWrite?: ExternalAccessMode;
   };
   readonly sandbox: {
     readonly enabled: boolean;

@@ -154,7 +154,7 @@ test("project approval options allow session-wide and persistent project access"
     const resultWrite = await access.request(fileA, "write", "write", ctx);
     assert.equal(resultWrite.decision, "allow");
     assert.equal(selections.length, 2); // Prompted for write access
-    assert.deepEqual(persisted, [{ path: `${outsideProject}/**`, access: "read-write" }]);
+    assert.deepEqual(persisted, [{ path: `${outsideProject}/**`, access: "read-write", source: "approval" }]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -207,7 +207,7 @@ test("file choices distinguish session approval vs persistent approval and upgra
     const resOnceWrite = await access.request(fileOnce, "write", "write", ctx);
     assert.equal(resOnceWrite.decision, "allow");
     assert.equal(promptCount, 2);
-    assert.deepEqual(persisted, [{ path: fileOnce, access: "read-write" }]);
+    assert.deepEqual(persisted, [{ path: fileOnce, access: "read-write", source: "approval" }]);
 
     // Writing to fileOnce again does not prompt
     const resOnceWrite2 = await access.request(fileOnce, "write", "write", ctx);
@@ -486,7 +486,7 @@ test("approving a project from an escaping symlink does not approve its target",
 
       assert.equal((await access.request(linked, "read", "read", ctx)).decision, "ask");
       assert.equal((await access.authorize(external, "read")).decision, "ask");
-      assert.deepEqual(persisted, permanent ? [{ path: `${project}/**`, access: "read-only" }] : []);
+      assert.deepEqual(persisted, permanent ? [{ path: `${project}/**`, access: "read-only", source: "approval" }] : []);
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }

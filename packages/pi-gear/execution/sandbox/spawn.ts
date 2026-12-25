@@ -83,6 +83,9 @@ export function createSandboxedBashOperations(
       if (options.signal?.aborted) {
         throw new Error("Command cancelled");
       }
+      if (!callbacks.isAvailable()) {
+        throw executionDidNotRun(callbacks, command, `Sandbox unavailable: ${callbacks.unavailableReason()}`);
+      }
 
       return await new Promise<{ exitCode: number | null }>((resolve, reject) => {
         let settled = false;

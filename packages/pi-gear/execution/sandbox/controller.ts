@@ -15,6 +15,7 @@ export interface SandboxManagerLike {
   initialize(
     config: SandboxRuntimeConfig,
     ask: (request: NetworkHostPattern) => Promise<boolean>,
+    enableLogMonitor?: boolean,
   ): Promise<void>;
   reset(): Promise<void>;
 }
@@ -39,11 +40,16 @@ export interface SandboxStatus {
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-export interface SandboxControllerOptions {
-  readonly manager?: SandboxManagerLike;
-  readonly loadConfig?: typeof loadExtensionConfig;
-  readonly confirmationQueue?: ConfirmationQueue;
+export interface ChildSandboxSessionOptions {
+  readonly cwd?: string;
+  readonly sessionTempDir?: string;
+  readonly readOnly?: boolean;
   readonly getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
+}
+
+export interface ChildSandboxSession {
+  readonly operations: BashOperations;
+  status(): SandboxStatus;
 }
 
 interface EffectiveConfigCache {
@@ -57,17 +63,22 @@ export class SandboxController {
   private readonly loadConfig: typeof loadExtensionConfig;
   private readonly confirmationQueue: ConfirmationQueue;
   private readonly getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
+  private readonly sessionTempDir?: string;
+  private readonly readOnly: boolean;
 
   constructor(
     manager: SandboxManagerLike = SandboxManager,
     loadConfig: typeof loadExtensionConfig = loadExtensionConfig,
     confirmationQueue: ConfirmationQueue = new ConfirmationQueue(),
     getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined,
+    options: { readonly sessionTempDir?: string; readonly readOnly?: boolean } = {},
   ) {
     this.manager = manager;
     this.loadConfig = loadConfig;
     this.confirmationQueue = confirmationQueue;
     this.getEffectiveFilesystemRules = getEffectiveFilesystemRules;
+    this.sessionTempDir = options.sessionTempDir;
+    this.readOnly = options.readOnly ?? false;
   }
 
   private state: SandboxState = { kind: "starting" };
@@ -86,6 +97,21 @@ export class SandboxController {
     onExecutionPrevented: (command, reason) => this.approvals?.notifyExecutionPrevented(command, reason),
     customConfigFor: () => this.sessionConfig(),
   });
+
+  forChildSession(options: ChildSandboxSessionOptions = {}): ChildSandboxSession {
+    return {
+      operations: createSandboxedBashOperations({
+        isAvailable: () => this.state.kind === "ready",
+        unavailableReason: () => this.state.kind === "unavailable" ? this.state.reason : this.state.kind,
+        onCleanupFailure: () => {
+          this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
+        },
+        onExecutionPrevented: (command, reason) => this.approvals?.notifyExecutionPrevented(command, reason),
+        customConfigFor: () => this.sessionConfig(options),
+      }),
+      status: () => this.status(),
+    };
+  }
 
   start(ctx: ExtensionContext): Promise<void> {
     return this.enqueue(() => this.startCurrent(ctx));
@@ -117,8 +143,12 @@ export class SandboxController {
       let currentPolicy: AccessPolicy = extensionConfig;
       const dependencies = await this.manager.checkDependenciesAsync();
       if (dependencies.errors.length > 0) throw new Error(dependencies.errors.join("; "));
-      this.tempDirPath = tempDir.path;
-      const config = await createEffectiveSandboxConfig(workspace.canonicalRoot, currentPolicy, { tempDir: tempDir.path });
+      const effectiveTempDir = this.sessionTempDir ?? tempDir.path;
+      this.tempDirPath = effectiveTempDir;
+      const config = await createEffectiveSandboxConfig(workspace.canonicalRoot, currentPolicy, {
+        tempDir: effectiveTempDir,
+        readOnly: this.readOnly,
+      });
 
       const currentApprovals = new SessionApprovals({
         hasUI: ctx.hasUI,
@@ -162,7 +192,7 @@ export class SandboxController {
         if (decision === "deny") return false;
         if (decision === "allow") return true;
         return currentApprovals.requestNetwork(request);
-      });
+      }, true);
       if (this.generation !== generation || this.approvals !== approvals) { await this.manager.reset(); return; }
       this.state = { kind: "ready", workspace, config };
     } catch (error) {
@@ -223,27 +253,38 @@ export class SandboxController {
     return current;
   }
 
-  private async sessionConfig(): Promise<SandboxRuntimeConfig> {
+  private async sessionConfig(overrides?: ChildSandboxSessionOptions): Promise<SandboxRuntimeConfig> {
     if (this.state.kind !== "ready" || this.approvals === undefined) {
       const reason = this.state.kind === "unavailable" ? this.state.reason : this.state.kind;
       throw new Error(`Sandbox unavailable: ${reason}`);
     }
 
-    if (!this.getEffectiveFilesystemRules) {
+    const rulesProvider = overrides?.getEffectiveFilesystemRules ?? this.getEffectiveFilesystemRules;
+    const targetCwd = overrides?.cwd ?? this.state.workspace.canonicalRoot;
+    const targetTempDir = overrides?.sessionTempDir ?? this.tempDirPath;
+    const targetReadOnly = overrides?.readOnly ?? this.readOnly;
+
+    if (!rulesProvider && overrides === undefined) {
       return this.state.config;
     }
 
     const currentConfig = await this.loadConfig();
-    const effectiveRules = this.getEffectiveFilesystemRules(currentConfig.filesystem.rules);
-    const sessionRulesSignature = effectiveRules.map((r) => `${r.path}:${r.access}:${r.follow ?? false}`).join(";");
+    const effectiveRules = rulesProvider ? rulesProvider(currentConfig.filesystem.rules) : currentConfig.filesystem.rules;
+    const sessionRulesSignature = `${targetCwd}|${targetTempDir ?? ""}|${targetReadOnly}|` +
+      effectiveRules.map((r) => `${r.path}:${r.access}:${r.follow ?? false}`).join(";");
 
     if (
+      overrides === undefined &&
       this.effectiveCache !== undefined &&
       this.effectiveCache.configVersion === currentConfig &&
       this.effectiveCache.sessionRulesSignature === sessionRulesSignature
     ) {
       return this.effectiveCache.effectiveSandboxConfig;
     }
+
+    const workspace = overrides?.cwd !== undefined
+      ? (await canonicalizeWorkspace(targetCwd)).canonicalRoot
+      : this.state.workspace.canonicalRoot;
 
     const dynamicPolicy: AccessPolicy = {
       ...currentConfig,
@@ -254,9 +295,9 @@ export class SandboxController {
     };
 
     const effectiveSandboxConfig = await createEffectiveSandboxConfig(
-      this.state.workspace.canonicalRoot,
+      workspace,
       dynamicPolicy,
-      { tempDir: this.tempDirPath },
+      { tempDir: targetTempDir, readOnly: targetReadOnly },
     );
 
     const mergedConfig: SandboxRuntimeConfig = {
@@ -264,11 +305,13 @@ export class SandboxController {
       network: this.state.config.network,
     };
 
-    this.effectiveCache = {
-      configVersion: currentConfig,
-      sessionRulesSignature,
-      effectiveSandboxConfig: mergedConfig,
-    };
+    if (overrides === undefined) {
+      this.effectiveCache = {
+        configVersion: currentConfig,
+        sessionRulesSignature,
+        effectiveSandboxConfig: mergedConfig,
+      };
+    }
 
     return mergedConfig;
   }

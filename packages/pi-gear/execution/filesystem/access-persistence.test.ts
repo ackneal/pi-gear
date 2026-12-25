@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -72,8 +72,8 @@ for (const operation of ["read", "write"] as const) {
 
         await t.test("persisted rule is confined to the chosen spelling and scope", () => {
           assert.deepEqual(persisted, [scope === "symlink"
-            ? { path: pattern, access, follow: true }
-            : { path: pattern, access }]);
+            ? { path: canonical, access, source: "approval" }
+            : { path: pattern, access, source: "approval" }]);
         });
 
         await t.test("fresh session authorizes the approved target", async () => {
@@ -86,7 +86,16 @@ for (const operation of ["read", "write"] as const) {
         await t.test("approval does not escape to unrelated external targets", async () => {
           assert.equal((await fresh.authorize(unrelated, operation)).decision, "ask");
           assert.equal((await fresh.authorize(otherCanonical, operation)).decision, "ask");
-          assert.equal((await fresh.authorize(canonical, operation)).decision, "ask", "no canonical rule is persisted");
+          if (scope === "symlink") {
+            assert.equal((await fresh.authorize(canonical, operation)).decision, "allow");
+            await unlink(alias);
+            await symlink(otherCanonical, alias);
+            assert.equal((await fresh.authorize(alias, operation)).decision, "ask", "retargeted symlink requires new authorization");
+            await unlink(alias);
+            await symlink(canonical, alias);
+          } else {
+            assert.equal((await fresh.authorize(canonical, operation)).decision, "ask", "no canonical rule is persisted");
+          }
           if (scope === "project") {
             assert.equal((await fresh.authorize(alias, operation)).decision, "ask", "project wildcard does not follow escaping links");
           }
@@ -107,10 +116,13 @@ for (const operation of ["read", "write"] as const) {
           const sandbox = await createEffectiveSandboxConfig(workspace, policy(fresh.getEffectiveRules(persisted)));
           const writes = sandbox.filesystem.allowWrite ?? [];
           const deniedWrites = sandbox.filesystem.denyWrite ?? [];
-          assert.equal(writes.includes(pattern), operation === "write");
-          assert.equal(deniedWrites.includes(pattern), operation === "read");
-          assert.equal(writes.includes(canonical), scope === "symlink" && operation === "write");
-          assert.equal(deniedWrites.includes(canonical), scope === "symlink" && operation === "read");
+          const expectedPath = scope === "symlink" ? canonical : pattern;
+          assert.equal(writes.includes(expectedPath), operation === "write");
+          assert.equal(deniedWrites.includes(expectedPath), operation === "read");
+          if (scope === "symlink") {
+            assert.equal(writes.includes(pattern), false);
+            assert.equal(deniedWrites.includes(pattern), false);
+          }
           assert.equal(writes.includes(otherCanonical), false);
           assert.equal(deniedWrites.includes(otherCanonical), false);
         });
@@ -120,3 +132,79 @@ for (const operation of ["read", "write"] as const) {
     });
   }
 }
+
+test("failed persistence leaves session and durable state unchanged without false approval", async () => {
+  const temporary = await mkdtemp(join(tmpdir(), "pi-gear-persist-fail-"));
+  try {
+    const root = await realpath(temporary);
+    const workspace = join(root, "workspace");
+    const target = join(root, "external.txt");
+    await mkdir(workspace);
+    await writeFile(target, "external");
+
+    const notifications: Array<{ message: string; level: string }> = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        select: async () => "Always allow",
+        notify: (message: string, level: string) => { notifications.push({ message, level }); },
+      },
+    } as unknown as ExtensionContext;
+
+    const access = new FilesystemAccess(workspace, {
+      loadConfig: async () => policy([]),
+      tempSource: async () => join(root, "trusted-temp"),
+      persistRule: async () => { throw new Error("disk full"); },
+    });
+
+    const result = await access.request(target, "read", "read", ctx);
+    assert.equal(result.decision, "ask");
+    assert.deepEqual(access.sessionApprovals, []);
+    assert.equal((await access.authorize(target, "read")).decision, "ask");
+    assert.ok(notifications.some((n) => n.level === "warning" && n.message.includes("disk full")));
+    assert.ok(!notifications.some((n) => n.message.includes("permanently approved")));
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test("retargeting symlink while prompt is pending rejects grant", async () => {
+  const temporary = await mkdtemp(join(tmpdir(), "pi-gear-retarget-pending-"));
+  try {
+    const root = await realpath(temporary);
+    const workspace = join(root, "workspace");
+    const targetA = join(root, "target-a.txt");
+    const targetB = join(root, "target-b.txt");
+    const alias = join(root, "alias.txt");
+    await mkdir(workspace);
+    await writeFile(targetA, "a");
+    await writeFile(targetB, "b");
+    await symlink(targetA, alias);
+
+    const persisted: FilesystemRule[] = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        select: async () => {
+          await unlink(alias);
+          await symlink(targetB, alias);
+          return "Always allow";
+        },
+        notify: () => undefined,
+      },
+    } as unknown as ExtensionContext;
+
+    const access = new FilesystemAccess(workspace, {
+      loadConfig: async () => policy(persisted),
+      tempSource: async () => join(root, "trusted-temp"),
+      persistRule: async (rule) => { persisted.push(rule); },
+    });
+
+    const result = await access.request(alias, "read", "read", ctx);
+    assert.equal(result.decision, "ask");
+    assert.deepEqual(persisted, []);
+    assert.deepEqual(access.sessionApprovals, []);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+});

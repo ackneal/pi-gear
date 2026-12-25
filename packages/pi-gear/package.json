@@ -30,7 +30,7 @@
   },
   "dependencies": {
     "pi-rostrix": "0.1.0",
-    "@anthropic-ai/sandbox-runtime": "0.0.71",
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
     "@ff-labs/fff-bun": "0.10.5"
   },
   "peerDependencies": {

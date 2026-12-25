@@ -18,7 +18,7 @@ const loadFrom = async (agentDir: string): Promise<ExtensionConfig> => {
   return JSON.parse(stdout) as ExtensionConfig;
 };
 
-test("runtime filesystem defaults include explicit temp roots and read-only Pi skills", async () => {
+test("runtime filesystem defaults include read-only Pi skills without broad /tmp grants", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-agent-dir-"));
 
   try {
@@ -28,8 +28,6 @@ test("runtime filesystem defaults include explicit temp roots and read-only Pi s
     assert.deepEqual(
       config.filesystem.rules.filter((rule) => defaultPaths.has(rule.path)),
       [
-        { path: "/tmp", access: "read-write" },
-        { path: "/private/tmp", access: "read-write" },
         { path: join(agentDir, "skills"), access: "read-only", follow: true },
       ],
     );
@@ -131,6 +129,27 @@ test("appendAllowedFilesystemRule rejects invalid rule without modifying file on
 
     const onDisk = JSON.parse(await readFile(configPath, "utf8"));
     assert.deepEqual(onDisk, { version: 1, filesystem: { rules: [] } });
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("appendAllowedFilesystemRule refuses to overwrite an existing explicit deny rule", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-agent-dir-"));
+
+  try {
+    const configPath = join(agentDir, "gear", "config.json");
+    await mkdir(dirname(configPath), { recursive: true });
+    const initial = { version: 1, filesystem: { rules: [{ path: "/secret/file.txt", access: "deny" }] } };
+    await writeFile(configPath, JSON.stringify(initial), "utf8");
+
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: "/secret/file.txt", access: "read-write" }),
+      /explicit deny/,
+    );
+
+    const onDisk = JSON.parse(await readFile(configPath, "utf8"));
+    assert.deepEqual(onDisk, initial);
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }

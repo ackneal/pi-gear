@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,7 +59,7 @@ const runSandboxed = async (command: string, cwd: string, config: SandboxRuntime
   });
 };
 
-test("extension sandbox permits ordinary workspace work and broad host reads", {
+test("extension sandbox permits ordinary workspace work and denies unapproved outside reads and writes", {
   concurrency: false,
   skip: process.platform !== "darwin",
 }, async () => {
@@ -67,7 +67,7 @@ test("extension sandbox permits ordinary workspace work and broad host reads", {
   assert.equal(SandboxManager.isSupportedPlatform(), true);
   const dependencies = await SandboxManager.checkDependenciesAsync();
   assert.deepEqual(dependencies.errors, []);
-  const root = await mkdtemp(join(tmpdir(), "pi-gear-sandbox-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-sandbox-")));
   const workspace = join(root, "workspace");
   const outsideFile = join(root, "outside.txt");
   const ordinaryFile = join(workspace, "ordinary.txt");
@@ -78,12 +78,14 @@ test("extension sandbox permits ordinary workspace work and broad host reads", {
     const config = runtime.config.parseExtensionConfig(JSON.parse(await readFile(new URL("../../config.json", import.meta.url), "utf8")) as unknown);
     const sandbox = await runtime.sandbox.createEffectiveSandboxConfig(workspace, config);
     if (SandboxManager.isSandboxingEnabled()) await SandboxManager.reset();
-    await SandboxManager.initialize(sandbox, async () => false);
+    await SandboxManager.initialize(sandbox, async () => false, true);
     const secretFile = join(workspace, ".env");
     await writeFile(secretFile, "secret");
-    const result = await runSandboxed(`[[ $(< '${ordinaryFile}') == ordinary ]] && printf changed > '${ordinaryFile}' && [[ $(< '${outsideFile}') == outside ]]`, workspace, sandbox);
+    const result = await runSandboxed(`[[ $(< '${ordinaryFile}') == ordinary ]] && printf changed > '${ordinaryFile}'`, workspace, sandbox);
     assert.equal(result.exitCode, 0, result.output);
     assert.equal(await readFile(ordinaryFile, "utf8"), "changed");
+    const outsideRead = await runSandboxed(`cat '${outsideFile}'`, workspace, sandbox);
+    assert.notEqual(outsideRead.exitCode, 0, outsideRead.output);
     const outsideWrite = await runSandboxed(`printf escaped > '${outsideFile}'`, workspace, sandbox);
     assert.notEqual(outsideWrite.exitCode, 0, outsideWrite.output);
     assert.equal(await readFile(outsideFile, "utf8"), "outside");

@@ -79,12 +79,18 @@ interface RootAuthorization {
   readonly approvedAsk: boolean;
 }
 
-async function authorizeRoot(access: FilesystemAccess, root: string, label: string, ctx: ExtensionContext): Promise<RootAuthorization> {
+async function authorizeRoot(
+  access: FilesystemAccess,
+  root: string,
+  label: string,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+): Promise<RootAuthorization> {
   const initial = await access.authorize(root, "read");
   if (initial.decision === "deny") throw new Error("Access is not permitted.");
   if (initial.decision === "allow") return { authorization: initial, approvedAsk: false };
 
-  const authorization = await access.request(root, "read", label, ctx);
+  const authorization = await access.request(root, "read", label, ctx, signal);
   if (authorization.decision === "deny") throw new Error("Access is not permitted.");
   if (authorization.decision === "ask") throw new Error("Outside-workspace access was denied.");
   return { authorization, approvedAsk: true };
@@ -131,6 +137,7 @@ async function executeFind(
   rawPath: string | undefined,
   limit: number,
   runExternal: (root: string) => ReturnType<ReturnType<typeof createFindToolDefinition>["execute"]>,
+  signal?: AbortSignal,
 ) {
   const requestedRoot = resolve(search.root, rawPath ?? ".");
   if (isPathWithin(search.root, requestedRoot)) {
@@ -138,7 +145,7 @@ async function executeFind(
     return workspaceFind(search, requestedRoot, pattern, limit);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "find", ctx);
+  const root = await authorizeRoot(access, requestedRoot, "find", ctx, signal);
   return runExternal(root.authorization.path);
 }
 
@@ -300,7 +307,7 @@ async function executeGrep(search: WorkspaceSearch, access: FilesystemAccess, ct
       : nativeGrepOutput(requestedRoot, access, input, signal);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "grep", ctx);
+  const root = await authorizeRoot(access, requestedRoot, "grep", ctx, signal);
   await pathInfo(root.authorization.path);
   return nativeGrepOutput(root.authorization.path, approvedRootAccess(access, root), input, signal);
 }
@@ -325,6 +332,7 @@ export function registerWorkspaceTools(pi: ExtensionAPI, search: WorkspaceSearch
           path: root,
           ...(limit === undefined ? {} : { limit }),
         }, signal, onUpdate, ctx),
+        signal,
       ),
   });
 

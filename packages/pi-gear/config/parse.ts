@@ -2,6 +2,7 @@ import { validFilesystemSelector } from "./selectors.ts";
 import type {
   AccessPolicy,
   ExtensionConfig,
+  ExternalAccessMode,
   FilesystemAccess,
   FilesystemRule,
   LspConfig,
@@ -13,6 +14,7 @@ import type {
 export type {
   AccessPolicy,
   ExtensionConfig,
+  ExternalAccessMode,
   FilesystemAccess,
   FilesystemRule,
   LspConfig,
@@ -92,7 +94,7 @@ const string = (value: unknown, name: string): string => {
 
 const filesystemRule = (value: unknown, index: number): FilesystemRule => {
   const rule = object(value, `filesystem.rules[${index}]`);
-  exactKeys(rule, `filesystem.rules[${index}]`, ["path", "access"], ["follow"]);
+  exactKeys(rule, `filesystem.rules[${index}]`, ["path", "access"], ["follow", "source"]);
   const access = string(rule.access, `filesystem.rules[${index}].access`);
   if (access !== "deny" && access !== "read-only" && access !== "read-write") {
     throw new Error(`filesystem.rules[${index}].access is invalid`);
@@ -104,10 +106,14 @@ const filesystemRule = (value: unknown, index: number): FilesystemRule => {
   if (rule.follow !== undefined && typeof rule.follow !== "boolean") {
     throw new Error(`filesystem.rules[${index}].follow must be a boolean`);
   }
+  if (rule.source !== undefined && rule.source !== "policy" && rule.source !== "approval") {
+    throw new Error(`filesystem.rules[${index}].source is invalid`);
+  }
   return Object.freeze({
     path,
     access,
     ...(rule.follow === undefined ? {} : { follow: rule.follow }),
+    ...(rule.source === undefined ? {} : { source: rule.source }),
   });
 };
 
@@ -299,16 +305,28 @@ const firecrawlConfig = (value: unknown): NonNullable<ExtensionConfig["firecrawl
   throw new Error(`${label}.source is invalid`);
 };
 
+const externalAccessMode = (value: unknown, name: string): ExternalAccessMode | undefined => {
+  if (value === undefined) return undefined;
+  if (value !== "ask" && value !== "deny") {
+    throw new Error(`${name} must be "ask" or "deny"`);
+  }
+  return value;
+};
+
 export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
   try {
     const root = object(value, "config");
     exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "firecrawl"]);
     const filesystem = object(root.filesystem, "filesystem");
-    exactKeys(filesystem, "filesystem", ["rules"]);
+    exactKeys(filesystem, "filesystem", ["rules"], ["externalRead", "externalWrite"]);
+    const externalRead = externalAccessMode(filesystem.externalRead, "filesystem.externalRead");
+    const externalWrite = externalAccessMode(filesystem.externalWrite, "filesystem.externalWrite");
 
     const policy: AccessPolicy = {
       filesystem: {
         rules: filesystemRules(filesystem.rules),
+        ...(externalRead === undefined ? {} : { externalRead }),
+        ...(externalWrite === undefined ? {} : { externalWrite }),
       },
       sandbox: sandboxConfig(root.sandbox),
     };

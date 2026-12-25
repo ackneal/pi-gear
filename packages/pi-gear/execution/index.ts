@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ExtensionConfig } from "../config/index.ts";
 import { setupFilesystemGuard, type FilesystemAccessService } from "./filesystem/guard.ts";
@@ -17,8 +20,17 @@ export interface ExecutionOptions {
 
 export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, options: ExecutionOptions = {}): ExecutionServices {
   const confirmationQueue = new ConfirmationQueue();
-  const filesystem = setupFilesystemGuard(pi, { confirmationQueue });
+  let sessionTempDir: string | undefined;
+  try {
+    sessionTempDir = mkdtempSync(join(tmpdir(), "pi-gear-scratch-"));
+  } catch {
+    sessionTempDir = undefined;
+  }
+
+  const filesystem = setupFilesystemGuard(pi, { confirmationQueue, sessionTempDir });
   const sandbox = setupSandbox(pi, config, {
+    child: options.child,
+    sessionTempDir,
     confirmationQueue,
     getEffectiveFilesystemRules: (cwd, baseRules) => filesystem.getEffectiveRules(cwd, baseRules),
   });
@@ -26,6 +38,16 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
     setupRequestCommand(pi, { confirmationQueue });
   }
   setupFileToolUi(pi);
+
+  pi.on("session_shutdown", () => {
+    if (sessionTempDir !== undefined) {
+      try {
+        rmSync(sessionTempDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of owned session scratch directory.
+      }
+    }
+  });
 
   return { sandbox, filesystem };
 }

@@ -7,8 +7,6 @@ import { parseExtensionConfig } from "./parse.ts";
 import type { ExtensionConfig, FilesystemRule } from "./types.ts";
 
 const runtimeFilesystemDefaults: readonly FilesystemRule[] = Object.freeze([
-  Object.freeze({ path: "/tmp", access: "read-write" }),
-  Object.freeze({ path: "/private/tmp", access: "read-write" }),
   Object.freeze({ path: join(getAgentDir(), "skills"), access: "read-only", follow: true }),
 ]);
 
@@ -122,6 +120,12 @@ export const appendAllowedFilesystemRule = async (
     const existing = existingRules.find((r) =>
       r?.path !== undefined && normalizeFilesystemRulePath(r.path, options.home) === normalizedPath
     );
+    if (existing?.access === "deny") {
+      throw new Error(`Cannot override explicit deny rule for ${normalizedPath}`);
+    }
+    if (existing?.access === "read-only" && (existing as { source?: string }).source !== "approval" && rule.source === "approval" && rule.access === "read-write") {
+      throw new Error(`Cannot override explicit read-only restriction for ${normalizedPath}`);
+    }
     const access = existing?.access === "read-write" || rule.access === "read-write"
       ? "read-write"
       : rule.access;
