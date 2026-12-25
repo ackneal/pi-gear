@@ -789,7 +789,7 @@ export function setupFileToolUi(pi: ExtensionAPI): void {
 
   pi.registerToolRenderer?.((name, next) => {
     const existing = next();
-    if (existing && OWNED_RENDERERS.has(existing)) {
+    if (existing && (OWNED_RENDERERS.has(existing) || existing.renderCall || existing.renderResult)) {
       return existing;
     }
     if (name.startsWith("mcp__")) {

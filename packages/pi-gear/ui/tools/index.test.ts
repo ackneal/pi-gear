@@ -315,14 +315,31 @@ test("setupFileToolUi registers presentation-only resolver for MCP and native ba
   const ownedRead = registeredTools.get("read");
   assert.strictEqual(resolver!("read", () => ownedRead), ownedRead);
 
-  // Unregistered/disconnected mcp__* gets a compact MCP renderer
+  // Third-party mcp__* with custom renderCall or renderResult is preserved without overriding
+  const thirdPartyMcpCall = { name: "mcp__custom__image", renderCall: () => new PiTui.Text("custom", 0, 0) };
+  assert.strictEqual(resolver!("mcp__custom__image", () => thirdPartyMcpCall), thirdPartyMcpCall);
+  const thirdPartyMcpResult = { name: "mcp__custom__card", renderResult: () => new PiTui.Text("card", 0, 0) };
+  assert.strictEqual(resolver!("mcp__custom__card", () => thirdPartyMcpResult), thirdPartyMcpResult);
+
+  // Plain mcp__* (undefined or bare definition without renderCall/renderResult) gets compact MCP renderer
   const mcpRenderer = resolver!("mcp__github__get_issue", () => undefined);
   assert.ok(mcpRenderer?.renderResult);
   const mcpRendered = renderedText(mcpRenderer.renderResult({ content: [{ type: "text", text: "Issue body" }], details: {} }, { expanded: false, isPartial: false }, theme, context({ owner: "a", repo: "b" })));
   assert.match(mcpRendered, /^✓ github\/get_issue/);
 
-  // Native bash (when sandbox is disabled) gets presentation-only wrapper
-  const nativeBash = resolver!("bash", () => undefined);
+  const bareMcpDef = { name: "mcp__github__list_issues", description: "List issues" };
+  const bareMcpRenderer = resolver!("mcp__github__list_issues", () => bareMcpDef);
+  assert.notStrictEqual(bareMcpRenderer, bareMcpDef);
+  assert.ok(bareMcpRenderer?.renderResult);
+
+  // Third-party bash renderer (or Pi built-in bash with renderCall/renderResult) is preserved
+  const thirdPartyBash = { name: "bash", renderCall: () => new PiTui.Text("ext-bash", 0, 0) };
+  assert.strictEqual(resolver!("bash", () => thirdPartyBash), thirdPartyBash);
+  const thirdPartyBashResult = { name: "bash", renderResult: () => new PiTui.Text("ext-bash-res", 0, 0) };
+  assert.strictEqual(resolver!("bash", () => thirdPartyBashResult), thirdPartyBashResult);
+
+  // Bare bash without renderCall/renderResult still receives pi-gear presentation wrapper
+  const nativeBash = resolver!("bash", () => ({ name: "bash" }));
   assert.ok(nativeBash?.renderResult);
   const bashRendered = renderedText(nativeBash.renderResult({ content: [], details: { exitCode: 0 } }, { expanded: false, isPartial: false }, theme, { ...context({ command: "true" }), durationMs: 1200 }));
   assert.match(bashRendered, /^✓ Bash true\s+1\.2s$/);

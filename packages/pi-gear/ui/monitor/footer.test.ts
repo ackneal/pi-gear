@@ -226,7 +226,7 @@ test("monitor footer renders active team status and toggles on mouse click insid
     alt: false,
     ctrl: false,
   });
-  assert.deepEqual(hit, { handled: true });
+  assert.deepEqual(hit, { handled: true, render: true });
   assert.equal(toggles, 1);
 
   const lines2 = component.render(160);

@@ -98,7 +98,7 @@ test("renderTeamActivityTree renders 3 parallel members, bounded preview, auto-c
   assert.match(text, /Tokens 10k \(observed turns\)/);
   assert.ok(first.lines.every((l) => visibleWidth(l) <= 80));
 
-  // Click settled branch (row 1) -> expands ONLY researcher-auth and returns { handled: true }
+  // Click settled branch (row 1) -> expands ONLY researcher-auth and returns { handled: true, render: true }
   let toggled = 0;
   const res = handleTreeMouseEvent(
     { type: "click", button: "left", x: 5, y: first.hitMap[0]!.startRow, screenX: 5, screenY: first.hitMap[0]!.startRow, width: 80, height: 24, shift: false, alt: false, ctrl: false },
@@ -108,7 +108,7 @@ test("renderTeamActivityTree renders 3 parallel members, bounded preview, auto-c
     store,
     () => { toggled++; },
   );
-  assert.deepEqual(res, { handled: true });
+  assert.deepEqual(res, { handled: true, render: true });
   assert.equal(toggled, 1);
 
   const afterClick = renderTeamActivityTree({

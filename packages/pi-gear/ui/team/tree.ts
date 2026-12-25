@@ -345,5 +345,5 @@ export function handleTreeMouseEvent(
   const currentExpanded = isBranchExpanded(branch, globalExpanded, expansionStore);
   expansionStore.toggle(hit.branchKey, currentExpanded);
   onToggle();
-  return { handled: true };
+  return { handled: true, render: true };
 }

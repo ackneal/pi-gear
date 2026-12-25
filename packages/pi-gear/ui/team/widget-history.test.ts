@@ -79,7 +79,7 @@ test("TeamActivityWidget bounds height, handles mouse clicks, and cleans up on d
     alt: false,
     ctrl: false,
   });
-  assert.deepEqual(handled, { handled: true });
+  assert.deepEqual(handled, { handled: true, render: true });
   assert.equal(renderRequests, 1);
 
   widget.dispose();

@@ -569,3 +569,61 @@ test("MemberTurnTracker preserves pre-truncation display metadata on tool_execut
   assert.equal(writeActivity.display?.target, "src/generated.ts");
   assert.equal(writeActivity.display?.summary, "600 lines");
 });
+
+test("historical renderMemberTurnMessage without onToggle requests render on click and toggles activities", () => {
+  const historicalTurn: MemberTurnSnapshot = {
+    turnId: "hist-click-no-callback",
+    member: "reviewer-1",
+    role: "reviewer",
+    task: "Review PR #41",
+    run: {
+      status: "success",
+      startedAt: 1_000,
+      finishedAt: 3_000,
+      activities: [
+        { kind: "tool", id: "t1", name: "read", args: { path: "packages/pi-gear/ui/tools/index.ts" }, status: "success", startedAt: 1_100, finishedAt: 1_200 },
+      ],
+      result: "LGTM after P2 fixes",
+    },
+  };
+  const lookup = {
+    getTurn: () => undefined,
+    getHistoricalTurn: (turnId: string) => (turnId === historicalTurn.turnId ? historicalTurn : undefined),
+  };
+
+  // No onToggle callback passed (matches registerEntryRenderer / registerMessageRenderer)
+  const comp = renderMemberTurnMessage(
+    { details: historicalTurn },
+    { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" },
+    plainTheme,
+    lookup,
+  );
+  assert.ok(comp);
+
+  const collapsedText = comp.render(120).join("\n");
+  assert.match(collapsedText, /✓ reviewer-1 · Review PR #41/);
+  assert.doesNotMatch(collapsedText, /Read packages\/pi-gear\/ui\/tools\/index\.ts/);
+
+  const clickEvent = {
+    type: "click" as const,
+    button: "left" as const,
+    x: 4,
+    y: 0,
+    screenX: 4,
+    screenY: 0,
+    width: 120,
+    height: 10,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  };
+  const expandResult = comp.handleMouse?.(clickEvent);
+  assert.deepEqual(expandResult, { handled: true, render: true });
+
+  const expandedText = comp.render(120).join("\n");
+  assert.match(expandedText, /Read packages\/pi-gear\/ui\/tools\/index\.ts/);
+
+  const collapseResult = comp.handleMouse?.(clickEvent);
+  assert.deepEqual(collapseResult, { handled: true, render: true });
+  assert.doesNotMatch(comp.render(120).join("\n"), /Read packages\/pi-gear\/ui\/tools\/index\.ts/);
+});

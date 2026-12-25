@@ -286,7 +286,7 @@ export function createMonitorFooterComponent(
       }
       if (event.x >= lastTeamHit.startCol && event.x < lastTeamHit.endCol) {
         onToggleTeam();
-        return { handled: true };
+        return { handled: true, render: true };
       }
       return undefined;
     },
