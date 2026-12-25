@@ -131,7 +131,7 @@ test("only the OS temp dir root is writable among its siblings", async () => {
 
     // Only the exact current-process temp root appears; sibling temp roots stay out.
     const canonicalParent = await realpath(parent);
-    const parentEntries = config.filesystem.allowWrite?.filter((entry) => entry.startsWith(canonicalParent)) ?? [];
+    const parentEntries = config.filesystem.allowWrite?.filter((entry) => typeof entry === "string" && entry.startsWith(canonicalParent)) ?? [];
     assert.deepEqual(parentEntries, [path]);
     assert.ok(!config.filesystem.allowWrite?.includes(sibling));
   } finally {

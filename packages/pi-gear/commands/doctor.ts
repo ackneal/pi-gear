@@ -25,18 +25,20 @@ export function formatDoctor(
   const bashState = !status.configured ? "host (sandbox disabled)" : status.enabled ? "sandboxed" : "unavailable";
   const lines = [
     `Sandbox: ${sandboxState}`,
+    "SRT: 0.0.84 (macOS Seatbelt; violation monitor enabled)",
     `Platform: ${platform}`,
     `Workspace: ${status.workspace}`,
     `Bash: ${bashState}`,
-    "Filesystem: read/edit/write guarded",
+    "Filesystem: read/edit/write application-guarded; Bash OS-isolated when sandboxed",
   ];
 
   if (!status.configured) {
     lines.push("Network: not applied; Bash runs on the host");
   } else if (status.network !== undefined) {
+    lines.push(`Network mode: ${status.network.strictAllowlist ? "strict" : "observe"} (callback logs proxied destinations; direct localhost bypasses proxy)`);
     lines.push(`Network allow: ${describeDomains(status.network.allowedDomains)}`);
     lines.push(`Network deny: ${describeDomains(status.network.deniedDomains)}`);
-    lines.push(`Network other hosts: ${status.network.strictAllowlist ? "denied" : "require approval"}`);
+    lines.push(`Network other hosts: ${status.network.strictAllowlist ? "denied" : "observed and allowed"}`);
   } else {
     lines.push("Network: unavailable");
   }

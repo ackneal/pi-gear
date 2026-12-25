@@ -5,10 +5,12 @@ import type { ExecutionServices } from "../execution/index.ts";
 import type { LspServices } from "../lsp/index.ts";
 import type { SubagentServices } from "../team/index.ts";
 import { formatDoctor } from "./doctor.ts";
+import { handleSandboxCommand } from "./sandbox.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
 
 export const COMMANDS = {
   doctor: "gear:doctor",
+  sandbox: "gear:sandbox",
   subagentModel: "gear:subagent-model",
   agents: "gear:agents",
 } as const;
@@ -22,6 +24,11 @@ export interface CommandServices {
 }
 
 export function setupCommands(pi: ExtensionAPI, services: CommandServices): void {
+  pi.registerCommand(COMMANDS.sandbox, {
+    description: "Configure pi-gear sandbox and external access modes",
+    handler: (args, ctx) => handleSandboxCommand(args, ctx, services.execution),
+  });
+
   pi.registerCommand(COMMANDS.subagentModel, {
     description: "Set the persistent model and thinking default for a subagent",
     handler: (args, ctx) => services.subagents.settings.configure(args, ctx),

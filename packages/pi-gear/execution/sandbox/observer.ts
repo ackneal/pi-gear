@@ -6,12 +6,12 @@ export type SecurityEventDecision = "allow" | "deny" | "alert" | "info";
 export interface SecurityEvent {
   readonly timestamp: string;
   readonly workspace: string;
-  readonly destination?: string;
-  readonly port?: number;
+  readonly destination?: string | undefined;
+  readonly port?: number | undefined;
   readonly decision: SecurityEventDecision;
   readonly source: SecurityEventSource;
-  readonly risk?: NetworkRisk;
-  readonly reason?: string;
+  readonly risk?: NetworkRisk | undefined;
+  readonly reason?: string | undefined;
 }
 
 const MAX_RETAINED_EVENTS = 200;

@@ -41,9 +41,9 @@ export interface SandboxStatus {
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 export interface ChildSandboxSessionOptions {
-  readonly cwd?: string;
-  readonly sessionTempDir?: string;
-  readonly readOnly?: boolean;
+  readonly cwd?: string | undefined;
+  readonly sessionTempDir?: string | undefined;
+  readonly readOnly?: boolean | undefined;
   readonly getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
 }
 
@@ -63,7 +63,7 @@ export class SandboxController {
   private readonly loadConfig: typeof loadExtensionConfig;
   private readonly confirmationQueue: ConfirmationQueue;
   private readonly getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
-  private readonly sessionTempDir?: string;
+  private readonly sessionTempDir?: string | undefined;
   private readonly readOnly: boolean;
 
   constructor(
@@ -71,7 +71,7 @@ export class SandboxController {
     loadConfig: typeof loadExtensionConfig = loadExtensionConfig,
     confirmationQueue: ConfirmationQueue = new ConfirmationQueue(),
     getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined,
-    options: { readonly sessionTempDir?: string; readonly readOnly?: boolean } = {},
+    options: { readonly sessionTempDir?: string | undefined; readonly readOnly?: boolean | undefined } = {},
   ) {
     this.manager = manager;
     this.loadConfig = loadConfig;
@@ -115,7 +115,7 @@ export class SandboxController {
         },
         onExecutionPrevented: (command, reason) => {
           this.observer.record({
-            workspace: overrides?.cwd ?? (this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable"),
+            workspace: options.cwd ?? (this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable"),
             decision: "deny",
             source: "execution",
             reason: `${reason}: ${command.slice(0, 80)}`,

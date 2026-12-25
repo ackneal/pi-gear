@@ -16,13 +16,15 @@ test("doctor reports only actionable sandbox diagnostics", () => {
   const output = formatDoctor(enabled, [], [], "darwin");
   assert.equal(output, [
     "Sandbox: enabled",
+    "SRT: 0.0.84 (macOS Seatbelt; violation monitor enabled)",
     "Platform: darwin",
     "Workspace: /workspace",
     "Bash: sandboxed",
-    "Filesystem: read/edit/write guarded",
+    "Filesystem: read/edit/write application-guarded; Bash OS-isolated when sandboxed",
+    "Network mode: observe (callback logs proxied destinations; direct localhost bypasses proxy)",
     "Network allow: github.com",
     "Network deny: (none)",
-    "Network other hosts: require approval",
+    "Network other hosts: observed and allowed",
     "",
     "Subagents:",
   ].join("\n"));
@@ -31,7 +33,7 @@ test("doctor reports only actionable sandbox diagnostics", () => {
 
 test("doctor includes the failure reason when sandbox is unavailable", () => {
   const output = formatDoctor({ configured: true, enabled: false, workspace: "unavailable", reason: "sandbox dependency missing", network: undefined }, [], [], "darwin");
-  assert.match(output, /^Sandbox: unavailable\nReason: sandbox dependency missing\nPlatform: darwin/);
+  assert.match(output, /^Sandbox: unavailable\nReason: sandbox dependency missing\nSRT: 0\.0\.84/);
 });
 
 test("sandbox exposes diagnostics without owning commands", () => {
@@ -90,7 +92,7 @@ test("disabled sandbox leaves Bash untouched, does not create a controller, and 
 
 test("doctor reports disabled sandbox separately from unavailable", () => {
   const output = formatDoctor({ configured: false, enabled: false, workspace: "host", reason: undefined, network: undefined }, [], [], "darwin");
-  assert.match(output, /^Sandbox: disabled by configuration\nPlatform: darwin/);
+  assert.match(output, /^Sandbox: disabled by configuration\nSRT: 0\.0\.84/);
   assert.match(output, /Bash: host \(sandbox disabled\)/);
   assert.match(output, /Network: not applied; Bash runs on the host/);
   assert.doesNotMatch(output, /Reason:/);

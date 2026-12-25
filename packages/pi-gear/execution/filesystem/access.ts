@@ -39,7 +39,7 @@ export interface SessionFilesystemApproval {
 }
 
 export interface FilesystemAccessOptions {
-  readonly sessionTempDir?: string;
+  readonly sessionTempDir?: string | undefined;
   readonly tempSource?: TempDirSource;
   readonly loadConfig?: () => Promise<AccessPolicy>;
   readonly confirmationQueue?: ConfirmationQueue;

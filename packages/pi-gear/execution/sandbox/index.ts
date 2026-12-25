@@ -17,13 +17,13 @@ const disabledStatus: SandboxStatus = Object.freeze({
 });
 
 export interface SandboxSetupOptions {
-  readonly child?: boolean;
-  readonly sessionTempDir?: string;
-  readonly readOnly?: boolean;
-  readonly sharedController?: SandboxController;
-  readonly confirmationQueue?: ConfirmationQueue;
-  readonly createController?: () => SandboxController;
-  readonly getEffectiveFilesystemRules?: (cwd: string, baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[];
+  readonly child?: boolean | undefined;
+  readonly sessionTempDir?: string | undefined;
+  readonly readOnly?: boolean | undefined;
+  readonly sharedController?: SandboxController | undefined;
+  readonly confirmationQueue?: ConfirmationQueue | undefined;
+  readonly createController?: (() => SandboxController) | undefined;
+  readonly getEffectiveFilesystemRules?: ((cwd: string, baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
 }
 
 let activeParentController: SandboxController | undefined;

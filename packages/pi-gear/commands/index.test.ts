@@ -46,13 +46,15 @@ test("doctor formats configured LSP server statuses", () => {
 
   assert.equal(output, [
     "Sandbox: enabled",
+    "SRT: 0.0.84 (macOS Seatbelt; violation monitor enabled)",
     "Platform: linux",
     "Workspace: /workspace",
     "Bash: sandboxed",
-    "Filesystem: read/edit/write guarded",
+    "Filesystem: read/edit/write application-guarded; Bash OS-isolated when sandboxed",
+    "Network mode: observe (callback logs proxied destinations; direct localhost bypasses proxy)",
     "Network allow: (none)",
     "Network deny: (none)",
-    "Network other hosts: require approval",
+    "Network other hosts: observed and allowed",
     "",
     "Subagents:",
     "",

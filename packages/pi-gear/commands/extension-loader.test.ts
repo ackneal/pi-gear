@@ -96,7 +96,8 @@ test("Pi's extension loader loads gear with its package aliases", async () => {
 
     assert.deepEqual(result.errors, []);
     assert.equal(result.extensions.length, 1);
-    assert.equal(result.extensions[0].tools.has("request_command"), true);
+    assert.equal(result.extensions[0].tools.has("request_command"), false);
+    assert.equal(result.extensions[0].commands.has("gear:sandbox"), true);
   } finally {
     if (previous === undefined) delete process.env.PI_GEAR_CHILD;
     else process.env.PI_GEAR_CHILD = previous;

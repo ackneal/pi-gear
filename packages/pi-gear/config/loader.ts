@@ -77,26 +77,46 @@ export const normalizeFilesystemRulePath = (targetPath: string, home: string = h
   return targetPath;
 };
 
-export const appendAllowedNetworkHost = async (host: string): Promise<ExtensionConfig> => {
-  const normalized = host.toLowerCase();
+export interface SandboxModeUpdate {
+  readonly enabled?: boolean;
+  readonly networkMode?: "observe" | "strict";
+  readonly externalRead?: "ask" | "deny";
+  readonly externalWrite?: "ask" | "deny";
+}
+
+export const updateSandboxModes = async (
+  update: SandboxModeUpdate,
+  _options: { home?: string } = {},
+): Promise<ExtensionConfig> => {
   const configPath = getGlobalConfigPath();
 
   return withFileMutationQueue(configPath, async () => {
     const raw = await readRawConfig();
     const sandbox = (raw.sandbox ?? {}) as Record<string, unknown>;
     const network = (sandbox.network ?? {}) as Record<string, unknown>;
-    const existingRules = Array.isArray(network.rules) ? network.rules as Array<{ host?: string; access?: string }> : [];
+    const filesystem = (raw.filesystem ?? {}) as Record<string, unknown>;
 
-    const filtered = existingRules.filter((rule) => rule?.host?.toLowerCase() !== normalized);
+    const nextNetwork = {
+      ...network,
+      ...(update.networkMode === undefined
+        ? {}
+        : { mode: update.networkMode, strictAllowlist: update.networkMode === "strict" }),
+    };
+    const nextSandbox = {
+      ...sandbox,
+      ...(update.enabled === undefined ? {} : { enabled: update.enabled }),
+      network: nextNetwork,
+    };
+    const nextFilesystem = {
+      ...filesystem,
+      ...(update.externalRead === undefined ? {} : { externalRead: update.externalRead }),
+      ...(update.externalWrite === undefined ? {} : { externalWrite: update.externalWrite }),
+    };
+
     const updatedRaw = {
       ...raw,
-      sandbox: {
-        ...sandbox,
-        network: {
-          ...network,
-          rules: [...filtered, { host: normalized, access: "allow" }],
-        },
-      },
+      sandbox: nextSandbox,
+      filesystem: nextFilesystem,
     };
 
     return writeAtomicConfig(configPath, updatedRaw);

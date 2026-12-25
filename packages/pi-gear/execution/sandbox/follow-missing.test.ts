@@ -39,7 +39,7 @@ for (const access of ["read-write", "read-only", "deny"] as const) {
             assert.deepEqual(config.filesystem.allowWrite, access === "read-write" ? [workspace, ...paths] : [workspace]);
             assert.deepEqual(config.filesystem.denyRead, ["/", ...(access === "deny" ? paths : [])]);
             // Ignore only the runtime's unrelated home-log write restrictions.
-            assert.deepEqual(config.filesystem.denyWrite?.filter((path) => path.startsWith(`${root}/`)), access === "read-write" ? [] : paths);
+            assert.deepEqual(config.filesystem.denyWrite?.filter((path) => typeof path === "string" && path.startsWith(`${root}/`)), access === "read-write" ? [] : paths);
           };
 
           if (missing !== "initially dangling target") {

@@ -6,7 +6,7 @@
 
 - **Sandboxed Bash** through [Anthropic Sandbox Runtime](https://github.com/anthropics/sandbox-runtime) on macOS. Initialization failures block Bash instead of falling back to the host.
 - **Filesystem policy** for Pi's `read`, `edit`, and `write` tools, including path normalization and symlink-aware checks.
-- **Network policy and approvals** for sandboxed Bash.
+- **Network policy and observation** (`observe` and `strict` modes) for sandboxed Bash.
 - **Task state and Plan UI** through the `task_state` tool.
 - **Session team** with read-only researchers and reviewers, implementation workers, and configurable model defaults.
 - **LSP tools** for diagnostics, definitions, and references.
@@ -129,7 +129,7 @@ Network rules live under `sandbox.network` and use a DNS host, optional wildcard
 }
 ```
 
-Rules apply only to sandboxed Bash. `strictAllowlist` defaults to `false`, so unknown hosts require interactive approval. Set it to `true` to deny unknown hosts without prompting. When sandboxing is disabled, host Bash networking is not governed by this policy.
+Rules apply only to sandboxed Bash. `sandbox.network.mode` defaults to `"observe"` (`strictAllowlist: false`), which automatically allows and logs proxied destinations while enforcing explicit deny rules and alerting on configured `riskDomains`. Set `mode: "strict"` (or `strictAllowlist: true`) to deny unknown hosts. Direct localhost traffic bypasses the proxy. When sandboxing is disabled, host Bash networking is not governed by this policy.
 
 ## LSP configuration
 
@@ -159,7 +159,8 @@ Each extension may belong to only one server. `languageIds` must map every confi
 
 ## Commands and tools
 
-- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), filesystem/network behavior, subagent settings, and LSP availability.
+- **`/gear:sandbox`** — opens an interactive selection UI to toggle sandbox, network (`observe`/`strict`), and external read/write (`ask`/`deny`) modes (applied on restart) or authorize an external path.
+- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
 - **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
@@ -215,7 +216,7 @@ Shutdown cancels active tasks and disposes the runtime; reload creates a new run
 - Sandbox failures fail closed only when sandboxing is enabled. Explicitly disabling sandboxing opts into direct host command execution.
 - File paths are checked for traversal, symlink escape, and dangling-symlink writes, but authorization remains a preflight check and cannot eliminate all filesystem races.
 - Workspace `grep` filters content exposure through filesystem policy. Workspace `find` intentionally provides path discovery without per-file content-read filtering. Pi's builtin recursive `ls` remains outside filesystem-policy guarding.
-- Network approvals are scoped to the current sandbox generation and cleared on shutdown.
+- Network observation logs proxied HTTP(S)/SOCKS decisions as best-effort attempt telemetry (without command IDs or full syscall/connection auditing); SRT's macOS violation monitor is best-effort denial telemetry.
 - Researcher queries may be sent to the remote Exa and grep.app MCP services. These MCP connections are separate from sandboxed Bash network policy and approval. Understand this external trust and privacy boundary before using researcher.
 - Sandboxed Bash inherits the host process environment subject to runtime configuration; avoid exposing credentials through environment variables.
 - Sandbox Runtime currently supports macOS. LSP uses one session working directory as its workspace root and does not discover monorepo roots.

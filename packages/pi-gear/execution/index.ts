@@ -4,7 +4,6 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ExtensionConfig } from "../config/index.ts";
 import { setupFilesystemGuard, type FilesystemAccessService } from "./filesystem/guard.ts";
-import { setupRequestCommand } from "./request-command.ts";
 import { setupSandbox, type SandboxDiagnostics } from "./sandbox/index.ts";
 import { setupFileToolUi } from "../ui/tools/index.ts";
 import { ConfirmationQueue } from "./confirmation-queue.ts";
@@ -34,9 +33,6 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
     confirmationQueue,
     getEffectiveFilesystemRules: (cwd, baseRules) => filesystem.getEffectiveRules(cwd, baseRules),
   });
-  if (!options.child && config.sandbox.enabled) {
-    setupRequestCommand(pi, { confirmationQueue });
-  }
   setupFileToolUi(pi);
 
   pi.on("session_shutdown", () => {

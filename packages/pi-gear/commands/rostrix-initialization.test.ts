@@ -13,7 +13,7 @@ const entries = {
   gear: fileURLToPath(new URL("../index.ts", import.meta.url)),
   rostrix: fileURLToPath(new URL("../../pi-rostrix/src/extension.ts", import.meta.url)),
 };
-const gearTools = ["request_command", "task_state", "team", "team_board_post", "team_board_list", "team_board_read"];
+const gearTools = ["task_state", "team", "team_board_post", "team_board_list", "team_board_read"];
 const rostrixTools = ["delegate", "task_status", "task_wait", "task_cancel"];
 
 async function shutdown(extension: Extension, reason: SessionShutdownEvent["reason"]): Promise<void> {
@@ -101,7 +101,7 @@ for (const order of [["gear", "rostrix"], ["rostrix", "gear"]] as const) {
       assert.notStrictEqual(nextRuntime, runtime);
       assert.notStrictEqual(nextRuntime.tasks, runtime.tasks);
       assert.deepEqual(reloaded.extensions.flatMap((extension: Extension) => [...extension.tools.keys()]).sort(), [...gearTools, ...rostrixTools].sort());
-      assert.deepEqual(reloaded.extensions.flatMap((extension: Extension) => [...extension.commands.keys()]).sort(), ["gear:agents", "gear:doctor", "gear:plan", "gear:subagent-model", "gear:team", "rostrix:agents"]);
+      assert.deepEqual(reloaded.extensions.flatMap((extension: Extension) => [...extension.commands.keys()]).sort(), ["gear:agents", "gear:doctor", "gear:plan", "gear:sandbox", "gear:subagent-model", "gear:team", "rostrix:agents"]);
     } finally {
       try {
         const cleanup = await Promise.allSettled(loaded.filter((extension) => !stopped.has(extension)).map((extension) => stop(extension)));
