@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { matchesFilesystemSelector, selectorPath } from "../policy/filesystem.ts";
+import { effectiveNetworkMode } from "../policy/network.ts";
 import { canonicalizeResolvedPath } from "../filesystem/paths.ts";
 import type { AccessPolicy, FilesystemRule } from "../../config/types.ts";
 
@@ -172,6 +173,11 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
     "/tmp/claude",
     "/private/tmp/claude",
   ])];
+  const networkMode = effectiveNetworkMode(policy);
+  const allowedDomains = networkMode === "strict"
+    ? policy.sandbox.network.rules.filter((rule) => rule.access === "allow").map((rule) => rule.host)
+    : [];
+  const deniedDomains = policy.sandbox.network.rules.filter((rule) => rule.access === "deny").map((rule) => rule.host);
   return {
     filesystem: {
       allowRead,
@@ -180,11 +186,20 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
       denyWrite,
     },
     network: {
-      allowedDomains: policy.sandbox.network.rules.filter((rule) => rule.access === "allow").map((rule) => rule.host),
-      deniedDomains: policy.sandbox.network.rules.filter((rule) => rule.access === "deny").map((rule) => rule.host),
-      strictAllowlist: policy.sandbox.network.strictAllowlist,
+      allowedDomains,
+      deniedDomains,
+      strictAllowlist: networkMode === "strict",
+      ...(policy.sandbox.network.allowUnixSockets !== undefined
+        ? { allowUnixSockets: [...policy.sandbox.network.allowUnixSockets] }
+        : {}),
+      ...(policy.sandbox.network.allowLocalPorts !== undefined
+        ? { allowLocalPorts: [...policy.sandbox.network.allowLocalPorts] }
+        : {}),
+      ...(policy.sandbox.network.allowLocalBinding !== undefined
+        ? { allowLocalBinding: policy.sandbox.network.allowLocalBinding }
+        : {}),
     },
-    enableWeakerNetworkIsolation: true,
+    enableWeakerNetworkIsolation: false,
   };
 };
 

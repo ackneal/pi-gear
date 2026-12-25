@@ -1,12 +1,12 @@
 import { SandboxManager, type NetworkHostPattern, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { BashOperations, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { evaluateNetwork } from "../policy/network.ts";
+import { classifyNetworkRisk, evaluateNetwork, normalizeNetworkHost } from "../policy/network.ts";
 import { canonicalizeWorkspace, type CanonicalWorkspace } from "../filesystem/paths.ts";
-import { appendAllowedNetworkHost, loadExtensionConfig, type AccessPolicy, type ExtensionConfig, type FilesystemRule } from "../../config/index.ts";
-import { networkKey, SessionApprovals } from "./approvals.ts";
+import { loadExtensionConfig, type AccessPolicy, type ExtensionConfig, type FilesystemRule } from "../../config/index.ts";
 import { createEffectiveSandboxConfig, resolveRuntimeTempDir } from "./config.ts";
+import { SecurityObserver } from "./observer.ts";
 import { createSandboxedBashOperations } from "./spawn.ts";
-import { CONFIRMATION_TIMEOUT_MS, ConfirmationQueue } from "../confirmation-queue.ts";
+import { ConfirmationQueue } from "../confirmation-queue.ts";
 
 export interface SandboxManagerLike {
   isSandboxingEnabled(): boolean;
@@ -83,7 +83,7 @@ export class SandboxController {
 
   private state: SandboxState = { kind: "starting" };
   private generation = 0;
-  private approvals: SessionApprovals | undefined;
+  private readonly observer = new SecurityObserver();
   private lifecycle: Promise<void> = Promise.resolve();
   private tempDirPath: string | undefined;
   private effectiveCache: EffectiveConfigCache | undefined;
@@ -94,7 +94,14 @@ export class SandboxController {
     onCleanupFailure: () => {
       this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
     },
-    onExecutionPrevented: (command, reason) => this.approvals?.notifyExecutionPrevented(command, reason),
+    onExecutionPrevented: (command, reason) => {
+      this.observer.record({
+        workspace: this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable",
+        decision: "deny",
+        source: "execution",
+        reason: `${reason}: ${command.slice(0, 80)}`,
+      });
+    },
     customConfigFor: () => this.sessionConfig(),
   });
 
@@ -106,7 +113,14 @@ export class SandboxController {
         onCleanupFailure: () => {
           this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
         },
-        onExecutionPrevented: (command, reason) => this.approvals?.notifyExecutionPrevented(command, reason),
+        onExecutionPrevented: (command, reason) => {
+          this.observer.record({
+            workspace: overrides?.cwd ?? (this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable"),
+            decision: "deny",
+            source: "execution",
+            reason: `${reason}: ${command.slice(0, 80)}`,
+          });
+        },
         customConfigFor: () => this.sessionConfig(options),
       }),
       status: () => this.status(),
@@ -123,11 +137,9 @@ export class SandboxController {
 
   private async startCurrent(ctx: ExtensionContext): Promise<void> {
     const generation = ++this.generation;
-    this.approvals?.clear();
-    this.approvals = undefined;
+    this.observer.clear();
     this.effectiveCache = undefined;
     this.state = { kind: "starting" };
-    let approvals: SessionApprovals | undefined;
     let initializationAttempted = false;
     try {
       if (this.manager.isSandboxingEnabled()) await this.manager.reset();
@@ -150,57 +162,33 @@ export class SandboxController {
         readOnly: this.readOnly,
       });
 
-      const currentApprovals = new SessionApprovals({
-        hasUI: ctx.hasUI,
-        promptNetwork: (request) => this.confirmationQueue.prompt(async (signal) => {
-          const key = networkKey(request);
-          const choice = await ctx.ui.select(
-            `Allow bash to connect to ${key}?`,
-            ["Allow once", "Always allow", "Deny"],
-            { timeout: CONFIRMATION_TIMEOUT_MS, signal },
-          );
-          if (choice === "Always allow") return "always";
-          if (choice === "Allow once") return "once";
-          return "deny";
-        }, "deny"),
-        notify: (message, level) => ctx.ui.notify(message, level),
-        persistAllowedHost: async (host) => {
-          const updated = await appendAllowedNetworkHost(host);
-          currentPolicy = updated;
-          if (this.state.kind === "ready") {
-            const allowed = new Set([...(this.state.config.network.allowedDomains ?? []), host]);
-            this.state = {
-              ...this.state,
-              config: {
-                ...this.state.config,
-                network: {
-                  ...this.state.config.network,
-                  allowedDomains: [...allowed],
-                },
-              },
-            };
-          }
-        },
-      }, () => this.generation === generation && this.approvals === currentApprovals);
-      approvals = currentApprovals;
-      this.approvals = approvals;
-
       initializationAttempted = true;
       await this.manager.initialize(config, async (request: NetworkHostPattern) => {
-        if (this.generation !== generation || this.approvals !== currentApprovals) return false;
-        const decision = evaluateNetwork(currentPolicy, request.host, request.port);
-        if (decision === "deny") return false;
-        if (decision === "allow") return true;
-        return currentApprovals.requestNetwork(request);
+        if (this.generation !== generation) return false;
+        const normalizedHost = normalizeNetworkHost(request.host);
+        const decision = evaluateNetwork(currentPolicy, normalizedHost, request.port);
+        const risk = classifyNetworkRisk(currentPolicy, normalizedHost);
+        const allowed = decision === "allow";
+        this.observer.record({
+          workspace: workspace.canonicalRoot,
+          destination: normalizedHost,
+          port: request.port,
+          decision: allowed ? "allow" : "deny",
+          source: "callback",
+          risk,
+        });
+        if (allowed && risk === "known-risk" && ctx.hasUI && this.observer.shouldAlertHost(normalizedHost)) {
+          ctx.ui.notify(`Observed connection attempt to known-risk domain: ${normalizedHost}`, "warning");
+        }
+        return allowed;
       }, true);
-      if (this.generation !== generation || this.approvals !== approvals) { await this.manager.reset(); return; }
+      if (this.generation !== generation) { await this.manager.reset(); return; }
       this.state = { kind: "ready", workspace, config };
     } catch (error) {
       let reason = errorMessage(error);
       if (
         (initializationAttempted || this.manager.isSandboxingEnabled())
         && this.generation === generation
-        && this.approvals === approvals
       ) {
         try {
           await this.manager.reset();
@@ -208,7 +196,7 @@ export class SandboxController {
           reason += `; sandbox reset failed: ${errorMessage(resetError)}`;
         }
       }
-      if (this.generation === generation && this.approvals === approvals) {
+      if (this.generation === generation) {
         this.state = { kind: "unavailable", reason };
         if (ctx.hasUI) {
           ctx.ui.notify(
@@ -222,8 +210,7 @@ export class SandboxController {
 
   private async shutdownCurrent(): Promise<void> {
     ++this.generation;
-    this.approvals?.clear();
-    this.approvals = undefined;
+    this.observer.clear();
     this.effectiveCache = undefined;
     if (this.state.kind === "ready" || this.manager.isSandboxingEnabled()) {
       try { await this.manager.reset(); } catch { /* Bash remains unavailable after cleanup failure. */ }
@@ -254,7 +241,7 @@ export class SandboxController {
   }
 
   private async sessionConfig(overrides?: ChildSandboxSessionOptions): Promise<SandboxRuntimeConfig> {
-    if (this.state.kind !== "ready" || this.approvals === undefined) {
+    if (this.state.kind !== "ready") {
       const reason = this.state.kind === "unavailable" ? this.state.reason : this.state.kind;
       throw new Error(`Sandbox unavailable: ${reason}`);
     }

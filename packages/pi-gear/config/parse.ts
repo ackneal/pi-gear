@@ -7,6 +7,7 @@ import type {
   FilesystemRule,
   LspConfig,
   LspServerConfig,
+  NetworkMode,
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
@@ -20,6 +21,7 @@ export type {
   LspConfig,
   LspServerConfig,
   NetworkAccess,
+  NetworkMode,
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
@@ -63,17 +65,54 @@ const sandboxConfig = (value: unknown): ExtensionConfig["sandbox"] => {
   }
 
   const network = sandbox.network === undefined ? {} : object(sandbox.network, "sandbox.network");
-  exactKeys(network, "sandbox.network", [], ["rules", "strictAllowlist"]);
+  exactKeys(
+    network,
+    "sandbox.network",
+    [],
+    ["mode", "rules", "strictAllowlist", "riskDomains", "allowUnixSockets", "allowLocalPorts", "allowLocalBinding"],
+  );
   if (network.strictAllowlist !== undefined && typeof network.strictAllowlist !== "boolean") {
     throw new Error("sandbox.network.strictAllowlist must be a boolean");
   }
+  if (network.mode !== undefined && network.mode !== "observe" && network.mode !== "strict") {
+    throw new Error('sandbox.network.mode must be "observe" or "strict"');
+  }
+  if (network.allowLocalBinding !== undefined && typeof network.allowLocalBinding !== "boolean") {
+    throw new Error("sandbox.network.allowLocalBinding must be a boolean");
+  }
+  const riskDomains = network.riskDomains === undefined
+    ? undefined
+    : optionalStringArray(network.riskDomains, "sandbox.network.riskDomains");
+  const allowUnixSockets = network.allowUnixSockets === undefined
+    ? undefined
+    : optionalStringArray(network.allowUnixSockets, "sandbox.network.allowUnixSockets");
+  const allowLocalPorts = network.allowLocalPorts === undefined
+    ? undefined
+    : (() => {
+        if (!Array.isArray(network.allowLocalPorts)) {
+          throw new Error("sandbox.network.allowLocalPorts must be an array");
+        }
+        return Object.freeze(network.allowLocalPorts.map((port, index) => {
+          if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error(`sandbox.network.allowLocalPorts[${index}] must be a valid port`);
+          }
+          return port;
+        }));
+      })();
 
   const rules = network.rules === undefined ? Object.freeze([]) : networkRules(network.rules);
+  const strictAllowlist = network.strictAllowlist ?? (network.mode === "strict");
+  const mode: NetworkMode = network.mode ?? (strictAllowlist ? "strict" : "observe");
   return Object.freeze({
     enabled: sandbox.enabled ?? true,
     network: Object.freeze({
+      mode,
       rules,
-      strictAllowlist: network.strictAllowlist ?? false,
+      strictAllowlist,
+      ...(riskDomains === undefined ? {} : { riskDomains }),
+      ...(allowUnixSockets === undefined ? {} : { allowUnixSockets }),
+      ...(allowLocalPorts === undefined ? {} : { allowLocalPorts }),
+      ...(network.allowLocalBinding === undefined ? {} : { allowLocalBinding: network.allowLocalBinding }),
     }),
   });
 };

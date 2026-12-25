@@ -1,6 +1,7 @@
 export type FilesystemAccess = "deny" | "read-only" | "read-write";
 export type ExternalAccessMode = "ask" | "deny";
 export type NetworkAccess = "allow" | "deny";
+export type NetworkMode = "observe" | "strict";
 
 export interface FilesystemRule {
   readonly path: string;
@@ -25,8 +26,13 @@ export interface AccessPolicy {
   readonly sandbox: {
     readonly enabled: boolean;
     readonly network: {
+      readonly mode?: NetworkMode;
       readonly rules: readonly NetworkRule[];
       readonly strictAllowlist: boolean;
+      readonly riskDomains?: readonly string[];
+      readonly allowUnixSockets?: readonly string[];
+      readonly allowLocalPorts?: readonly number[];
+      readonly allowLocalBinding?: boolean;
     };
   };
 }
