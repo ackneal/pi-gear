@@ -9,19 +9,21 @@ import {
   DefaultResourceLoader,
   SessionManager,
   SettingsManager,
+  type AgentSession,
   type AgentSessionEvent,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import type { AccessPolicy } from "../config/index.ts";
 import { setupFilesystemGuard } from "./filesystem/guard.ts";
 import { FilesystemAccess } from "./filesystem/access.ts";
 import { setupRequestCommand } from "./request-command.ts";
 import { setupTaskState } from "../context/state/index.ts";
-import { createTeamBoardTools } from "../team/board-tools.ts";
+import { setupSubagents } from "../team/index.ts";
 import { registerWorkspaceTools } from "../workspace/tools.ts";
 import { attachSessionMetrics, SessionMetricsObserver } from "../ui/monitor/metrics.ts";
 import { createToolStatsTracker, type SessionEntryLike } from "../ui/monitor/state.ts";
-import { TeamRun } from "pi-rostrix";
+import { registerTaskTools } from "pi-rostrix";
 
 const TEST_MODEL = {
   id: "offline-test-model",
@@ -87,6 +89,7 @@ function defaultPolicy(): AccessPolicy {
       externalRead: "ask",
       externalWrite: "ask",
       rules: [
+        { path: "**/.env", access: "deny" },
         { path: "**/secret.txt", access: "deny" },
         { path: "readonly.txt", access: "read-only" },
       ],
@@ -108,7 +111,9 @@ async function runOfflineSession(options: {
   readonly turns: readonly ScriptedAssistantTurn[];
   readonly extensionFactories: readonly ExtensionFactory[];
   readonly tools?: string[];
+  readonly uiSelect?: () => Promise<string | undefined>;
   readonly uiConfirm?: () => Promise<boolean>;
+  readonly onSessionReady?: (session: AgentSession) => void;
 }) {
   const settingsManager = SettingsManager.inMemory({
     codemode: { mode: "on", inlineBudget: 0 },
@@ -148,7 +153,7 @@ async function runOfflineSession(options: {
 
   await session.bindExtensions({
     uiContext: {
-      select: async () => undefined,
+      select: options.uiSelect ?? (async () => undefined),
       confirm: options.uiConfirm ?? (async () => false),
       input: async () => undefined,
       notify: () => {},
@@ -181,6 +186,8 @@ async function runOfflineSession(options: {
     },
   });
 
+  options.onSessionReady?.(session);
+
   try {
     await session.prompt("run characterization");
     const entries = session.sessionManager.getEntries() as readonly SessionEntryLike[];
@@ -201,6 +208,7 @@ test("nested Code Mode read/write/edit enforces FilesystemGuard, blocks .env/rea
   await mkdir(agentDir, { recursive: true });
 
   await writeFile(join(workspace, "allowed.txt"), "hello world\n");
+  await writeFile(join(workspace, "second.txt"), "second file\n");
   await writeFile(join(workspace, "secret.txt"), "SECRET=123\n");
   await writeFile(join(workspace, "readonly.txt"), "immutable\n");
   await writeFile(join(outside, "external.txt"), "external data\n");
@@ -212,19 +220,36 @@ test("nested Code Mode read/write/edit enforces FilesystemGuard, blocks .env/rea
 
   const script = `
     const results = {};
-    // Parallel authorized reads
-    const [okRead] = await Promise.all([
+    // Real multi-item parallel authorized reads (>= 2 concurrent reads)
+    const [firstRead, secondRead] = await Promise.all([
       tools.read({ path: "allowed.txt" }),
+      tools.read({ path: "second.txt" }),
     ]);
-    results.okRead = JSON.stringify(okRead).includes("hello world");
+    results.parallelReadsOk =
+      JSON.stringify(firstRead).includes("hello world") &&
+      JSON.stringify(secondRead).includes("second file");
 
-    // Denied policy file read
+    // Denied .env and secret.txt reads
+    try { await tools.read({ path: ".env" }); results.envBlocked = false; }
+    catch (e) { results.envBlocked = String(e).includes("not permitted"); }
+
     try { await tools.read({ path: "secret.txt" }); results.secretBlocked = false; }
     catch (e) { results.secretBlocked = String(e).includes("not permitted"); }
 
-    // Denied read-only write
-    try { await tools.write({ path: "readonly.txt", content: "hack" }); results.roBlocked = false; }
-    catch (e) { results.roBlocked = String(e).includes("not permitted"); }
+    // Denied read-only write and edit
+    try { await tools.write({ path: "readonly.txt", content: "hack" }); results.roWriteBlocked = false; }
+    catch (e) { results.roWriteBlocked = String(e).includes("not permitted"); }
+
+    try { await tools.edit({ path: "readonly.txt", oldText: "immutable", newText: "mutated" }); results.roEditBlocked = false; }
+    catch (e) { results.roEditBlocked = String(e).includes("not permitted"); }
+
+    // Denied .env edit
+    try { await tools.edit({ path: ".env", oldText: "top-secret", newText: "exposed" }); results.envEditBlocked = false; }
+    catch (e) { results.envEditBlocked = String(e).includes("not permitted"); }
+
+    // Authorized nested edit succeeds
+    await tools.edit({ path: "allowed.txt", oldText: "hello world", newText: "hello edited" });
+    results.allowedEditOk = true;
 
     // Escaping symlink / external read must fail closed without prompting
     try { await tools.read({ path: "escape-link.txt" }); results.symlinkBlocked = false; }
@@ -256,6 +281,10 @@ test("nested Code Mode read/write/edit enforces FilesystemGuard, blocks .env/rea
           pi.on("tool_execution_end", (ev) => toolTracker.recordEnd(ev.toolCallId, ev.toolName, ev.isError, ev.parentToolCallId));
         },
       ],
+      uiSelect: async () => {
+        promptCalls += 1;
+        return "Allow";
+      },
       uiConfirm: async () => {
         promptCalls += 1;
         return true;
@@ -271,22 +300,27 @@ test("nested Code Mode read/write/edit enforces FilesystemGuard, blocks .env/rea
       .map((c) => (c.type === "text" ? c.text ?? "" : ""))
       .join("\n");
 
-    // Nested Ask never opened a UI prompt
+    // Nested Ask never opened a UI prompt (select or confirm)
     assert.equal(promptCalls, 0);
 
-    // Partial write persisted despite later script throw
+    // Partial write and edit persisted despite later script throw
     assert.equal(toolResultEnd.isError, true, resultText);
-    assert.match(resultText, /"okRead":true/, resultText);
+    assert.match(resultText, /"parallelReadsOk":true/, resultText);
+    assert.match(resultText, /"envBlocked":true/, resultText);
     assert.match(resultText, /"secretBlocked":true/, resultText);
-    assert.match(resultText, /"roBlocked":true/, resultText);
+    assert.match(resultText, /"roWriteBlocked":true/, resultText);
+    assert.match(resultText, /"roEditBlocked":true/, resultText);
+    assert.match(resultText, /"envEditBlocked":true/, resultText);
+    assert.match(resultText, /"allowedEditOk":true/, resultText);
     assert.match(resultText, /"symlinkBlocked":true/, resultText);
     assert.match(resultText, /"externalBlocked":true/, resultText);
+    assert.equal(await readFile(join(workspace, "allowed.txt"), "utf8"), "hello edited\n");
     assert.equal(await readFile(join(workspace, "written.txt"), "utf8"), "persisted");
 
     // Live vs rebuilt outer/nested tool stats reconcile identically
     const liveStats = toolTracker.snapshot();
     assert.equal(liveStats.total, 1);
-    assert.ok((liveStats.nestedTotal ?? 0) >= 6);
+    assert.ok((liveStats.nestedTotal ?? 0) >= 10);
 
     const rebuiltTracker = createToolStatsTracker();
     rebuiltTracker.resetFromEntries(entries);
@@ -350,22 +384,25 @@ test("Code Mode with models: false omits models namespace and model-only request
   }
 });
 
-test("control-plane mutating tools are model-only while read-only board tools remain available to Code Mode scripts", async () => {
+test("control-plane mutating tools are model-only while read-only board and status tools remain available to Code Mode scripts", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-ctrl-"));
   const workspace = join(root, "workspace");
   const agentDir = join(root, "agent");
   await mkdir(workspace, { recursive: true });
   await mkdir(agentDir, { recursive: true });
 
-  const run = new TeamRun({ goal: "test", members: ["coordinator"] });
-  const boardTools = createTeamBoardTools(run, "coordinator");
-
   const script = `
+    const isExposed = (name) => ALL_TOOLS.some((t) => t.name === name) || name in tools;
     console.log(JSON.stringify({
-      hasTaskState: ALL_TOOLS.some((t) => t.name === "task_state") || "task_state" in tools,
-      hasBoardPost: ALL_TOOLS.some((t) => t.name === "team_board_post") || "team_board_post" in tools,
+      hasTaskState: isExposed("task_state"),
+      hasTeam: isExposed("team"),
+      hasBoardPost: isExposed("team_board_post"),
+      hasDelegate: isExposed("delegate"),
+      hasTaskCancel: isExposed("task_cancel"),
+      hasTaskWait: isExposed("task_wait"),
       hasBoardList: typeof tools.team_board_list === "function",
       hasBoardRead: typeof tools.team_board_read === "function",
+      hasTaskStatus: typeof tools.task_status === "function",
     }));
   `;
 
@@ -373,7 +410,19 @@ test("control-plane mutating tools are model-only while read-only board tools re
     const { events } = await runOfflineSession({
       cwd: workspace,
       agentDir,
-      tools: ["read", "codemode", "task_state", "team_board_post", "team_board_list", "team_board_read"],
+      tools: [
+        "read",
+        "codemode",
+        "task_state",
+        "team",
+        "team_board_post",
+        "team_board_list",
+        "team_board_read",
+        "delegate",
+        "task_status",
+        "task_wait",
+        "task_cancel",
+      ],
       turns: [
         { kind: "toolCall", id: "cm-3", name: "codemode", arguments: { code: script } },
         { kind: "text", text: "done" },
@@ -382,9 +431,12 @@ test("control-plane mutating tools are model-only while read-only board tools re
         createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
         (pi) => {
           setupTaskState(pi);
-          pi.registerTool(boardTools.list);
-          pi.registerTool(boardTools.read);
-          pi.registerTool(boardTools.post);
+          setupSubagents(pi);
+          registerTaskTools({
+            pi,
+            taskController: {} as any,
+            agentResolver: {} as any,
+          });
         },
       ],
     });
@@ -398,9 +450,14 @@ test("control-plane mutating tools are model-only while read-only board tools re
       .map((c) => (c.type === "text" ? c.text ?? "" : ""))
       .join("\n");
     assert.match(text, /"hasTaskState":false/);
+    assert.match(text, /"hasTeam":false/);
     assert.match(text, /"hasBoardPost":false/);
+    assert.match(text, /"hasDelegate":false/);
+    assert.match(text, /"hasTaskCancel":false/);
+    assert.match(text, /"hasTaskWait":false/);
     assert.match(text, /"hasBoardList":true/);
     assert.match(text, /"hasBoardRead":true/);
+    assert.match(text, /"hasTaskStatus":true/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -450,6 +507,10 @@ test("nested workspace find/grep on external root fails closed without prompting
           });
         },
       ],
+      uiSelect: async () => {
+        promptCalls += 1;
+        return "Allow";
+      },
       uiConfirm: async () => {
         promptCalls += 1;
         return true;
@@ -467,6 +528,73 @@ test("nested workspace find/grep on external root fails closed without prompting
       .join("\n");
     assert.match(text, /"findBlocked":true/);
     assert.match(text, /"grepBlocked":true/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nested cooperative tool receives aborted signal and cleans up on Code Mode cancellation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-abort-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+
+  let sessionRef: AgentSession | undefined;
+  let sawAbort = false;
+  let cleanedUp = false;
+
+  const script = `await tools.cooperative_wait({});`;
+
+  try {
+    const { events } = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      tools: ["codemode", "cooperative_wait"],
+      turns: [
+        { kind: "toolCall", id: "cm-5", name: "codemode", arguments: { code: script } },
+        { kind: "text", text: "done" },
+      ],
+      onSessionReady: (session) => {
+        sessionRef = session;
+      },
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          pi.registerTool({
+            name: "cooperative_wait",
+            label: "Cooperative Wait",
+            description: "Waits until aborted and records cleanup",
+            parameters: Type.Object({}),
+            execute: async (_id, _params, signal) => {
+              return await new Promise<{ content: []; details: undefined }>((_resolve, reject) => {
+                const onAbort = () => {
+                  sawAbort = signal?.aborted === true;
+                  cleanedUp = true;
+                  reject(new Error("cooperative_wait aborted"));
+                };
+                if (signal?.aborted) {
+                  onAbort();
+                  return;
+                }
+                signal?.addEventListener("abort", onAbort, { once: true });
+                queueMicrotask(() => {
+                  void sessionRef?.abort();
+                });
+              });
+            },
+          });
+        },
+      ],
+    });
+
+    assert.equal(sawAbort, true);
+    assert.equal(cleanedUp, true);
+    const toolResultEnd = events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolName === "codemode",
+    ) as { isError?: boolean } | undefined;
+    assert.ok(toolResultEnd);
+    assert.equal(toolResultEnd.isError, true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

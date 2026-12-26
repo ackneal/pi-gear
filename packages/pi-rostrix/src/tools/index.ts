@@ -28,6 +28,7 @@ export function registerTaskTools(options: TaskToolOptions): void {
   pi.registerTool({
     name: "delegate",
     label: "Delegate Subtask",
+    exposure: "model-only",
     description: "Delegate a subtask to an agent asynchronously in the background. Returns a taskId and the task's wakeOn settings. Enabled events notify the parent via hidden rostrix:subagent_notifications custom messages containing JSON; do not repeatedly wait or poll for independent work with the relevant notifications enabled.",
     parameters: Type.Object({
       agent: Type.String({ description: "ID of the agent to execute the task" }),
@@ -166,6 +167,7 @@ export function registerTaskTools(options: TaskToolOptions): void {
   pi.registerTool({
     name: "task_wait",
     label: "Wait for Task",
+    exposure: "model-only",
     description: "Optional bounded wait for a task to update or finish. Use when the current step depends on its result, when diagnosing progress, or when the needed event is not enabled in wakeOn. For independent work with relevant notifications enabled, rely on notification instead of repeated waiting or polling.",
     parameters: Type.Object({
       taskId: Type.String({ description: "Task ID to wait for" }),
@@ -217,6 +219,7 @@ export function registerTaskTools(options: TaskToolOptions): void {
   pi.registerTool({
     name: "task_cancel",
     label: "Cancel Task",
+    exposure: "model-only",
     description: "Cancel a running or pending task.",
     parameters: Type.Object({
       taskId: Type.String({ description: "Task ID to cancel" }),

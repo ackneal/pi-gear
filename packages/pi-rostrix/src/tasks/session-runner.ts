@@ -26,11 +26,16 @@ import {
   isAgentPromptTemplateAllowed,
   isAgentSkillAllowed,
   isAgentToolAllowed,
-  matchesPattern,
   type ResolvedAgentDefinition,
 } from "../agents/resolver.ts";
 
 type ToolExposureMode = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+
+function normalizeExposureMode(mode: unknown): ToolExposureMode | undefined {
+  if (typeof mode !== "string") return undefined;
+  if (mode === "codemode-deferred") return "codemode";
+  return mode as ToolExposureMode;
+}
 
 export function deriveAuthorizedMcpServerConfig(
   serverName: string,
@@ -38,11 +43,9 @@ export function deriveAuthorizedMcpServerConfig(
   agent: ResolvedAgentDefinition,
 ): Record<string, unknown> {
   const prefix = `mcp__${serverName}__`;
-  const rawExposure = typeof rawConfig.exposure === "string"
-    ? (rawConfig.exposure as ToolExposureMode)
-    : undefined;
+  const rawExposure = normalizeExposureMode(rawConfig.exposure);
   const rawToolExposure = rawConfig.toolExposure && typeof rawConfig.toolExposure === "object"
-    ? (rawConfig.toolExposure as Record<string, ToolExposureMode>)
+    ? (rawConfig.toolExposure as Record<string, unknown>)
     : undefined;
 
   const allowCodemode = isAgentToolAllowed("codemode", agent);
@@ -52,11 +55,7 @@ export function deriveAuthorizedMcpServerConfig(
     if (mode === "deferred" && !allowToolSearch) return "hidden";
     return mode;
   };
-
-  // If the server itself is wildcard-denied, hide everything.
-  if (agent.deniedTools.some((pat) => matchesPattern(`${prefix}__probe__`, pat) && pat.includes("*"))) {
-    return { ...rawConfig, exposure: "hidden", toolExposure: {} };
-  }
+  const effectiveServerExposure = sanitizeMode(rawExposure ?? "codemode");
 
   const hasRestrictiveAllowlist =
     agent.allowedTools !== undefined ||
@@ -64,33 +63,56 @@ export function deriveAuthorizedMcpServerConfig(
     agent.parentActiveTools !== undefined;
 
   if (!hasRestrictiveAllowlist) {
-    // Denylist-only agent: explicitly hide any denied concrete tools on this server.
+    // Denylist-only agent: fail closed on cross-server or all-server wildcards,
+    // and translate server-scoped denies directly into toolExposure overrides.
+    const deniedLocalPatterns: string[] = [];
+    for (const pat of agent.deniedTools) {
+      if (pat.includes("*")) {
+        if (pat.startsWith(prefix)) {
+          const localPattern = pat.slice(prefix.length);
+          if (localPattern.replace(/\*/g, "") === "") {
+            return { ...rawConfig, exposure: "hidden", toolExposure: {} };
+          }
+          deniedLocalPatterns.push(localPattern);
+        } else {
+          const literalPrefix = pat.slice(0, pat.indexOf("*"));
+          if (prefix.startsWith(literalPrefix)) {
+            return { ...rawConfig, exposure: "hidden", toolExposure: {} };
+          }
+        }
+      } else if (pat.startsWith(prefix)) {
+        deniedLocalPatterns.push(pat.slice(prefix.length));
+      }
+    }
+
     const nextToolExposure: Record<string, ToolExposureMode> = {};
     if (rawToolExposure) {
-      for (const [shortName, mode] of Object.entries(rawToolExposure)) {
+      for (const [shortName, rawMode] of Object.entries(rawToolExposure)) {
+        const mode = normalizeExposureMode(rawMode);
+        if (!mode) continue;
         const fullName = `${prefix}${shortName}`;
         nextToolExposure[shortName] = isAgentToolAllowed(fullName, agent)
           ? sanitizeMode(mode)
           : "hidden";
       }
     }
-    for (const pat of agent.deniedTools) {
-      if (pat.startsWith(prefix) && !pat.includes("*")) {
-        nextToolExposure[pat.slice(prefix.length)] = "hidden";
-      }
+    for (const localPattern of deniedLocalPatterns) {
+      nextToolExposure[localPattern] = "hidden";
     }
     return {
       ...rawConfig,
-      ...(rawExposure !== undefined ? { exposure: sanitizeMode(rawExposure) } : {}),
+      exposure: effectiveServerExposure,
       ...(Object.keys(nextToolExposure).length > 0 ? { toolExposure: nextToolExposure } : {}),
     };
   }
 
-  // Restricted agent: default server to hidden and explicitly expose only resolver-approved tools.
+  // Restricted agent: default server to hidden and explicitly expose only resolver-approved concrete tools.
   const candidateShortNames = new Set<string>();
   if (rawToolExposure) {
     for (const shortName of Object.keys(rawToolExposure)) {
-      candidateShortNames.add(shortName);
+      if (!shortName.includes("*")) {
+        candidateShortNames.add(shortName);
+      }
     }
   }
   const collectConcrete = (list: readonly string[] | undefined) => {
@@ -107,7 +129,7 @@ export function deriveAuthorizedMcpServerConfig(
     collectConcrete(group);
   }
 
-  const fallbackExposure: ToolExposureMode = rawExposure && rawExposure !== "hidden"
+  const fallbackExposure: ToolExposureMode = rawExposure !== undefined
     ? sanitizeMode(rawExposure)
     : allowCodemode
       ? "codemode"
@@ -117,7 +139,7 @@ export function deriveAuthorizedMcpServerConfig(
   for (const shortName of candidateShortNames) {
     const fullName = `${prefix}${shortName}`;
     if (!isAgentToolAllowed(fullName, agent)) continue;
-    const requested = rawToolExposure?.[shortName];
+    const requested = normalizeExposureMode(rawToolExposure?.[shortName]);
     const effective = requested !== undefined ? sanitizeMode(requested) : fallbackExposure;
     if (effective !== "hidden") {
       authorizedToolExposure[shortName] = effective;
@@ -385,12 +407,13 @@ export class InProcessSubagentRunner {
 
     const mcpServerEntries = Object.entries(this._agent.mcpServers);
     const hasMcpServers = mcpServerEntries.length > 0;
+    const explicitAllowlist =
+      this._agent.agentAllowedTools ??
+      (this._agent.parentActiveTools === undefined ? this._agent.allowedTools : undefined);
     const isChildToolEligible = (toolName: string): boolean => {
       if (!isAgentToolAllowed(toolName, this._agent)) return false;
       if (hasMcpServers) return true;
-      if (this._agent.allowedTools?.includes(toolName)) return true;
-      if (this._agent.parentActiveTools?.includes(toolName)) return true;
-      return false;
+      return explicitAllowlist?.includes(toolName) === true;
     };
     const enableCodemode = isChildToolEligible("codemode");
     const enableToolSearch = isChildToolEligible("tool_search");

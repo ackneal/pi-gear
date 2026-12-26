@@ -30,6 +30,8 @@ export interface ResolvedAgentDefinition {
   } | undefined;
   /** One allow-list; additional lists are conjunctive, not alternative patterns. */
   readonly allowedTools?: readonly string[] | undefined;
+  /** Agent-declared allow-list preserved before parent active-tool intersection. */
+  readonly agentAllowedTools?: readonly string[] | undefined;
   readonly toolAllowConstraints?: readonly (readonly string[])[] | undefined;
   /** Concrete parent tool identities, never glob patterns. */
   readonly parentActiveTools?: readonly string[] | undefined;
@@ -369,6 +371,8 @@ export class AgentResolver {
         }
       : undefined;
 
+    const frozenAllowedTools = allowedTools !== undefined ? Object.freeze(allowedTools) : undefined;
+
     return {
       id: target.id,
       label: target.label,
@@ -383,7 +387,9 @@ export class AgentResolver {
         paths: Object.freeze(contextPaths),
         exclude: Object.freeze(contextExclude),
       }),
-      ...(allowedTools !== undefined ? { allowedTools: Object.freeze(allowedTools) } : {}),
+      ...(frozenAllowedTools !== undefined
+        ? { allowedTools: frozenAllowedTools, agentAllowedTools: frozenAllowedTools }
+        : {}),
       toolAllowConstraints: Object.freeze(toolAllowConstraints),
       deniedTools: Object.freeze(deniedTools),
       mcpServers: Object.freeze(mcpServers),
