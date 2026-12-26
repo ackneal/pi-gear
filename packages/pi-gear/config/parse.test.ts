@@ -9,9 +9,9 @@ const validConfig = (): unknown => ({
 
 test("sandbox defaults to enabled, accepts explicit values, and accepts schema metadata", () => {
   const cases = [
-    { input: validConfig(), enabled: true, strictAllowlist: true, schema: undefined },
-    { input: { ...validConfig() as object, sandbox: { enabled: true } }, enabled: true, strictAllowlist: true, schema: undefined },
-    { input: { ...validConfig() as object, sandbox: { enabled: false } }, enabled: false, strictAllowlist: true, schema: undefined },
+    { input: validConfig(), enabled: true, strictAllowlist: false, schema: undefined },
+    { input: { ...validConfig() as object, sandbox: { enabled: true } }, enabled: true, strictAllowlist: false, schema: undefined },
+    { input: { ...validConfig() as object, sandbox: { enabled: false } }, enabled: false, strictAllowlist: false, schema: undefined },
     { input: { ...validConfig() as object, sandbox: { network: { strictAllowlist: true } } }, enabled: true, strictAllowlist: true, schema: undefined },
     { input: { ...validConfig() as object, sandbox: { network: { strictAllowlist: false } } }, enabled: true, strictAllowlist: false, schema: undefined },
     {
