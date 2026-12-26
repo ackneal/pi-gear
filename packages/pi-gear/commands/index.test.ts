@@ -46,13 +46,15 @@ test("doctor formats configured LSP server statuses", () => {
 
   assert.equal(output, [
     "Sandbox: enabled",
+    "SRT: 0.0.84 (unsupported on linux)",
     "Platform: linux",
     "Workspace: /workspace",
     "Bash: sandboxed",
-    "Filesystem: read/edit/write guarded",
+    "Filesystem: read/edit/write application-guarded; Bash OS-isolated when sandboxed",
+    "Network mode: observe (callback logs proxied destinations; direct localhost bypasses proxy)",
     "Network allow: (none)",
     "Network deny: (none)",
-    "Network other hosts: require approval",
+    "Network other hosts: observed and allowed",
     "",
     "Subagents:",
     "",
@@ -61,6 +63,54 @@ test("doctor formats configured LSP server statuses", () => {
     "- available .py · pyright-langserver",
     "- not found .rs · rust-analyzer",
   ].join("\n"));
+});
+
+test("doctor reports strict network allowlist mode accurately", () => {
+  const output = formatDoctor(
+    {
+      ...sandboxStatus,
+      network: {
+        allowedDomains: ["api.github.com"],
+        deniedDomains: ["evil.example"],
+        strictAllowlist: true,
+      },
+    },
+    [],
+    [],
+    "darwin",
+  );
+
+  assert.match(output, /Network mode: strict \(allowlist enforced; direct localhost bypasses proxy\)/);
+  assert.match(output, /Network allow: api\.github\.com/);
+  assert.match(output, /Network deny: evil\.example/);
+  assert.match(output, /Network other hosts: denied/);
+});
+
+test("doctor lists deduplicated observed hosts grouped by risk tier", () => {
+  const output = formatDoctor(
+    {
+      ...sandboxStatus,
+      observer: {
+        retained: 3,
+        allowed: 2,
+        denied: 1,
+        knownRisk: 1,
+        hosts: {
+          knownRisk: ["pastebin.com"],
+          unknown: ["registry.npmjs.org"],
+          denied: ["metadata.google.internal"],
+        },
+      },
+    },
+    [],
+    [],
+    "darwin",
+  );
+
+  assert.match(output, /Security observer: 3 events \(2 allowed, 1 denied, 1 known-risk\)/);
+  assert.match(output, /Observed known-risk hosts: pastebin\.com/);
+  assert.match(output, /Observed unknown hosts: registry\.npmjs\.org/);
+  assert.match(output, /Observed denied hosts: metadata\.google\.internal/);
 });
 
 test("doctor reports workspace search health without normal-session status noise", () => {

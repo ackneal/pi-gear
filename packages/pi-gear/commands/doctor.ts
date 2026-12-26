@@ -1,3 +1,5 @@
+import type { ExtensionConfig } from "../config/index.ts";
+import { effectiveNetworkMode } from "../execution/policy/network.ts";
 import type { SandboxStatus } from "../execution/sandbox/controller.ts";
 import { formatModelSelection } from "../team/model-selection.ts";
 import type { SubagentSummary } from "../team/settings.ts";
@@ -12,6 +14,13 @@ export interface LspServerSummary {
   running: boolean;
 }
 
+const describeSrtRuntime = (status: SandboxStatus, platform: NodeJS.Platform): string => {
+  if (!status.configured) return "SRT: 0.0.84 (inactive; sandbox disabled)";
+  if (platform !== "darwin") return `SRT: 0.0.84 (unsupported on ${platform})`;
+  if (!status.enabled) return "SRT: 0.0.84 (macOS Seatbelt; inactive)";
+  return "SRT: 0.0.84 (macOS Seatbelt; violation monitor active)";
+};
+
 export function formatDoctor(
   status: SandboxStatus,
   subagents: SubagentSummary[],
@@ -20,25 +29,72 @@ export function formatDoctor(
   settingsError?: string,
   lspServers: readonly LspServerSummary[] = [],
   workspaceSearch?: WorkspaceSearchStatus,
+  startupConfig?: ExtensionConfig,
+  configuredConfig?: ExtensionConfig,
 ): string {
   const sandboxState = !status.configured ? "disabled by configuration" : status.enabled ? "enabled" : "unavailable";
   const bashState = !status.configured ? "host (sandbox disabled)" : status.enabled ? "sandboxed" : "unavailable";
   const lines = [
     `Sandbox: ${sandboxState}`,
+    describeSrtRuntime(status, platform),
     `Platform: ${platform}`,
     `Workspace: ${status.workspace}`,
     `Bash: ${bashState}`,
-    "Filesystem: read/edit/write guarded",
+    "Filesystem: read/edit/write application-guarded; Bash OS-isolated when sandboxed",
   ];
+
+  if (startupConfig !== undefined) {
+    const effRead = startupConfig.filesystem.externalRead ?? "ask";
+    const effWrite = startupConfig.filesystem.externalWrite ?? "ask";
+    lines.push(`External access: read=${effRead}, write=${effWrite}`);
+    if (configuredConfig !== undefined) {
+      const pending =
+        configuredConfig.sandbox.enabled !== startupConfig.sandbox.enabled ||
+        effectiveNetworkMode(configuredConfig) !== effectiveNetworkMode(startupConfig) ||
+        (configuredConfig.filesystem.externalRead ?? "ask") !== effRead ||
+        (configuredConfig.filesystem.externalWrite ?? "ask") !== effWrite;
+      if (pending) {
+        lines.push("Pending restart: configured sandbox/external modes differ from active startup modes");
+      }
+    }
+  }
 
   if (!status.configured) {
     lines.push("Network: not applied; Bash runs on the host");
   } else if (status.network !== undefined) {
+    lines.push(
+      status.network.strictAllowlist
+        ? "Network mode: strict (allowlist enforced; direct localhost bypasses proxy)"
+        : "Network mode: observe (callback logs proxied destinations; direct localhost bypasses proxy)",
+    );
     lines.push(`Network allow: ${describeDomains(status.network.allowedDomains)}`);
     lines.push(`Network deny: ${describeDomains(status.network.deniedDomains)}`);
-    lines.push(`Network other hosts: ${status.network.strictAllowlist ? "denied" : "require approval"}`);
+    lines.push(`Network other hosts: ${status.network.strictAllowlist ? "denied" : "observed and allowed"}`);
+    if (status.sockets && status.sockets.length > 0) {
+      lines.push(`Unix sockets: ${status.sockets.join(", ")}`);
+    }
+    if (status.localPorts && status.localPorts.length > 0) {
+      lines.push(`Localhost ports: ${status.localPorts.join(", ")}`);
+    }
+    if (status.localBinding) {
+      lines.push("Localhost binding: enabled (wildcard local bind/inbound on macOS)");
+    }
   } else {
     lines.push("Network: unavailable");
+  }
+  if (status.observer && status.observer.retained > 0) {
+    lines.push(`Security observer: ${status.observer.retained} events (${status.observer.allowed} allowed, ${status.observer.denied} denied, ${status.observer.knownRisk} known-risk)`);
+    if (status.observer.hosts) {
+      if (status.observer.hosts.knownRisk.length > 0) {
+        lines.push(`Observed known-risk hosts: ${status.observer.hosts.knownRisk.join(", ")}`);
+      }
+      if (status.observer.hosts.unknown.length > 0) {
+        lines.push(`Observed unknown hosts: ${status.observer.hosts.unknown.join(", ")}`);
+      }
+      if (status.observer.hosts.denied.length > 0) {
+        lines.push(`Observed denied hosts: ${status.observer.hosts.denied.join(", ")}`);
+      }
+    }
   }
   if (status.configured && !status.enabled && status.reason !== undefined) {
     lines.splice(1, 0, `Reason: ${status.reason}`);

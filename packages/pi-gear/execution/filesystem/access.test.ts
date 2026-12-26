@@ -73,7 +73,6 @@ test("filesystem requests notify approval and denial and retain session authoriz
       await writeFile(outside, "test");
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(outside, false),
-        tempSource: async () => join(root, "trusted-temp"),
       });
       const authorization = await access.authorize(outside, "read");
       assert.equal(authorization.decision, "ask");
@@ -133,7 +132,6 @@ test("project approval options allow session-wide and persistent project access"
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileA, false),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async (rule) => { persisted.push(rule); },
     });
 
@@ -154,7 +152,7 @@ test("project approval options allow session-wide and persistent project access"
     const resultWrite = await access.request(fileA, "write", "write", ctx);
     assert.equal(resultWrite.decision, "allow");
     assert.equal(selections.length, 2); // Prompted for write access
-    assert.deepEqual(persisted, [{ path: `${outsideProject}/**`, access: "read-write" }]);
+    assert.deepEqual(persisted, [{ path: `${outsideProject}/**`, access: "read-write", source: "approval" }]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -187,7 +185,6 @@ test("file choices distinguish session approval vs persistent approval and upgra
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileOnce, false),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async (rule) => { persisted.push(rule); },
     });
 
@@ -207,7 +204,7 @@ test("file choices distinguish session approval vs persistent approval and upgra
     const resOnceWrite = await access.request(fileOnce, "write", "write", ctx);
     assert.equal(resOnceWrite.decision, "allow");
     assert.equal(promptCount, 2);
-    assert.deepEqual(persisted, [{ path: fileOnce, access: "read-write" }]);
+    assert.deepEqual(persisted, [{ path: fileOnce, access: "read-write", source: "approval" }]);
 
     // Writing to fileOnce again does not prompt
     const resOnceWrite2 = await access.request(fileOnce, "write", "write", ctx);
@@ -255,7 +252,6 @@ test("concurrent outside-workspace requests share a prompt and deduplicate notif
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileA, false),
-      tempSource: async () => join(root, "trusted-temp"),
     });
     t.after(() => { access.clear(); resolvePrompt?.(""); });
 
@@ -307,7 +303,6 @@ test("concurrent request with abort signal does not abort independent concurrent
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(outsideFile, false),
-      tempSource: async () => join(root, "trusted-temp"),
     });
     t.after(() => { access.clear(); resolvePrompt?.(""); });
     const abortController = new AbortController();
@@ -360,7 +355,6 @@ test("prompt callback delayed return after reset/clear does not apply approval o
     const queue = new ConfirmationQueue();
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(outsideFile, false),
-      tempSource: async () => join(root, "trusted-temp"),
       confirmationQueue: queue,
       persistRule: async (rule) => { persisted.push(rule.path); },
     });
@@ -433,7 +427,6 @@ test("project session approvals respect canonical boundaries, follow rules, and 
       } as unknown as ExtensionContext;
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => config,
-        tempSource: async () => join(root, "trusted-temp"),
       });
       assert.equal((await access.request(seed, "write", "write", ctx)).decision, "allow");
       if (row.follow) rules.push({ path: linked, access: "read-write", follow: true });
@@ -447,7 +440,7 @@ test("project session approvals respect canonical boundaries, follow rules, and 
         ...config, filesystem: { rules: access.getEffectiveRules(rules) },
       });
       assert.ok(sandbox.filesystem.allowWrite?.includes(`${project}/**`), row.name);
-      assert.equal(sandbox.filesystem.allowWrite?.includes(external), row.follow, row.name);
+      assert.equal(sandbox.filesystem.allowWrite?.includes(external), row.follow && !row.deny, row.name);
       if (row.deny) {
         assert.ok(sandbox.filesystem.denyWrite?.includes(row.linked ? external : ordinary), row.name);
       }
@@ -473,7 +466,6 @@ test("approving a project from an escaping symlink does not approve its target",
       await symlink(external, linked);
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(linked, false),
-        tempSource: async () => join(root, "trusted-temp"),
         persistRule: async (rule) => { persisted.push(rule); },
       });
       const ctx = {
@@ -486,7 +478,7 @@ test("approving a project from an escaping symlink does not approve its target",
 
       assert.equal((await access.request(linked, "read", "read", ctx)).decision, "ask");
       assert.equal((await access.authorize(external, "read")).decision, "ask");
-      assert.deepEqual(persisted, permanent ? [{ path: `${project}/**`, access: "read-only" }] : []);
+      assert.deepEqual(persisted, permanent ? [{ path: `${project}/**`, access: "read-only", source: "approval" }] : []);
     } finally {
       await rm(temporary, { recursive: true, force: true });
     }
@@ -514,7 +506,6 @@ test("canonical filenames do not become wildcard session approvals", async () =>
       }
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(alias, false),
-        tempSource: async () => join(root, "trusted-temp"),
       });
       const ctx = {
         hasUI: true,
@@ -548,6 +539,74 @@ test("getEffectiveRules does not override explicit deny rules with session appro
 
     assert.equal(effective.length, 1);
     assert.equal(effective[0]?.access, "deny");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("externalRead/externalWrite deny modes, frozenModes, and approval read-only + narrower write", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-ext-modes-")));
+  const workspace = join(root, "workspace");
+  const outsideDir = join(root, "outside");
+  const outsideFile = join(outsideDir, "note.txt");
+  await mkdir(workspace);
+  await mkdir(outsideDir);
+  await writeFile(outsideFile, "hello");
+
+  try {
+    const denyConfig = {
+      ...policy(outsideFile, false),
+      filesystem: { rules: [], externalRead: "deny" as const, externalWrite: "deny" as const },
+    };
+    const denyAccess = new FilesystemAccess(workspace, { loadConfig: async () => denyConfig });
+    assert.equal((await denyAccess.authorize(outsideFile, "read")).decision, "deny");
+    assert.equal((await denyAccess.authorize(outsideFile, "write")).decision, "deny");
+
+    // Frozen startup modes take precedence over later config writes on disk.
+    const frozenAccess = new FilesystemAccess(workspace, {
+      loadConfig: async () => denyConfig,
+      frozenModes: { enabled: true, networkMode: "observe", externalRead: "ask", externalWrite: "ask" },
+    });
+    assert.equal((await frozenAccess.authorize(outsideFile, "read")).decision, "ask");
+    assert.equal((await frozenAccess.authorize(outsideFile, "write")).decision, "ask");
+
+    // Approval-derived read-only grant on a directory does not block a narrower read-write grant.
+    const mixedConfig = {
+      ...policy(outsideFile, false),
+      filesystem: {
+        rules: [
+          { path: `${outsideDir}/**`, access: "read-only" as const, source: "approval" as const },
+          { path: outsideFile, access: "read-write" as const, source: "approval" as const },
+        ],
+      },
+    };
+    const mixedAccess = new FilesystemAccess(workspace, { loadConfig: async () => mixedConfig });
+    assert.equal((await mixedAccess.authorize(outsideFile, "write")).decision, "allow");
+
+    // Symlink inside sessionTempDir pointing outside must not bypass external policy.
+    const scratchDir = join(root, "scratch");
+    await mkdir(scratchDir, { recursive: true });
+    const escapeLink = join(scratchDir, "leak.txt");
+    await symlink(outsideFile, escapeLink);
+    const askTempAccess = new FilesystemAccess(workspace, {
+      sessionTempDir: scratchDir,
+      loadConfig: async () => ({
+        ...policy(outsideFile, false),
+        filesystem: { rules: [], externalRead: "ask", externalWrite: "ask" },
+      }),
+    });
+    assert.equal((await askTempAccess.authorize(escapeLink, "read")).decision, "ask");
+    assert.equal((await askTempAccess.authorize(escapeLink, "write")).decision, "ask");
+
+    const denyTempAccess = new FilesystemAccess(workspace, {
+      sessionTempDir: scratchDir,
+      loadConfig: async () => ({
+        ...policy(outsideFile, false),
+        filesystem: { rules: [], externalRead: "deny", externalWrite: "deny" },
+      }),
+    });
+    assert.equal((await denyTempAccess.authorize(escapeLink, "read")).decision, "deny");
+    assert.equal((await denyTempAccess.authorize(escapeLink, "write")).decision, "deny");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

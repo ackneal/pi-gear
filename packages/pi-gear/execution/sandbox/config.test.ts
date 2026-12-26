@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -113,7 +113,7 @@ test("the OS temp dir becomes a runtime writable root", async () => {
     const config = createSandboxConfig(workspace, barePolicy, { tempDir: path });
 
     // A bare directory entry grants the whole subtree, mirroring how the workspace root works.
-    assert.deepEqual(config.filesystem.allowWrite, [workspace, path]);
+    assert.deepEqual(config.filesystem.allowWrite, [normalizeTempAlias(workspace), path]);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
@@ -131,7 +131,7 @@ test("only the OS temp dir root is writable among its siblings", async () => {
 
     // Only the exact current-process temp root appears; sibling temp roots stay out.
     const canonicalParent = await realpath(parent);
-    const parentEntries = config.filesystem.allowWrite?.filter((entry) => entry.startsWith(canonicalParent)) ?? [];
+    const parentEntries = config.filesystem.allowWrite?.filter((entry) => typeof entry === "string" && entry.startsWith(canonicalParent)) ?? [];
     assert.deepEqual(parentEntries, [path]);
     assert.ok(!config.filesystem.allowWrite?.includes(sibling));
   } finally {
@@ -145,7 +145,7 @@ test("/tmp is not writable unless configured", () => {
   assert.ok(!config.filesystem.allowWrite?.includes("/private/tmp"));
 });
 
-test("network isolation is weakened so sandboxed Go TLS verification can reach trustd", () => {
+test("weaker network isolation is enabled by default for macOS Go TLS verification", () => {
   const config = createSandboxConfig("/workspace", barePolicy);
   assert.equal(config.enableWeakerNetworkIsolation, true);
 });
@@ -237,4 +237,102 @@ test("a failing temp dir source degrades to a warning", async () => {
   });
   assert.equal(failed.path, undefined);
   assert.match(failed.warning ?? "", /getconf exploded/);
+});
+
+test("createSandboxConfig compiles explicit secret denyRead, default-deny write, external protected patterns, and readOnly mode", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-resource-config-")));
+  const workspace = join(root, "workspace");
+  const external = join(root, "external");
+  try {
+    await Promise.all([mkdir(workspace), mkdir(external)]);
+    const resourcePolicy: AccessPolicy = {
+      filesystem: {
+        rules: [
+          { path: "**/.env", access: "deny" },
+          { path: "**/*.key", access: "deny" },
+          { path: `${external}/**`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    };
+
+    const rw = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch") });
+    assert.ok(!rw.filesystem.denyRead?.includes("/"));
+    assert.deepEqual(rw.filesystem.allowRead, []);
+    assert.ok(rw.filesystem.denyRead?.includes("/**/.env"));
+    assert.ok(rw.filesystem.denyWrite?.includes("/**/*.key"));
+    assert.ok(rw.filesystem.denyRead?.includes(`${external}/**/.env`));
+    assert.ok(rw.filesystem.denyWrite?.includes(`${external}/**/*.key`));
+    assert.ok(rw.filesystem.denyWrite?.includes("/tmp/claude"));
+
+    const rootDeny = createSandboxConfig(workspace, {
+      filesystem: {
+        rules: [
+          { path: "/", access: "deny" },
+          { path: `${external}/**`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    });
+    assert.deepEqual(rootDeny.filesystem.allowWrite, []);
+
+    const ro = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch"), readOnly: true });
+    assert.deepEqual(ro.filesystem.allowWrite, [join(root, "scratch")]);
+    assert.ok(ro.filesystem.denyWrite?.includes(workspace));
+
+    // Glob deny rules strip matching allowWrite entries so SRT cannot carve them out.
+    const carveOutPolicy: AccessPolicy = {
+      filesystem: {
+        rules: [
+          { path: "**/.env", access: "deny" },
+          { path: `${external}/*.conf`, access: "deny" },
+          { path: `${workspace}/.env`, access: "read-write" },
+          { path: `${external}/.env`, access: "read-write" },
+          { path: `${external}/secret.conf`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    };
+    const carveOut = createSandboxConfig(workspace, carveOutPolicy);
+    assert.deepEqual(carveOut.filesystem.allowRead, []);
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${workspace}/.env`));
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/.env`));
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/secret.conf`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("createEffectiveSandboxConfig excludes symlink-followed targets covered by explicit deny rules", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-follow-deny-")));
+  const workspace = join(root, "workspace");
+  const allowedTarget = join(root, "allowed-target");
+  const deniedTarget = join(root, "denied-target");
+  try {
+    await Promise.all([mkdir(workspace), mkdir(allowedTarget), mkdir(deniedTarget)]);
+    await Promise.all([
+      symlink(allowedTarget, join(workspace, "link-allowed")),
+      symlink(deniedTarget, join(workspace, "link-denied")),
+    ]);
+
+    const effective = await createEffectiveSandboxConfig(workspace, {
+      filesystem: {
+        rules: [
+          { path: `${workspace}/link-allowed`, access: "read-write", follow: true },
+          { path: `${workspace}/link-denied`, access: "read-write", follow: true },
+          { path: `${deniedTarget}/**`, access: "deny" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    });
+
+    assert.ok(effective.filesystem.allowWrite?.includes(allowedTarget));
+    assert.ok(!effective.filesystem.allowWrite?.includes(deniedTarget));
+    assert.ok(effective.filesystem.denyWrite?.includes(`${deniedTarget}/**`));
+    assert.ok(effective.filesystem.denyRead?.includes(`${deniedTarget}/**`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

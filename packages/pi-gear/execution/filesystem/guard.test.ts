@@ -100,7 +100,7 @@ test("concurrent filesystem asks are shown sequentially and all tool calls resol
   try {
     await Promise.all([mkdir(workspace), mkdir(trustedTemp)]);
     await Promise.all(outside.map((path) => writeFile(path, "test")));
-    setupFilesystemGuard(pi, { tempSource: async () => trustedTemp });
+    setupFilesystemGuard(pi);
     assert.ok(handler);
 
     const requests = outside.map((path, index) => handler!({ type: "tool_call", toolName: "read", toolCallId: `read-${index}`, input: { path } }, ctx));
@@ -256,7 +256,7 @@ test("recursive filesystem tools use the same read policy without warnings", asy
   assert.deepEqual(warnings, []);
 });
 
-test("current process temp dir access skips the outside-workspace prompt", async () => {
+test("session-private temp dir access skips the outside-workspace prompt", async () => {
   const root = await mkdtemp(join(process.cwd(), ".pi-gear-guard-temp-"));
   const tempRoot = join(root, "tmpdir");
   const workspace = join(root, "workspace");
@@ -270,7 +270,7 @@ test("current process temp dir access skips the outside-workspace prompt", async
   try {
     await Promise.all([mkdir(tempRoot), mkdir(workspace)]);
     await writeFile(join(tempRoot, "clipboard.png"), "image");
-    setupFilesystemGuard(pi, { tempSource: async () => `${tempRoot}/` });
+    setupFilesystemGuard(pi, { sessionTempDir: tempRoot });
     assert.ok(handler);
     const ctx = { cwd: workspace, hasUI: false } as ExtensionContext;
 
@@ -305,7 +305,7 @@ test("sibling temp roots still require confirmation", async () => {
   try {
     await Promise.all([mkdir(tempRoot), mkdir(sibling), mkdir(workspace)]);
     await writeFile(join(sibling, "file.txt"), "x");
-    setupFilesystemGuard(pi, { tempSource: async () => tempRoot });
+    setupFilesystemGuard(pi, { sessionTempDir: tempRoot });
     assert.ok(handler);
 
     assert.deepEqual(
@@ -315,6 +315,100 @@ test("sibling temp roots still require confirmation", async () => {
       ),
       { block: true, reason: "Outside-workspace access was denied." }
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nested tool calls do not prompt for ungranted outside-workspace access", async () => {
+  const root = await mkdtemp(join(process.cwd(), ".pi-gear-nested-guard-"));
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  let handler: ((event: ToolCall, ctx: ExtensionContext) => Promise<unknown>) | undefined;
+  let prompted = false;
+  const pi = {
+    on: (event: string, listener: unknown) => {
+      if (event === "tool_call") handler = listener as typeof handler;
+    },
+    sendMessage: () => undefined,
+  } as unknown as ExtensionAPI;
+  try {
+    await Promise.all([mkdir(workspace), mkdir(outside)]);
+    await writeFile(join(outside, "file.txt"), "secret");
+    setupFilesystemGuard(pi);
+    assert.ok(handler);
+
+    const ctx = {
+      cwd: workspace,
+      hasUI: true,
+      ui: {
+        select: async () => { prompted = true; return "Allow"; },
+        notify: () => undefined,
+      },
+    } as unknown as ExtensionContext;
+
+    const result = await handler(
+      {
+        type: "tool_call",
+        toolName: "read",
+        toolCallId: "parent/1",
+        parentToolCallId: "parent",
+        input: { path: join(outside, "file.txt") },
+      } as ToolCall,
+      ctx,
+    );
+    assert.equal(prompted, false);
+    assert.deepEqual(result, {
+      block: true,
+      reason: "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first.",
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("edit prompts at most once for an unapproved outside-workspace file and does not persist read-only on deny", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-guard-edit-once-"));
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  const target = join(outside, "file.txt");
+  let handler: ((event: ToolCall, ctx: ExtensionContext) => Promise<unknown>) | undefined;
+  let prompts = 0;
+  const persisted: unknown[] = [];
+
+  try {
+    await mkdir(workspace);
+    await mkdir(outside);
+    await writeFile(target, "hello");
+
+    setupFilesystemGuard({
+      on(event: string, fn: (event: ToolCall, ctx: ExtensionContext) => Promise<unknown>) {
+        if (event === "tool_call") handler = fn;
+      },
+    } as unknown as ExtensionAPI, {
+      loadConfig: async () => ({
+        filesystem: { rules: [] },
+        sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+      }),
+      persistRule: async (rule) => { persisted.push(rule); },
+    });
+
+    const ctx = {
+      cwd: workspace,
+      hasUI: true,
+      ui: {
+        select: async () => { prompts += 1; return "Deny"; },
+        notify: () => undefined,
+      },
+    } as unknown as ExtensionContext;
+
+    const blocked = await handler!(
+      { type: "tool_call", toolName: "edit", toolCallId: "edit-1", input: { path: target } } as ToolCall,
+      ctx,
+    );
+    assert.equal(prompts, 1);
+    assert.deepEqual(persisted, []);
+    assert.deepEqual(blocked, { block: true, reason: "Outside-workspace access was denied." });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

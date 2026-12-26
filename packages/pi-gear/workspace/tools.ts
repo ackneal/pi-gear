@@ -79,12 +79,18 @@ interface RootAuthorization {
   readonly approvedAsk: boolean;
 }
 
-async function authorizeRoot(access: FilesystemAccess, root: string, label: string, ctx: ExtensionContext): Promise<RootAuthorization> {
+async function authorizeRoot(
+  access: FilesystemAccess,
+  root: string,
+  label: string,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+): Promise<RootAuthorization> {
   const initial = await access.authorize(root, "read");
   if (initial.decision === "deny") throw new Error("Access is not permitted.");
   if (initial.decision === "allow") return { authorization: initial, approvedAsk: false };
 
-  const authorization = await access.request(root, "read", label, ctx);
+  const authorization = await access.request(root, "read", label, ctx, signal);
   if (authorization.decision === "deny") throw new Error("Access is not permitted.");
   if (authorization.decision === "ask") throw new Error("Outside-workspace access was denied.");
   return { authorization, approvedAsk: true };
@@ -123,6 +129,13 @@ async function workspaceFind(search: WorkspaceSearch, root: string, pattern: str
   return findOutput(paths.slice(0, limit), limit, exhausted && paths.length <= limit);
 }
 
+async function isWithinCanonicalWorkspace(search: WorkspaceSearch, access: FilesystemAccess, requestedRoot: string): Promise<boolean> {
+  if (!isPathWithin(search.root, requestedRoot)) return false;
+  if (typeof access.authorize !== "function") return true;
+  const auth = await access.authorize(requestedRoot, "read");
+  return auth.withinWorkspace;
+}
+
 async function executeFind(
   search: WorkspaceSearch,
   access: FilesystemAccess,
@@ -131,14 +144,15 @@ async function executeFind(
   rawPath: string | undefined,
   limit: number,
   runExternal: (root: string) => ReturnType<ReturnType<typeof createFindToolDefinition>["execute"]>,
+  signal?: AbortSignal,
 ) {
   const requestedRoot = resolve(search.root, rawPath ?? ".");
-  if (isPathWithin(search.root, requestedRoot)) {
+  if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
     await pathInfo(requestedRoot);
     return workspaceFind(search, requestedRoot, pattern, limit);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "find", ctx);
+  const root = await authorizeRoot(access, requestedRoot, "find", ctx, signal);
   return runExternal(root.authorization.path);
 }
 
@@ -293,14 +307,14 @@ async function nativeGrepOutput(
 
 async function executeGrep(search: WorkspaceSearch, access: FilesystemAccess, ctx: ExtensionContext, input: GrepInput, signal?: AbortSignal) {
   const requestedRoot = resolve(search.root, input.path ?? ".");
-  if (isPathWithin(search.root, requestedRoot)) {
+  if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
     const info = await pathInfo(requestedRoot);
     return canUseFffGrep(input.pattern)
       ? workspaceGrep(search, access, requestedRoot, info.isFile(), input)
       : nativeGrepOutput(requestedRoot, access, input, signal);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "grep", ctx);
+  const root = await authorizeRoot(access, requestedRoot, "grep", ctx, signal);
   await pathInfo(root.authorization.path);
   return nativeGrepOutput(root.authorization.path, approvedRootAccess(access, root), input, signal);
 }
@@ -325,6 +339,7 @@ export function registerWorkspaceTools(pi: ExtensionAPI, search: WorkspaceSearch
           path: root,
           ...(limit === undefined ? {} : { limit }),
         }, signal, onUpdate, ctx),
+        signal,
       ),
   });
 

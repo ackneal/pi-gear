@@ -64,7 +64,6 @@ const fixture = async (t: TestContext, choice: Choice) => {
   const access = new FilesystemAccess(workspace, {
     confirmationQueue: queue,
     loadConfig: async () => policy,
-    tempSource: async () => join(root, "runtime-temp"),
     persistRule: async (rule) => { persisted.push(rule); },
   });
   const authorization = await access.authorize(path, "read");
@@ -164,7 +163,7 @@ for (const choice of choices) {
       assert.deepEqual(await surviving, { ...f.authorization, decision: "allow" });
       await f.drain();
 
-      const rule = { path: f.pattern, access: "read-only" } as const;
+      const rule = { path: f.pattern, access: "read-only", source: "approval" } as const;
       const scope = choice.project ? "outside-workspace project access" : "outside-workspace access";
       const status = choice.persistent ? "permanently approved" : "approved";
       assert.deepEqual(f.access.sessionApprovals, [{ pattern: f.pattern, access: "read-only" }]);

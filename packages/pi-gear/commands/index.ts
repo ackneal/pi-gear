@@ -1,14 +1,17 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Runtime } from "pi-rostrix";
 import { registerAgentControls } from "pi-rostrix";
+import { loadExtensionConfig, type ExtensionConfig } from "../config/index.ts";
 import type { ExecutionServices } from "../execution/index.ts";
 import type { LspServices } from "../lsp/index.ts";
 import type { SubagentServices } from "../team/index.ts";
 import { formatDoctor } from "./doctor.ts";
+import { handleSandboxCommand } from "./sandbox.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
 
 export const COMMANDS = {
   doctor: "gear:doctor",
+  sandbox: "gear:sandbox",
   subagentModel: "gear:subagent-model",
   agents: "gear:agents",
 } as const;
@@ -19,9 +22,17 @@ export interface CommandServices {
   lsp: LspServices;
   workspace?: WorkspaceServices;
   runtime?: Runtime;
+  startupConfig?: ExtensionConfig;
 }
 
 export function setupCommands(pi: ExtensionAPI, services: CommandServices): void {
+  pi.registerCommand(COMMANDS.sandbox, {
+    description: "Configure pi-gear sandbox and external access modes",
+    handler: (args, ctx) => handleSandboxCommand(args, ctx, services.execution, {
+      ...(services.startupConfig === undefined ? {} : { startupConfig: services.startupConfig }),
+    }),
+  });
+
   pi.registerCommand(COMMANDS.subagentModel, {
     description: "Set the persistent model and thinking default for a subagent",
     handler: (args, ctx) => services.subagents.settings.configure(args, ctx),
@@ -30,7 +41,10 @@ export function setupCommands(pi: ExtensionAPI, services: CommandServices): void
   pi.registerCommand(COMMANDS.doctor, {
     description: "Show pi-gear runtime diagnostics",
     handler: async (_args, ctx) => {
-      const lspServers = await services.lsp.statuses(ctx.cwd);
+      const [lspServers, configured] = await Promise.all([
+        services.lsp.statuses(ctx.cwd),
+        loadExtensionConfig().catch(() => undefined),
+      ]);
       const output = formatDoctor(
         services.execution.sandbox.status(),
         services.subagents.settings.summaries(ctx),
@@ -39,6 +53,8 @@ export function setupCommands(pi: ExtensionAPI, services: CommandServices): void
         services.subagents.settings.settingsError(),
         lspServers,
         await services.workspace?.status(ctx.cwd),
+        services.startupConfig,
+        configured,
       );
       pi.sendMessage({ customType: COMMANDS.doctor, content: output, display: true });
     },

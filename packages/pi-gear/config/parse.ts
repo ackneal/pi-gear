@@ -1,11 +1,14 @@
+import { isIP } from "node:net";
 import { validFilesystemSelector } from "./selectors.ts";
 import type {
   AccessPolicy,
   ExtensionConfig,
+  ExternalAccessMode,
   FilesystemAccess,
   FilesystemRule,
   LspConfig,
   LspServerConfig,
+  NetworkMode,
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
@@ -13,11 +16,13 @@ import type {
 export type {
   AccessPolicy,
   ExtensionConfig,
+  ExternalAccessMode,
   FilesystemAccess,
   FilesystemRule,
   LspConfig,
   LspServerConfig,
   NetworkAccess,
+  NetworkMode,
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
@@ -61,17 +66,71 @@ const sandboxConfig = (value: unknown): ExtensionConfig["sandbox"] => {
   }
 
   const network = sandbox.network === undefined ? {} : object(sandbox.network, "sandbox.network");
-  exactKeys(network, "sandbox.network", [], ["rules", "strictAllowlist"]);
+  exactKeys(
+    network,
+    "sandbox.network",
+    [],
+    ["mode", "rules", "strictAllowlist", "riskDomains", "allowUnixSockets", "allowLocalPorts", "allowLocalBinding"],
+  );
   if (network.strictAllowlist !== undefined && typeof network.strictAllowlist !== "boolean") {
     throw new Error("sandbox.network.strictAllowlist must be a boolean");
   }
+  if (network.mode !== undefined && network.mode !== "observe" && network.mode !== "strict") {
+    throw new Error('sandbox.network.mode must be "observe" or "strict"');
+  }
+  if (network.mode !== undefined && network.strictAllowlist !== undefined && (network.mode === "strict") !== network.strictAllowlist) {
+    throw new Error("sandbox.network.mode and sandbox.network.strictAllowlist cannot contradict each other");
+  }
+  if (network.allowLocalBinding !== undefined && typeof network.allowLocalBinding !== "boolean") {
+    throw new Error("sandbox.network.allowLocalBinding must be a boolean");
+  }
+  const riskDomains = network.riskDomains === undefined
+    ? undefined
+    : Object.freeze(optionalStringArray(network.riskDomains, "sandbox.network.riskDomains").map((host, index) => {
+        if (!validHost(host)) {
+          throw new Error(`sandbox.network.riskDomains[${index}] must be a valid host pattern`);
+        }
+        return host;
+      }));
+  const allowUnixSockets = network.allowUnixSockets === undefined
+    ? undefined
+    : Object.freeze(optionalStringArray(network.allowUnixSockets, "sandbox.network.allowUnixSockets").map((socketPath, index) => {
+        if (
+          (!socketPath.startsWith("/") && !socketPath.startsWith("~/")) ||
+          socketPath.split("/").includes("..") ||
+          /[*?[\]{}]/.test(socketPath)
+        ) {
+          throw new Error(`sandbox.network.allowUnixSockets[${index}] must be an absolute or ~/ literal path`);
+        }
+        return socketPath;
+      }));
+  const allowLocalPorts = network.allowLocalPorts === undefined
+    ? undefined
+    : (() => {
+        if (!Array.isArray(network.allowLocalPorts)) {
+          throw new Error("sandbox.network.allowLocalPorts must be an array");
+        }
+        return Object.freeze(network.allowLocalPorts.map((port, index) => {
+          if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error(`sandbox.network.allowLocalPorts[${index}] must be a valid port`);
+          }
+          return port;
+        }));
+      })();
 
   const rules = network.rules === undefined ? Object.freeze([]) : networkRules(network.rules);
+  const strictAllowlist = network.strictAllowlist ?? (network.mode === "strict");
+  const mode: NetworkMode = network.mode ?? (strictAllowlist ? "strict" : "observe");
   return Object.freeze({
     enabled: sandbox.enabled ?? true,
     network: Object.freeze({
+      mode,
       rules,
-      strictAllowlist: network.strictAllowlist ?? false,
+      strictAllowlist,
+      ...(riskDomains === undefined ? {} : { riskDomains }),
+      ...(allowUnixSockets === undefined ? {} : { allowUnixSockets }),
+      ...(allowLocalPorts === undefined ? {} : { allowLocalPorts }),
+      ...(network.allowLocalBinding === undefined ? {} : { allowLocalBinding: network.allowLocalBinding }),
     }),
   });
 };
@@ -92,7 +151,7 @@ const string = (value: unknown, name: string): string => {
 
 const filesystemRule = (value: unknown, index: number): FilesystemRule => {
   const rule = object(value, `filesystem.rules[${index}]`);
-  exactKeys(rule, `filesystem.rules[${index}]`, ["path", "access"], ["follow"]);
+  exactKeys(rule, `filesystem.rules[${index}]`, ["path", "access"], ["follow", "source"]);
   const access = string(rule.access, `filesystem.rules[${index}].access`);
   if (access !== "deny" && access !== "read-only" && access !== "read-write") {
     throw new Error(`filesystem.rules[${index}].access is invalid`);
@@ -104,10 +163,14 @@ const filesystemRule = (value: unknown, index: number): FilesystemRule => {
   if (rule.follow !== undefined && typeof rule.follow !== "boolean") {
     throw new Error(`filesystem.rules[${index}].follow must be a boolean`);
   }
+  if (rule.source !== undefined && rule.source !== "policy" && rule.source !== "approval") {
+    throw new Error(`filesystem.rules[${index}].source is invalid`);
+  }
   return Object.freeze({
     path,
     access,
     ...(rule.follow === undefined ? {} : { follow: rule.follow }),
+    ...(rule.source === undefined ? {} : { source: rule.source }),
   });
 };
 
@@ -118,16 +181,37 @@ const validDnsName = (host: string): boolean =>
     /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
   );
 
+const validPort = (port: string): boolean =>
+  /^(?:[1-9][0-9]{0,4})$/.test(port) && Number(port) <= 65_535;
+
 const validHost = (host: string): boolean => {
-  const separator = host.lastIndexOf(":");
-  const name = separator === -1 ? host : host.slice(0, separator);
-  const port = separator === -1 ? undefined : host.slice(separator + 1);
-  const dnsName = name.startsWith("*.") ? name.slice(2) : name;
-  if (!validDnsName(dnsName)) {
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close === -1) return false;
+
+    const inner = host.slice(1, close);
+    if (isIP(inner) !== 6) return false;
+
+    const rest = host.slice(close + 1);
+    return rest === "" || (rest.startsWith(":") && validPort(rest.slice(1)));
+  }
+
+  const firstColon = host.indexOf(":");
+  const lastColon = host.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
     return false;
   }
-  return port === undefined ||
-    /^(?:[1-9][0-9]{0,4})$/.test(port) && Number(port) <= 65_535;
+
+  const name = firstColon === -1 ? host : host.slice(0, firstColon);
+  const port = firstColon === -1 ? undefined : host.slice(firstColon + 1);
+  if (port !== undefined && !validPort(port)) return false;
+
+  if (isIP(name) === 4) return true;
+  if (name.startsWith("*.")) {
+    const base = name.slice(2);
+    return isIP(base) === 0 && validDnsName(base);
+  }
+  return validDnsName(name);
 };
 
 const networkRule = (value: unknown, index: number): NetworkRule => {
@@ -299,16 +383,28 @@ const firecrawlConfig = (value: unknown): NonNullable<ExtensionConfig["firecrawl
   throw new Error(`${label}.source is invalid`);
 };
 
+const externalAccessMode = (value: unknown, name: string): ExternalAccessMode | undefined => {
+  if (value === undefined) return undefined;
+  if (value !== "ask" && value !== "deny") {
+    throw new Error(`${name} must be "ask" or "deny"`);
+  }
+  return value;
+};
+
 export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
   try {
     const root = object(value, "config");
     exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "firecrawl"]);
     const filesystem = object(root.filesystem, "filesystem");
-    exactKeys(filesystem, "filesystem", ["rules"]);
+    exactKeys(filesystem, "filesystem", ["rules"], ["externalRead", "externalWrite"]);
+    const externalRead = externalAccessMode(filesystem.externalRead, "filesystem.externalRead");
+    const externalWrite = externalAccessMode(filesystem.externalWrite, "filesystem.externalWrite");
 
     const policy: AccessPolicy = {
       filesystem: {
         rules: filesystemRules(filesystem.rules),
+        ...(externalRead === undefined ? {} : { externalRead }),
+        ...(externalWrite === undefined ? {} : { externalWrite }),
       },
       sandbox: sandboxConfig(root.sandbox),
     };

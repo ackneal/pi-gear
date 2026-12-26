@@ -6,7 +6,7 @@
 
 - **Sandboxed Bash** through [Anthropic Sandbox Runtime](https://github.com/anthropics/sandbox-runtime) on macOS. Initialization failures block Bash instead of falling back to the host.
 - **Filesystem policy** for Pi's `read`, `edit`, and `write` tools, including path normalization and symlink-aware checks.
-- **Network policy and approvals** for sandboxed Bash.
+- **Network policy and observation** (`observe` and `strict` modes) for sandboxed Bash.
 - **Task state and Plan UI** through the `task_state` tool.
 - **Session team** with read-only researchers and reviewers, implementation workers, and configurable model defaults.
 - **LSP tools** for diagnostics, definitions, and references.
@@ -129,7 +129,7 @@ Network rules live under `sandbox.network` and use a DNS host, optional wildcard
 }
 ```
 
-Rules apply only to sandboxed Bash. `strictAllowlist` defaults to `false`, so unknown hosts require interactive approval. Set it to `true` to deny unknown hosts without prompting. When sandboxing is disabled, host Bash networking is not governed by this policy.
+Rules apply only to sandboxed Bash. `sandbox.network.mode` defaults to `"observe"` (`strictAllowlist: false`), which automatically allows and logs proxied destinations while enforcing explicit deny rules and alerting on configured `riskDomains`. Set `mode: "strict"` (or `strictAllowlist: true`) to deny unknown hosts. Direct localhost traffic bypasses the proxy. When sandboxing is disabled, host Bash networking is not governed by this policy.
 
 ## LSP configuration
 
@@ -159,7 +159,8 @@ Each extension may belong to only one server. `languageIds` must map every confi
 
 ## Commands and tools
 
-- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), filesystem/network behavior, subagent settings, and LSP availability.
+- **`/gear:sandbox`** — opens an interactive selection UI to toggle sandbox, network (`observe`/`strict`), and external read/write (`ask`/`deny`) modes (applied on restart) or authorize an external path.
+- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
 - **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
@@ -215,9 +216,12 @@ Shutdown cancels active tasks and disposes the runtime; reload creates a new run
 - Sandbox failures fail closed only when sandboxing is enabled. Explicitly disabling sandboxing opts into direct host command execution.
 - File paths are checked for traversal, symlink escape, and dangling-symlink writes, but authorization remains a preflight check and cannot eliminate all filesystem races.
 - Workspace `grep` filters content exposure through filesystem policy. Workspace `find` intentionally provides path discovery without per-file content-read filtering. Pi's builtin recursive `ls` remains outside filesystem-policy guarding.
-- Network approvals are scoped to the current sandbox generation and cleared on shutdown.
+- Network policy defaults to `observe` (allows non-denied proxied hosts and logs destinations as best-effort telemetry, flagging configured `riskDomains`). Switch to `strict` via `/gear:sandbox` to deny unlisted hosts; SRT's macOS violation monitor provides best-effort denial telemetry.
 - Researcher queries may be sent to the remote Exa and grep.app MCP services. These MCP connections are separate from sandboxed Bash network policy and approval. Understand this external trust and privacy boundary before using researcher.
-- Sandboxed Bash inherits the host process environment subject to runtime configuration; avoid exposing credentials through environment variables.
+- Sandboxed Bash launches via `/bin/sh -c` with a sanitized runtime environment (stripping secret-like variables and shell startup hooks); an active `SSH_AUTH_SOCK` Unix socket is forwarded automatically so `git` / `ssh` can authenticate through `ssh-agent` without exposing SSH private key files (`~/.ssh/id_*`, `~/.ssh/*_key`, `**/*.pem`, `**/*.key`). Avoid passing sensitive credentials through environment overrides.
+- `sandbox.network.allowLocalBinding: true` enables wildcard local bind/inbound on macOS Seatbelt; `allowLocalPorts` permits outbound localhost connections on the listed ports; `allowUnixSockets` permits explicit literal socket paths. `enableWeakerNetworkIsolation` is enabled so Go-based CLIs (such as `gh`) can reach macOS `com.apple.trustd.agent` for TLS verification while network traffic remains routed through the SRT proxy.
+- `filesystem.externalRead` and `filesystem.externalWrite` (`"ask"` or `"deny"`) and `sandbox.enabled` / `sandbox.network.mode` are frozen at session startup so `/gear:sandbox` changes take effect only after restart. Approval-derived rules are tagged `source: "approval"` and cannot override explicit `deny` or configured `read-only` restrictions.
+- Pi's native Bash/MCP/Code Mode output files are written by the host process to `os.tmpdir()` with `0o600` permissions; Gear isolates sandboxed Bash writes to the workspace and a per-session scratch directory (`TMPDIR` / `XDG_CACHE_HOME`), while enforcing explicit `deny` rules on sensitive paths (`~/.ssh/id_*`, `~/.ssh/*_key`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gcloud`, `~/.pi/agent/{auth.json,settings.json,gear/config.json,extensions}`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`). Native file tools (`read`/`edit`/`write`/`find`/`grep`) remain application-guarded for outside-workspace access, and `request_command` remains available in the main interactive session for one-shot, explicitly approved host commands (never in child sessions).
 - Sandbox Runtime currently supports macOS. LSP uses one session working directory as its workspace root and does not discover monorepo roots.
 
 ## Development

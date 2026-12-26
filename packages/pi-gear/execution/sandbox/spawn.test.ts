@@ -331,3 +331,50 @@ test("spawn error reports Command cancelled only when aborted", async () => {
     assert.equal(cleanupCalls, 1, row.name);
   }
 });
+
+test("sandbox violation annotations are emitted only when a command fails", async () => {
+  const baseConfig: SandboxRuntimeConfig = {
+    filesystem: { allowRead: [], denyRead: [], allowWrite: [], denyWrite: [] },
+    network: { allowedDomains: [], deniedDomains: [] },
+  };
+  const cases = [
+    {
+      name: "exit 0 suppresses background Seatbelt probe violations",
+      command: "true",
+      expectedExitCode: 0,
+      expectAnnotation: false,
+    },
+    {
+      name: "non-zero exit emits sandbox violation details",
+      command: "exit 1",
+      expectedExitCode: 1,
+      expectAnnotation: true,
+    },
+  ];
+
+  for (const row of cases) {
+    const chunks: string[] = [];
+    const operations = createSandboxedBashOperations(
+      {
+        isAvailable: () => true,
+        unavailableReason: () => "unused",
+        onCleanupFailure: () => assert.fail("cleanup must not fail"),
+        onExecutionPrevented: () => assert.fail("execution unexpectedly prevented"),
+        customConfigFor: async () => baseConfig,
+      },
+      {
+        wrapWithSandbox: async (command) => command,
+        annotateStderrWithSandboxFailures: (_id, stderr) => `${stderr}\n<sandbox_violations>\ndeny(1) sysctl-read kern.iossupportversion\n</sandbox_violations>`,
+        cleanupAfterCommand: () => undefined,
+      },
+    );
+
+    const result = await operations.exec(row.command, process.cwd(), {
+      onData: (data) => chunks.push(data.toString("utf8")),
+    });
+    const output = chunks.join("");
+
+    assert.equal(result.exitCode, row.expectedExitCode, row.name);
+    assert.equal(output.includes("Sandbox violation:"), row.expectAnnotation, row.name);
+  }
+});

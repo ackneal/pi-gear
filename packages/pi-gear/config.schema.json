@@ -59,17 +59,60 @@
           "description": "Network policy for sandboxed Bash.",
           "additionalProperties": false,
           "properties": {
+            "mode": {
+              "enum": ["observe", "strict"],
+              "default": "observe",
+              "description": "Network enforcement mode for sandboxed Bash: 'observe' (default) allows non-denied hosts with observation; 'strict' denies unlisted hosts."
+            },
             "strictAllowlist": {
               "type": "boolean",
               "default": false,
-              "description": "When true, denies hosts not matched by an allow rule without requesting interactive approval."
+              "description": "When true, denies hosts not matched by an allow rule (equivalent to mode: 'strict')."
             },
             "rules": {
               "type": "array",
               "default": [],
-              "description": "Allow and deny rules for hosts reached by sandboxed Bash. Unknown hosts require approval unless strictAllowlist is true.",
+              "description": "Allow and deny rules for hosts reached by sandboxed Bash.",
               "items": { "$ref": "#/$defs/networkRule" }
+            },
+            "riskDomains": {
+              "type": "array",
+              "description": "Additional host or wildcard patterns flagged as known-risk during network observation.",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "allowUnixSockets": {
+              "type": "array",
+              "description": "Absolute or ~/ literal Unix socket paths allowed inside sandboxed Bash.",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "allowLocalPorts": {
+              "type": "array",
+              "description": "Localhost TCP ports allowed for outbound connections from sandboxed Bash.",
+              "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            },
+            "allowLocalBinding": {
+              "type": "boolean",
+              "default": false,
+              "description": "Allows local port binding inside sandboxed Bash (wildcard local bind/inbound on macOS Seatbelt)."
             }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": ["mode", "strictAllowlist"],
+                "properties": {
+                  "mode": { "const": "strict" },
+                  "strictAllowlist": { "const": false }
+                }
+              },
+              {
+                "required": ["mode", "strictAllowlist"],
+                "properties": {
+                  "mode": { "const": "observe" },
+                  "strictAllowlist": { "const": true }
+                }
+              }
+            ]
           }
         }
       }
@@ -80,6 +123,16 @@
       "additionalProperties": false,
       "required": ["rules"],
       "properties": {
+        "externalRead": {
+          "enum": ["ask", "deny"],
+          "default": "ask",
+          "description": "Default policy for reads outside the workspace when no explicit rule matches."
+        },
+        "externalWrite": {
+          "enum": ["ask", "deny"],
+          "default": "ask",
+          "description": "Default policy for writes outside the workspace when no explicit rule matches."
+        },
         "rules": {
           "type": "array",
           "description": "Filesystem access rules. Paths must be unique selectors.",
@@ -154,6 +207,10 @@
         "follow": {
           "type": "boolean",
           "description": "Also applies this rule to the symlink-resolved target. Explicit deny rules on the target still take precedence."
+        },
+        "source": {
+          "enum": ["policy", "approval"],
+          "description": "Origin of the rule: explicit user policy ('policy') or interactive approval ('approval')."
         }
       }
     },
@@ -169,7 +226,7 @@
         },
         "access": {
           "enum": ["allow", "deny"],
-          "description": "Whether sandboxed Bash may connect to the matching host without approval."
+          "description": "Whether sandboxed Bash may connect to the matching host."
         }
       }
     },

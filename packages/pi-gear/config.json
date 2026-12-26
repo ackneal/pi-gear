@@ -3,7 +3,7 @@
   "version": 1,
   "sandbox": {
     "network": {
-      "strictAllowlist": false,
+      "mode": "observe",
       "rules": [
         {
           "host": "github.com",
@@ -16,7 +16,41 @@
         {
           "host": "*.githubusercontent.com",
           "access": "allow"
+        },
+        {
+          "host": "metadata.google.internal",
+          "access": "deny"
+        },
+        {
+          "host": "metadata.goog",
+          "access": "deny"
+        },
+        {
+          "host": "[fd00:ec2::254]",
+          "access": "deny"
+        },
+        {
+          "host": "100.100.100.200",
+          "access": "deny"
         }
+      ],
+      "riskDomains": [
+        "webhook.site",
+        "*.webhook.site",
+        "*.pipedream.net",
+        "*.oastify.com",
+        "*.interact.sh",
+        "*.canarytokens.com",
+        "pastebin.com",
+        "0x0.st",
+        "transfer.sh",
+        "file.io",
+        "ix.io",
+        "*.ngrok.io",
+        "*.ngrok-free.app",
+        "*.trycloudflare.com",
+        "*.loca.lt",
+        "*.serveo.net"
       ]
     }
   },
@@ -42,7 +76,11 @@
         "access": "deny"
       },
       {
-        "path": "~/.ssh",
+        "path": "~/.ssh/id_*",
+        "access": "deny"
+      },
+      {
+        "path": "~/.ssh/*_key",
         "access": "deny"
       },
       {
@@ -55,6 +93,30 @@
       },
       {
         "path": "~/.kube",
+        "access": "deny"
+      },
+      {
+        "path": "~/.npmrc",
+        "access": "deny"
+      },
+      {
+        "path": "~/.pypirc",
+        "access": "deny"
+      },
+      {
+        "path": "~/.netrc",
+        "access": "deny"
+      },
+      {
+        "path": "~/.git-credentials",
+        "access": "deny"
+      },
+      {
+        "path": "~/.docker/config.json",
+        "access": "deny"
+      },
+      {
+        "path": "~/.config/gcloud",
         "access": "deny"
       }
     ]

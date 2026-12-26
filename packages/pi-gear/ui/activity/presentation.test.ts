@@ -131,6 +131,28 @@ test("presentTool computes deterministic summaries without inventing metrics", (
       expected: { label: "Bash", target: "bun test", detailPreview: "Running tests…" },
     },
     {
+      name: "request_command uses Command label and command summary",
+      input: {
+        name: "request_command",
+        args: { command: "git push origin main" },
+        result: { content: [{ type: "text" as const, text: "Everything up-to-date" }], details: { exitCode: 0 } },
+        status: "success" as const,
+        durationMs: 850,
+      },
+      expected: { label: "Command", target: "git push origin main", summary: "850ms", detailPreview: undefined },
+    },
+    {
+      name: "request_command nonzero exit reports exit code and error line",
+      input: {
+        name: "request_command",
+        args: { command: "gh pr merge 43" },
+        result: { content: [{ type: "text" as const, text: "merge conflict" }], details: { exitCode: 1 } },
+        status: "error" as const,
+        durationMs: 1500,
+      },
+      expected: { label: "Command", target: "gh pr merge 43", summary: "exit 1 · 1.5s", detailPreview: "merge conflict", isError: true },
+    },
+    {
       name: "diagnostics zero issues",
       input: {
         name: "diagnostics",

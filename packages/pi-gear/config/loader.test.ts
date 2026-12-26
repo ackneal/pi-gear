@@ -18,7 +18,7 @@ const loadFrom = async (agentDir: string): Promise<ExtensionConfig> => {
   return JSON.parse(stdout) as ExtensionConfig;
 };
 
-test("runtime filesystem defaults include explicit temp roots and read-only Pi skills", async () => {
+test("runtime filesystem defaults include read-only Pi skills without broad /tmp grants", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-agent-dir-"));
 
   try {
@@ -28,8 +28,6 @@ test("runtime filesystem defaults include explicit temp roots and read-only Pi s
     assert.deepEqual(
       config.filesystem.rules.filter((rule) => defaultPaths.has(rule.path)),
       [
-        { path: "/tmp", access: "read-write" },
-        { path: "/private/tmp", access: "read-write" },
         { path: join(agentDir, "skills"), access: "read-only", follow: true },
       ],
     );
@@ -58,9 +56,9 @@ test("global config in ~/.pi/agent/gear takes priority over the bundled default"
   }
 });
 
-const appendTo = async (agentDir: string, host: string): Promise<ExtensionConfig> => {
+const updateModesIn = async (agentDir: string, update: Record<string, unknown>): Promise<ExtensionConfig> => {
   const loaderUrl = new URL("./loader.ts", import.meta.url).href;
-  const script = `import { appendAllowedNetworkHost } from ${JSON.stringify(loaderUrl)}; console.log(JSON.stringify(await appendAllowedNetworkHost(${JSON.stringify(host)})));`;
+  const script = `import { updateSandboxModes } from ${JSON.stringify(loaderUrl)}; console.log(JSON.stringify(await updateSandboxModes(${JSON.stringify(update)})));`;
   const { stdout } = await promisify(execFile)(
     process.execPath,
     ["--experimental-strip-types", "--input-type=module", "--eval", script],
@@ -69,7 +67,7 @@ const appendTo = async (agentDir: string, host: string): Promise<ExtensionConfig
   return JSON.parse(stdout) as ExtensionConfig;
 };
 
-const appendFsRuleTo = async (agentDir: string, rule: { path: string; access: string }): Promise<ExtensionConfig> => {
+const appendFsRuleTo = async (agentDir: string, rule: { path: string; access: string; source?: string }): Promise<ExtensionConfig> => {
   const loaderUrl = new URL("./loader.ts", import.meta.url).href;
   const script = `import { appendAllowedFilesystemRule } from ${JSON.stringify(loaderUrl)}; console.log(JSON.stringify(await appendAllowedFilesystemRule(${JSON.stringify(rule)})));`;
   const { stdout } = await promisify(execFile)(
@@ -102,16 +100,21 @@ test("appendAllowedFilesystemRule normalizes path, avoids duplicates, and upgrad
   }
 });
 
-test("appendAllowedNetworkHost normalizes host and updates config idempotently", async () => {
+test("updateSandboxModes persists sandbox/network/external modes while preserving rules", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-agent-dir-"));
 
   try {
-    const updated = await appendTo(agentDir, "DL.Google.COM");
-    assert.ok(updated.sandbox.network.rules.some((rule) => rule.host === "dl.google.com" && rule.access === "allow"));
-
-    const reloaded = await appendTo(agentDir, "dl.google.com");
-    const matching = reloaded.sandbox.network.rules.filter((rule) => rule.host === "dl.google.com");
-    assert.equal(matching.length, 1);
+    const updated = await updateModesIn(agentDir, {
+      enabled: false,
+      networkMode: "strict",
+      externalRead: "deny",
+      externalWrite: "deny",
+    });
+    assert.equal(updated.sandbox.enabled, false);
+    assert.equal(updated.sandbox.network.mode, "strict");
+    assert.equal(updated.sandbox.network.strictAllowlist, true);
+    assert.equal(updated.filesystem.externalRead, "deny");
+    assert.equal(updated.filesystem.externalWrite, "deny");
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
@@ -131,6 +134,36 @@ test("appendAllowedFilesystemRule rejects invalid rule without modifying file on
 
     const onDisk = JSON.parse(await readFile(configPath, "utf8"));
     assert.deepEqual(onDisk, { version: 1, filesystem: { rules: [] } });
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("appendAllowedFilesystemRule refuses to overwrite an existing explicit deny rule", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-agent-dir-"));
+
+  try {
+    const configPath = join(agentDir, "gear", "config.json");
+    await mkdir(dirname(configPath), { recursive: true });
+    const initial = { version: 1, filesystem: { rules: [{ path: "/secret/file.txt", access: "deny" }] } };
+    await writeFile(configPath, JSON.stringify(initial), "utf8");
+
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: "/secret/file.txt", access: "read-write" }),
+      /explicit deny/,
+    );
+
+    const onDisk = JSON.parse(await readFile(configPath, "utf8"));
+    assert.deepEqual(onDisk, initial);
+
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: join(agentDir, "auth.json"), access: "read-only" }),
+      /explicit deny/,
+    );
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: `${agentDir}/**`, access: "read-only", source: "approval" }),
+      /explicit deny/,
+    );
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }

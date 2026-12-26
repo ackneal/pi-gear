@@ -1,11 +1,15 @@
 export type FilesystemAccess = "deny" | "read-only" | "read-write";
+export type ExternalAccessMode = "ask" | "deny";
 export type NetworkAccess = "allow" | "deny";
+export type NetworkMode = "observe" | "strict";
 
 export interface FilesystemRule {
   readonly path: string;
   readonly access: FilesystemAccess;
   /** When true, the rule's access also applies to the symlink-resolved target of a matching path. */
   readonly follow?: boolean;
+  /** Distinguishes interactive approval grants from explicit policy restrictions. */
+  readonly source?: "policy" | "approval";
 }
 
 export interface NetworkRule {
@@ -16,12 +20,19 @@ export interface NetworkRule {
 export interface AccessPolicy {
   readonly filesystem: {
     readonly rules: readonly FilesystemRule[];
+    readonly externalRead?: ExternalAccessMode;
+    readonly externalWrite?: ExternalAccessMode;
   };
   readonly sandbox: {
     readonly enabled: boolean;
     readonly network: {
+      readonly mode?: NetworkMode;
       readonly rules: readonly NetworkRule[];
       readonly strictAllowlist: boolean;
+      readonly riskDomains?: readonly string[];
+      readonly allowUnixSockets?: readonly string[];
+      readonly allowLocalPorts?: readonly number[];
+      readonly allowLocalBinding?: boolean;
     };
   };
 }
@@ -49,6 +60,13 @@ export interface SubagentExtensionConfig {
 export type SecretSource =
   | { readonly source: "env"; readonly name: string }
   | { readonly source: "keychain"; readonly service: string };
+
+export interface FrozenSandboxModes {
+  readonly enabled: boolean;
+  readonly networkMode: NetworkMode;
+  readonly externalRead: ExternalAccessMode;
+  readonly externalWrite: ExternalAccessMode;
+}
 
 export interface ExtensionConfig extends AccessPolicy {
   readonly firecrawl?: { readonly apiKey?: SecretSource };
