@@ -245,14 +245,14 @@ export function setupWorkspaceMonitor(
 
   pi.on("tool_execution_start", (event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.recordStart(event.toolCallId, event.toolName);
+    state.toolTracker.recordStart(event.toolCallId, event.toolName, event.parentToolCallId);
     syncTicker();
     requestRender();
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.recordEnd(event.toolCallId, event.toolName, event.isError);
+    state.toolTracker.recordEnd(event.toolCallId, event.toolName, event.isError, event.parentToolCallId);
     syncTicker();
     requestRender();
     if (MUTATING_TOOLS.has(event.toolName)) {
