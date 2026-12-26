@@ -29,6 +29,138 @@ import {
   type ResolvedAgentDefinition,
 } from "../agents/resolver.ts";
 
+type ToolExposureMode = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+
+function normalizeExposureMode(mode: unknown): ToolExposureMode | undefined {
+  if (typeof mode !== "string") return undefined;
+  if (mode === "codemode-deferred") return "codemode";
+  return mode as ToolExposureMode;
+}
+
+export function deriveAuthorizedMcpServerConfig(
+  serverName: string,
+  rawConfig: Readonly<Record<string, unknown>>,
+  agent: ResolvedAgentDefinition,
+  options?: {
+    readonly allowCodemode?: boolean | undefined;
+    readonly allowToolSearch?: boolean | undefined;
+  },
+): Record<string, unknown> {
+  const prefix = `mcp__${serverName}__`;
+  const rawExposure = normalizeExposureMode(rawConfig.exposure);
+  const rawToolExposure = rawConfig.toolExposure && typeof rawConfig.toolExposure === "object"
+    ? (rawConfig.toolExposure as Record<string, unknown>)
+    : undefined;
+
+  const allowCodemode = options?.allowCodemode ?? isAgentToolAllowed("codemode", agent);
+  const allowToolSearch = options?.allowToolSearch ?? isAgentToolAllowed("tool_search", agent);
+  const sanitizeMode = (mode: ToolExposureMode): ToolExposureMode => {
+    if (mode === "codemode" && !allowCodemode) return "hidden";
+    if (mode === "deferred" && !allowToolSearch) return "hidden";
+    return mode;
+  };
+  const effectiveServerExposure = sanitizeMode(rawExposure ?? "codemode");
+
+  const hasRestrictiveAllowlist =
+    agent.allowedTools !== undefined ||
+    (agent.toolAllowConstraints?.length ?? 0) > 0 ||
+    agent.parentActiveTools !== undefined;
+
+  if (!hasRestrictiveAllowlist) {
+    // Denylist-only agent: fail closed on cross-server or all-server wildcards,
+    // and translate server-scoped denies directly into toolExposure overrides.
+    const deniedLocalPatterns: string[] = [];
+    for (const pat of agent.deniedTools) {
+      if (pat.includes("*")) {
+        if (pat.startsWith(prefix)) {
+          const localPattern = pat.slice(prefix.length);
+          if (localPattern.replace(/\*/g, "") === "") {
+            return { ...rawConfig, exposure: "hidden", toolExposure: {} };
+          }
+          deniedLocalPatterns.push(localPattern);
+        } else {
+          const literalPrefix = pat.slice(0, pat.indexOf("*"));
+          if (prefix.startsWith(literalPrefix)) {
+            return { ...rawConfig, exposure: "hidden", toolExposure: {} };
+          }
+        }
+      } else if (pat.startsWith(prefix)) {
+        deniedLocalPatterns.push(pat.slice(prefix.length));
+      }
+    }
+
+    const nextToolExposure: Record<string, ToolExposureMode> = {};
+    // Insert denied patterns before rawToolExposure wildcards because Pi's
+    // getMcpToolExposure returns the first matching wildcard in key insertion order.
+    for (const localPattern of deniedLocalPatterns) {
+      nextToolExposure[localPattern] = "hidden";
+    }
+    if (rawToolExposure) {
+      for (const [shortName, rawMode] of Object.entries(rawToolExposure)) {
+        const mode = normalizeExposureMode(rawMode);
+        if (!mode) continue;
+        const fullName = `${prefix}${shortName}`;
+        if (!isAgentToolAllowed(fullName, agent)) {
+          nextToolExposure[shortName] = "hidden";
+        } else if (!(shortName in nextToolExposure)) {
+          nextToolExposure[shortName] = sanitizeMode(mode);
+        }
+      }
+    }
+    return {
+      ...rawConfig,
+      exposure: effectiveServerExposure,
+      ...(Object.keys(nextToolExposure).length > 0 ? { toolExposure: nextToolExposure } : {}),
+    };
+  }
+
+  // Restricted agent: default server to hidden and explicitly expose only resolver-approved concrete tools.
+  const candidateShortNames = new Set<string>();
+  if (rawToolExposure) {
+    for (const shortName of Object.keys(rawToolExposure)) {
+      if (!shortName.includes("*")) {
+        candidateShortNames.add(shortName);
+      }
+    }
+  }
+  const collectConcrete = (list: readonly string[] | undefined) => {
+    if (!list) return;
+    for (const pattern of list) {
+      if (pattern.startsWith(prefix) && !pattern.includes("*")) {
+        candidateShortNames.add(pattern.slice(prefix.length));
+      }
+    }
+  };
+  collectConcrete(agent.allowedTools);
+  collectConcrete(agent.parentActiveTools);
+  for (const group of agent.toolAllowConstraints ?? []) {
+    collectConcrete(group);
+  }
+
+  const fallbackExposure: ToolExposureMode = rawExposure !== undefined
+    ? sanitizeMode(rawExposure)
+    : allowCodemode
+      ? "codemode"
+      : "direct";
+
+  const authorizedToolExposure: Record<string, ToolExposureMode> = {};
+  for (const shortName of candidateShortNames) {
+    const fullName = `${prefix}${shortName}`;
+    if (!isAgentToolAllowed(fullName, agent)) continue;
+    const requested = normalizeExposureMode(rawToolExposure?.[shortName]);
+    const effective = requested !== undefined ? sanitizeMode(requested) : fallbackExposure;
+    if (effective !== "hidden") {
+      authorizedToolExposure[shortName] = effective;
+    }
+  }
+
+  return {
+    ...rawConfig,
+    exposure: "hidden",
+    toolExposure: authorizedToolExposure,
+  };
+}
+
 export type SubagentUsage = {
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -283,10 +415,24 @@ export class InProcessSubagentRunner {
 
     const mcpServerEntries = Object.entries(this._agent.mcpServers);
     const hasMcpServers = mcpServerEntries.length > 0;
+    const explicitAllowlist =
+      this._agent.agentAllowedTools ??
+      (this._agent.parentActiveTools === undefined ? this._agent.allowedTools : undefined);
+    const isChildToolEligible = (toolName: string): boolean => {
+      if (!isAgentToolAllowed(toolName, this._agent)) return false;
+      return explicitAllowlist?.includes(toolName) === true;
+    };
+    const enableCodemode = isChildToolEligible("codemode");
+    const enableToolSearch = isChildToolEligible("tool_search");
 
     const extensionFactories: ExtensionFactory[] = [...(this._options.extensionFactories ?? [])];
+    if (enableCodemode) {
+      extensionFactories.push(createCodemodeExtension({ models: false }));
+    }
+    if (enableToolSearch) {
+      extensionFactories.push(createToolSearchExtension());
+    }
     if (hasMcpServers) {
-      extensionFactories.push(createCodemodeExtension(), createToolSearchExtension());
       extensionFactories.push(createMcpExtension({
         // Only this agent's registered servers belong to the child.
         loadConfig: () => ({ servers: [], errors: [] }),
@@ -296,7 +442,16 @@ export class InProcessSubagentRunner {
     extensionFactories.push((childPi: ExtensionAPI) => {
       if (hasMcpServers) {
         for (const [name, config] of mcpServerEntries) {
-          childPi.registerMcpServer(name, config as any);
+          const authorizedConfig = deriveAuthorizedMcpServerConfig(
+            name,
+            config as Record<string, unknown>,
+            this._agent,
+            {
+              allowCodemode: enableCodemode,
+              allowToolSearch: enableToolSearch,
+            },
+          );
+          childPi.registerMcpServer(name, authorizedConfig as any);
         }
       }
 

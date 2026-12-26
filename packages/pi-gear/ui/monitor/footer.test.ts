@@ -170,6 +170,59 @@ test("renderFooterLine2 and renderMonitorFooter preserve native Line 2 stats and
   assert.equal(lines[2], "ext-a ext-b");
 });
 
+test("renderFooterLine2 displays CH0.0% on cold cache-reporting turns and hides CH when cacheHitRate is undefined", () => {
+  const coldSnapshot = makeSnapshot({
+    sessionUsage: {
+      input: 1000,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheHitRate: 0,
+      cost: 0.01,
+      contextTokens: 1100,
+      contextPercent: 0.6,
+      contextWindow: 200000,
+      turns: 1,
+    },
+  });
+  const coldLine2 = renderFooterLine2(coldSnapshot, mockTheme, 120);
+  assert.ok(coldLine2.includes("CH0.0%"), coldLine2);
+
+  const unavailableSnapshot = makeSnapshot({
+    sessionUsage: {
+      input: 1000,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cacheHitRate: undefined,
+      cost: 0.01,
+      contextTokens: 1100,
+      contextPercent: 0.6,
+      contextWindow: 200000,
+      turns: 1,
+    },
+  });
+  const unavailableLine2 = renderFooterLine2(unavailableSnapshot, mockTheme, 120);
+  assert.ok(!unavailableLine2.includes("CH"), unavailableLine2);
+});
+
+test("renderFooterLine1 displays nested tool activity when nested calls are present", () => {
+  const snapshot = makeSnapshot({
+    tools: {
+      total: 2,
+      errors: 0,
+      activeTools: [],
+      nestedTotal: 5,
+      nestedErrors: 1,
+      activeNestedTools: ["read"],
+      nestedPartial: true,
+    },
+  });
+
+  const line1 = renderFooterLine1(snapshot, mockTheme, 160, 70_000);
+  assert.ok(line1.endsWith("↻ step 2 · ⚙ activity 2 (100%) · ↳ 5++1/1!"), line1);
+});
+
 test("monitor footer renders active team status and toggles on mouse click inside its hit range", () => {
   let expanded = false;
   let toggles = 0;

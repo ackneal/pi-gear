@@ -85,14 +85,28 @@ async function authorizeRoot(
   label: string,
   ctx: ExtensionContext,
   signal?: AbortSignal,
+  nested = false,
 ): Promise<RootAuthorization> {
   const initial = await access.authorize(root, "read");
   if (initial.decision === "deny") throw new Error("Access is not permitted.");
   if (initial.decision === "allow") return { authorization: initial, approvedAsk: false };
 
-  const authorization = await access.request(root, "read", label, ctx, signal);
+  const authorization = await access.request(
+    root,
+    "read",
+    label,
+    ctx,
+    signal,
+    nested ? { allowPrompt: false } : undefined,
+  );
   if (authorization.decision === "deny") throw new Error("Access is not permitted.");
-  if (authorization.decision === "ask") throw new Error("Outside-workspace access was denied.");
+  if (authorization.decision === "ask") {
+    throw new Error(
+      nested
+        ? "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first."
+        : "Outside-workspace access was denied.",
+    );
+  }
   return { authorization, approvedAsk: true };
 }
 
@@ -145,6 +159,7 @@ async function executeFind(
   limit: number,
   runExternal: (root: string) => ReturnType<ReturnType<typeof createFindToolDefinition>["execute"]>,
   signal?: AbortSignal,
+  nested = false,
 ) {
   const requestedRoot = resolve(search.root, rawPath ?? ".");
   if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
@@ -152,7 +167,7 @@ async function executeFind(
     return workspaceFind(search, requestedRoot, pattern, limit);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "find", ctx, signal);
+  const root = await authorizeRoot(access, requestedRoot, "find", ctx, signal, nested);
   return runExternal(root.authorization.path);
 }
 
@@ -305,7 +320,14 @@ async function nativeGrepOutput(
   return formatGrep(matches.slice(0, limit), limit, matches.length <= limit);
 }
 
-async function executeGrep(search: WorkspaceSearch, access: FilesystemAccess, ctx: ExtensionContext, input: GrepInput, signal?: AbortSignal) {
+async function executeGrep(
+  search: WorkspaceSearch,
+  access: FilesystemAccess,
+  ctx: ExtensionContext,
+  input: GrepInput,
+  signal?: AbortSignal,
+  nested = false,
+) {
   const requestedRoot = resolve(search.root, input.path ?? ".");
   if (await isWithinCanonicalWorkspace(search, access, requestedRoot)) {
     const info = await pathInfo(requestedRoot);
@@ -314,33 +336,69 @@ async function executeGrep(search: WorkspaceSearch, access: FilesystemAccess, ct
       : nativeGrepOutput(requestedRoot, access, input, signal);
   }
 
-  const root = await authorizeRoot(access, requestedRoot, "grep", ctx, signal);
+  const root = await authorizeRoot(access, requestedRoot, "grep", ctx, signal, nested);
   await pathInfo(root.authorization.path);
   return nativeGrepOutput(root.authorization.path, approvedRootAccess(access, root), input, signal);
 }
 
+const nestedCallIdsByExtension = new WeakMap<ExtensionAPI, Set<string>>();
+
+function getNestedCallIds(pi: ExtensionAPI): Set<string> {
+  let nestedCallIds = nestedCallIdsByExtension.get(pi);
+  if (nestedCallIds !== undefined) return nestedCallIds;
+
+  nestedCallIds = new Set<string>();
+  nestedCallIdsByExtension.set(pi, nestedCallIds);
+  if (typeof pi.on === "function") {
+    pi.on("tool_call", (event) => {
+      if (event.parentToolCallId !== undefined && (event.toolName === "find" || event.toolName === "grep")) {
+        nestedCallIds.add(event.toolCallId);
+      }
+    });
+    pi.on("tool_execution_end", (event) => {
+      nestedCallIds.delete(event.toolCallId);
+    });
+    pi.on("session_start", () => {
+      nestedCallIds.clear();
+    });
+    pi.on("session_shutdown", () => {
+      nestedCallIds.clear();
+    });
+  }
+  return nestedCallIds;
+}
+
 export function registerWorkspaceTools(pi: ExtensionAPI, search: WorkspaceSearch, access: FilesystemAccess): void {
+  const nestedCallIds = getNestedCallIds(pi);
+
   const builtinFind = createFindToolDefinition(search.root);
   const findUi = workspaceToolRenderers("find");
   pi.registerTool({
     ...builtinFind,
     ...findUi,
     parameters: findParameters,
-    execute: async (id, { pattern, path, limit }, signal, onUpdate, ctx) =>
-      executeFind(
-        search,
-        access,
-        ctx,
-        pattern,
-        path,
-        limit ?? DEFAULT_FIND_LIMIT,
-        (root) => builtinFind.execute(id, {
+    execute: async (id, { pattern, path, limit }, signal, onUpdate, ctx) => {
+      const nested = nestedCallIds.has(id);
+      try {
+        return await executeFind(
+          search,
+          access,
+          ctx,
           pattern,
-          path: root,
-          ...(limit === undefined ? {} : { limit }),
-        }, signal, onUpdate, ctx),
-        signal,
-      ),
+          path,
+          limit ?? DEFAULT_FIND_LIMIT,
+          (root) => builtinFind.execute(id, {
+            pattern,
+            path: root,
+            ...(limit === undefined ? {} : { limit }),
+          }, signal, onUpdate, ctx),
+          signal,
+          nested,
+        );
+      } finally {
+        nestedCallIds.delete(id);
+      }
+    },
   });
 
   const grep = createGrepToolDefinition(search.root);
@@ -351,8 +409,14 @@ export function registerWorkspaceTools(pi: ExtensionAPI, search: WorkspaceSearch
     renderCall: grepUi.renderCall as any,
     renderResult: grepUi.renderResult as any,
     parameters: grepParameters,
-    execute: async (_id, input, signal, _onUpdate, ctx) =>
-      executeGrep(search, access, ctx, input, signal),
+    execute: async (id, input, signal, _onUpdate, ctx) => {
+      const nested = nestedCallIds.has(id);
+      try {
+        return await executeGrep(search, access, ctx, input, signal, nested);
+      } finally {
+        nestedCallIds.delete(id);
+      }
+    },
   });
 
   pi.setActiveTools([...new Set([...pi.getActiveTools(), "find", "grep"])]);

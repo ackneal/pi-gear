@@ -20,7 +20,7 @@ Install pi-gear through Pi's package manager:
 pi install git:github.com/ackneal/pi-gear
 ```
 
-Requirements: Node.js 22.19 or newer, Bun 1.3.13, Pi coding-agent and pi-tui >=1.0.0 <2.0.0, and macOS when sandboxing is enabled. Both `node` and `bun` must be on `PATH` when Pi starts (including when Pi is launched from an editor or GUI).
+Requirements: Node.js 22.19 or newer, Bun 1.3.13, Pi coding-agent and pi-tui >=1.11.0 <2.0.0, and macOS when sandboxing is enabled. Both `node` and `bun` must be on `PATH` when Pi starts (including when Pi is launched from an editor or GUI).
 
 Pi's git install flow runs `npm install` in its managed checkout, so pi-gear's package dependencies—including `@ff-labs/fff-bun` and its platform-specific native package—are installed automatically. It does not install the Bun runtime itself. You do not need to run `bun install` in pi-gear's checkout.
 
@@ -210,6 +210,15 @@ An agent definition describes a role and its policies. Resolving it applies defi
 Rostrix also supports standalone delegation. When enabled, its `delegate` tool returns a `taskId` for `subagent_observe` or `subagent_cancel`, and background notifications follow each task's `wakeOn` settings. Rostrix retains up to 100 settled task records in memory by default; SDK callers can set `TaskControllerOptions.maxRetainedTasks` to a positive integer. Gear's board tools use post sequences and `detailRef` values instead of task IDs.
 
 Shutdown cancels active tasks and disposes the runtime; reload creates a new runtime.
+
+## Native Pi Code Mode and harness efficiency
+
+pi-gear uses Pi 1.11.0's native primitives rather than replacing Pi's agent loop, tools, or compaction:
+
+- **Cache-aware prompt composition:** Gear writes its static Plan/Team policy into Pi's native `systemPromptOptions.sections.pi_gear_context` (removing it when inactive) instead of forcing a full system prompt replacement, preserving prompt-cache prefixes and explicit external `forceSystemPrompt` overrides.
+- **Session metrics and benchmark harness:** `setupWorkspaceMonitor` (`ui/monitor/index.ts`) attaches `SessionMetricsObserver` (`ui/monitor/metrics.ts`) in live sessions alongside `ui/monitor/state.ts`. They track weighted session cache hit rate (returning `undefined` when provider cache fields are unavailable), separate outer model-visible tool calls from nested executions (`nestedCalls`), distinguish outer cumulative duration, nested cumulative duration, and parallel critical path, and aggregate Main and child sessions without storing raw prompts, paths, or result content. `packages/pi-gear/benchmarks/harness.ts` provides a repeatable local benchmark fixture for cold/warm A/B runs.
+- **Opt-in Code Mode:** Native Code Mode remains opt-in in Main sessions (for example `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, `codemode.inlineBudget: 0` in Pi settings), preserving direct tools rather than defaulting to `"only"`. Child sessions decouple Code Mode eligibility from MCP presence, default to `models: false`, enforce resolver-authorized default-hidden MCP exposure, mark mutating control-plane tools (`team`, `team_board_post`, `task_state`, `request_command`, `delegate`, `task_cancel`, `task_wait`) as `model-only`, and fail closed on nested outside-workspace Ask prompts (`read`, `edit`, `write`, `find`, `grep`). Subagent Code Mode remains opt-in and disabled by default for roles whose ownership boundaries are still tracked under #40. Note that Pi's native Bash/MCP/Code Mode output spills write to `os.tmpdir()`, which remains a rollout-gate caveat under `#39` filesystem policy for external reads until spill paths are explicitly scoped.
+- **Tool output efficiency (deferred):** No universal output compressor or speculative projection is enabled by default. Use native Pi truncation/spills, FFF/LSP limits, Team Board `detailRef`, and opt-in Code Mode filtering first; add narrowly scoped deterministic projections only when live benchmark measurements justify them.
 
 ## Security behavior and limitations
 

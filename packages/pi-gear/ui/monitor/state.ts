@@ -7,6 +7,10 @@ export interface ToolStatsSnapshot {
   readonly total: number;
   readonly errors: number;
   readonly activeTools: readonly string[];
+  readonly nestedTotal?: number | undefined;
+  readonly nestedErrors?: number | undefined;
+  readonly activeNestedTools?: readonly string[] | undefined;
+  readonly nestedPartial?: boolean | undefined;
 }
 
 export interface SessionUsageSnapshot {
@@ -16,6 +20,7 @@ export interface SessionUsageSnapshot {
   readonly cacheRead: number;
   readonly cacheWrite: number;
   readonly cost: number;
+  /** Weighted session cache hit rate across cache-reporting turns; undefined when unavailable. */
   readonly cacheHitRate?: number | undefined;
   readonly contextTokens: number | null;
   readonly contextWindow: number;
@@ -51,10 +56,23 @@ export interface MonitorSnapshot {
 }
 
 export interface ToolStatsTracker {
-  recordStart(toolCallId: string, toolName: string): void;
-  recordEnd(toolCallId: string, toolName: string, isError: boolean): void;
+  recordStart(toolCallId: string, toolName: string, parentToolCallId?: string): void;
+  recordEnd(toolCallId: string, toolName: string, isError: boolean, parentToolCallId?: string): void;
+  clearActive(): void;
   resetFromEntries(entries: readonly SessionEntryLike[]): void;
   snapshot(): ToolStatsSnapshot;
+}
+
+export interface NestedToolCallRecordLike {
+  readonly id?: string | undefined;
+  readonly name?: string | undefined;
+  readonly status?: "ok" | "error" | "unfinished" | undefined;
+  readonly durationMs?: number | undefined;
+}
+
+export interface NestedToolCallsLike {
+  readonly calls?: readonly NestedToolCallRecordLike[] | undefined;
+  readonly complete?: boolean | undefined;
 }
 
 export interface SessionEntryLike {
@@ -65,6 +83,7 @@ export interface SessionEntryLike {
     readonly usage?: UsageLike | undefined;
     readonly toolName?: string | undefined;
     readonly isError?: boolean | undefined;
+    readonly nestedCalls?: NestedToolCallsLike | undefined;
   } | undefined;
 }
 
@@ -94,40 +113,111 @@ export function formatCwd(cwd: string, home?: string): string {
   return rel === "" ? "~" : `~${sep}${rel}`;
 }
 
+const MAX_SEEN_TOOL_IDS = 2048;
+
 export function createToolStatsTracker(): ToolStatsTracker {
-  const active = new Map<string, string>();
+  const activeOuter = new Map<string, string>();
+  const activeNested = new Map<string, { readonly toolName: string; readonly parentToolCallId: string }>();
+  const completedIds = new Set<string>();
   let total = 0;
   let errors = 0;
+  let nestedTotal = 0;
+  let nestedErrors = 0;
+  let nestedPartial = false;
 
-  const recordToolResult = (isError: boolean) => {
+  const rememberCompleted = (toolCallId: string): boolean => {
+    if (completedIds.has(toolCallId)) return false;
+    completedIds.add(toolCallId);
+    if (completedIds.size > MAX_SEEN_TOOL_IDS) {
+      const oldest = completedIds.values().next().value;
+      if (oldest !== undefined) completedIds.delete(oldest);
+    }
+    return true;
+  };
+
+  const recordOuterResult = (isError: boolean) => {
     total += 1;
     if (isError) errors += 1;
   };
 
+  const recordNestedResult = (isError: boolean) => {
+    nestedTotal += 1;
+    if (isError) nestedErrors += 1;
+  };
+
+  const pruneOrphanedNested = (parentToolCallId: string) => {
+    for (const [id, entry] of activeNested.entries()) {
+      if (entry.parentToolCallId === parentToolCallId) {
+        activeNested.delete(id);
+      }
+    }
+  };
+
   return {
-    recordStart(toolCallId, toolName) {
-      active.set(toolCallId, toolName);
+    recordStart(toolCallId, toolName, parentToolCallId) {
+      if (parentToolCallId !== undefined) {
+        activeNested.set(toolCallId, { toolName, parentToolCallId });
+      } else {
+        activeOuter.set(toolCallId, toolName);
+      }
     },
-    recordEnd(toolCallId, _toolName, isError) {
-      active.delete(toolCallId);
-      recordToolResult(isError);
+    recordEnd(toolCallId, _toolName, isError, parentToolCallId) {
+      if (parentToolCallId !== undefined) {
+        activeNested.delete(toolCallId);
+        if (!rememberCompleted(toolCallId)) return;
+        recordNestedResult(isError);
+      } else {
+        activeOuter.delete(toolCallId);
+        pruneOrphanedNested(toolCallId);
+        if (!rememberCompleted(toolCallId)) return;
+        recordOuterResult(isError);
+      }
+    },
+    clearActive() {
+      activeOuter.clear();
+      activeNested.clear();
     },
     resetFromEntries(entries) {
-      active.clear();
+      activeOuter.clear();
+      activeNested.clear();
+      completedIds.clear();
       total = 0;
       errors = 0;
+      nestedTotal = 0;
+      nestedErrors = 0;
+      nestedPartial = false;
 
       for (const entry of entries) {
         if (entry.type !== "message" || entry.message?.role !== "toolResult") continue;
         if (!entry.message.toolName) continue;
-        recordToolResult(Boolean(entry.message.isError));
+        recordOuterResult(Boolean(entry.message.isError));
+
+        const nested = entry.message.nestedCalls;
+        if (nested) {
+          if (nested.complete === false) nestedPartial = true;
+          for (const call of nested.calls ?? []) {
+            if (call.status === "unfinished") {
+              nestedPartial = true;
+              continue;
+            }
+            recordNestedResult(call.status === "error");
+          }
+        }
       }
     },
     snapshot() {
       return {
         total,
         errors,
-        activeTools: [...active.values()],
+        activeTools: [...activeOuter.values()],
+        ...(nestedTotal > 0 || activeNested.size > 0 || nestedPartial
+          ? {
+              nestedTotal,
+              nestedErrors,
+              activeNestedTools: [...activeNested.values()].map((entry) => entry.toolName),
+              ...(nestedPartial ? { nestedPartial: true } : {}),
+            }
+          : {}),
       };
     },
   };
@@ -144,7 +234,9 @@ export function summarizeSessionUsage(
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
-  let cacheHitRate: number | undefined;
+  let cacheReportedPromptTokens = 0;
+  let cacheReportedReadTokens = 0;
+  let hasCacheData = false;
 
   const add = (usage: UsageLike | undefined) => {
     if (!usage) return;
@@ -163,8 +255,15 @@ export function summarizeSessionUsage(
       if (entry.message.usage) {
         const u = entry.message.usage;
         add(u);
-        const promptTokens = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-        cacheHitRate = promptTokens > 0 ? ((u.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+        const reportsCache = u.cacheRead !== undefined || u.cacheWrite !== undefined;
+        if (reportsCache) {
+          const promptTokens = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+          if (promptTokens > 0) {
+            hasCacheData = true;
+            cacheReportedPromptTokens += promptTokens;
+            cacheReportedReadTokens += u.cacheRead ?? 0;
+          }
+        }
       }
     } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
       add(entry.message.usage);
@@ -172,6 +271,10 @@ export function summarizeSessionUsage(
       add(entry.usage);
     }
   }
+
+  const cacheHitRate = hasCacheData && cacheReportedPromptTokens > 0
+    ? (cacheReportedReadTokens / cacheReportedPromptTokens) * 100
+    : undefined;
 
   return {
     turns,
