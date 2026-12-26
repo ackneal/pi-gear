@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { normalizeTempAlias } from "./config.ts";
+import { hasActiveSshAuthSock, normalizeTempAlias } from "./config.ts";
 import { SandboxController, type SandboxManagerLike } from "./controller.ts";
 
 test("sandbox lifecycle serializes shutdown behind an in-flight start", { skip: process.platform !== "darwin" }, async () => {
@@ -128,5 +128,66 @@ test("customConfigFor merges dynamic session approvals into sandbox filesystem a
     await rm(workspace, { recursive: true, force: true });
     await rm(projectDir, { recursive: true, force: true });
     await rm(readonlyDir, { recursive: true, force: true });
+  }
+});
+
+test("forChildSession isolates readOnly and sessionTempDir overrides without mutating parent config", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "pi-gear-child-ws-"));
+  const childTemp = await mkdtemp(join(tmpdir(), "pi-gear-child-tmp-"));
+  const manager: SandboxManagerLike = {
+    isSandboxingEnabled: () => false,
+    isSupportedPlatform: () => true,
+    checkDependenciesAsync: async () => ({ errors: [] }),
+    initialize: async () => undefined,
+    reset: async () => undefined,
+  };
+  const controller = new SandboxController(
+    manager,
+    async () => ({
+      version: 1,
+      filesystem: { rules: [] },
+      sandbox: { enabled: true, network: { mode: "observe", rules: [], strictAllowlist: false } },
+    }),
+    (baseRules) => baseRules,
+  );
+  const ctx = {
+    cwd: workspace,
+    hasUI: false,
+    ui: { confirm: async () => false, notify: () => undefined },
+  } as unknown as ExtensionContext;
+
+  try {
+    await controller.start(ctx);
+    const child = controller.forChildSession({ readOnly: true, sessionTempDir: childTemp });
+    assert.equal(child.status().enabled, true);
+
+    const parentConfig = await (controller as any).sessionConfig();
+    const childConfig = await (controller as any).sessionConfig({ readOnly: true, sessionTempDir: childTemp });
+
+    assert.ok(parentConfig.filesystem.allowWrite.includes(normalizeTempAlias(workspace)));
+    assert.deepEqual(childConfig.filesystem.allowWrite, [normalizeTempAlias(childTemp)]);
+    assert.ok(childConfig.filesystem.denyWrite.includes(normalizeTempAlias(workspace)));
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+    await rm(childTemp, { recursive: true, force: true });
+  }
+});
+
+test("hasActiveSshAuthSock returns false when SSH_AUTH_SOCK is missing or not a socket", () => {
+  const original = process.env.SSH_AUTH_SOCK;
+  try {
+    delete process.env.SSH_AUTH_SOCK;
+    assert.equal(hasActiveSshAuthSock(), false);
+
+    process.env.SSH_AUTH_SOCK = "/nonexistent/ssh-agent.sock";
+    assert.equal(hasActiveSshAuthSock(), false);
+
+    process.env.SSH_AUTH_SOCK = tmpdir();
+    assert.equal(hasActiveSshAuthSock(), false);
+  } finally {
+    if (original === undefined) delete process.env.SSH_AUTH_SOCK;
+    else process.env.SSH_AUTH_SOCK = original;
   }
 });

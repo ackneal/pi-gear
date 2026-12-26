@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { formatDoctor } from "../../commands/doctor.ts";
+import { parseExtensionConfig } from "../../config/index.ts";
+import { setupExecution } from "../index.ts";
 import { setupSandbox } from "./index.ts";
 
 const enabled = {
@@ -96,4 +98,67 @@ test("doctor reports disabled sandbox separately from unavailable", () => {
   assert.match(output, /Bash: host \(sandbox disabled\)/);
   assert.match(output, /Network: not applied; Bash runs on the host/);
   assert.doesNotMatch(output, /Reason:/);
+});
+
+test("setupExecution preserves inherited frozenModes for child sessions and scopes request_command to main sandboxed sessions", async () => {
+  const cases = [
+    {
+      name: "main session with enabled sandbox registers request_command",
+      child: false,
+      diskSandboxEnabled: true,
+      frozenModes: undefined,
+      expectRequestCommand: true,
+      expectFrozenEnabled: true,
+      expectFrozenNetwork: "observe" as const,
+    },
+    {
+      name: "child session keeps parent frozenModes even when disk config changed",
+      child: true,
+      diskSandboxEnabled: false,
+      frozenModes: { enabled: true, networkMode: "strict" as const, externalRead: "deny" as const, externalWrite: "deny" as const },
+      expectRequestCommand: false,
+      expectFrozenEnabled: true,
+      expectFrozenNetwork: "strict" as const,
+    },
+    {
+      name: "main session with disabled sandbox omits request_command",
+      child: false,
+      diskSandboxEnabled: false,
+      frozenModes: undefined,
+      expectRequestCommand: false,
+      expectFrozenEnabled: false,
+      expectFrozenNetwork: "observe" as const,
+    },
+  ];
+
+  for (const row of cases) {
+    const tools: string[] = [];
+    const pi = {
+      on: () => undefined,
+      registerTool: (tool: { name: string }) => { tools.push(tool.name); },
+      registerCommand: () => undefined,
+    } as unknown as ExtensionAPI;
+
+    const diskConfig = parseExtensionConfig({
+      version: 1,
+      filesystem: { externalRead: "ask", externalWrite: "ask", rules: [] },
+      sandbox: { enabled: row.diskSandboxEnabled, network: { mode: "observe", rules: [] } },
+    });
+
+    const execution = setupExecution(pi, diskConfig, {
+      child: row.child,
+      frozenModes: row.frozenModes,
+    });
+    try {
+      assert.equal(tools.includes("request_command"), row.expectRequestCommand, row.name);
+      assert.equal(execution.frozenModes.enabled, row.expectFrozenEnabled, row.name);
+      assert.equal(execution.frozenModes.networkMode, row.expectFrozenNetwork, row.name);
+      if (row.frozenModes) {
+        assert.equal(execution.frozenModes.externalRead, row.frozenModes.externalRead, row.name);
+        assert.equal(execution.frozenModes.externalWrite, row.frozenModes.externalWrite, row.name);
+      }
+    } finally {
+      await execution.shutdown();
+    }
+  }
 });

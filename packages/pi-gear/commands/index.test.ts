@@ -65,6 +65,27 @@ test("doctor formats configured LSP server statuses", () => {
   ].join("\n"));
 });
 
+test("doctor reports strict network allowlist mode accurately", () => {
+  const output = formatDoctor(
+    {
+      ...sandboxStatus,
+      network: {
+        allowedDomains: ["api.github.com"],
+        deniedDomains: ["evil.example"],
+        strictAllowlist: true,
+      },
+    },
+    [],
+    [],
+    "darwin",
+  );
+
+  assert.match(output, /Network mode: strict \(allowlist enforced; direct localhost bypasses proxy\)/);
+  assert.match(output, /Network allow: api\.github\.com/);
+  assert.match(output, /Network deny: evil\.example/);
+  assert.match(output, /Network other hosts: denied/);
+});
+
 test("doctor reports workspace search health without normal-session status noise", () => {
   const output = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], {
     version: "0.10.5",

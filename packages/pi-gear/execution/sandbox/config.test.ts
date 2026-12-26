@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -298,6 +298,40 @@ test("createSandboxConfig compiles explicit secret denyRead, default-deny write,
     assert.ok(!carveOut.filesystem.allowWrite?.includes(`${workspace}/.env`));
     assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/.env`));
     assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/secret.conf`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("createEffectiveSandboxConfig excludes symlink-followed targets covered by explicit deny rules", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-follow-deny-")));
+  const workspace = join(root, "workspace");
+  const allowedTarget = join(root, "allowed-target");
+  const deniedTarget = join(root, "denied-target");
+  try {
+    await Promise.all([mkdir(workspace), mkdir(allowedTarget), mkdir(deniedTarget)]);
+    await Promise.all([
+      symlink(allowedTarget, join(workspace, "link-allowed")),
+      symlink(deniedTarget, join(workspace, "link-denied")),
+    ]);
+
+    const effective = await createEffectiveSandboxConfig(workspace, {
+      filesystem: {
+        rules: [
+          { path: `${workspace}/link-allowed`, access: "read-write", follow: true },
+          { path: `${workspace}/link-denied`, access: "read-write", follow: true },
+          { path: `${deniedTarget}/**`, access: "deny" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    });
+
+    assert.ok(effective.filesystem.allowWrite?.includes(allowedTarget));
+    assert.ok(!effective.filesystem.allowWrite?.includes(deniedTarget));
+    assert.ok(effective.filesystem.denyWrite?.includes(`${deniedTarget}/**`));
+    assert.ok(effective.filesystem.denyRead?.includes(`${deniedTarget}/**`));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
