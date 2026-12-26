@@ -175,8 +175,9 @@ export const appendAllowedFilesystemRule = async (
     const existingRules = Array.isArray(filesystem.rules)
       ? filesystem.rules as Array<{ path?: string; access?: string; follow?: boolean; source?: string }>
       : [];
+    const effectiveExistingRules = [...runtimeFilesystemDefaults, ...existingRules];
 
-    const existing = existingRules.find((r) =>
+    const existing = effectiveExistingRules.find((r) =>
       r?.path !== undefined && (
         normalizeFilesystemRulePath(r.path, options.home) === normalizedPath ||
         canonicalAliasPath(r.path, options.home) === candidateCanonical
@@ -189,7 +190,7 @@ export const appendAllowedFilesystemRule = async (
       throw new Error(`Cannot override explicit read-only restriction for ${normalizedPath}`);
     }
     if (rule.source === "approval") {
-      const overlappingDeny = existingRules.find((r) =>
+      const overlappingDeny = effectiveExistingRules.find((r) =>
         r?.path !== undefined &&
         r.access === "deny" &&
         !r.path.startsWith("**/") &&

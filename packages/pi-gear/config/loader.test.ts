@@ -67,7 +67,7 @@ const updateModesIn = async (agentDir: string, update: Record<string, unknown>):
   return JSON.parse(stdout) as ExtensionConfig;
 };
 
-const appendFsRuleTo = async (agentDir: string, rule: { path: string; access: string }): Promise<ExtensionConfig> => {
+const appendFsRuleTo = async (agentDir: string, rule: { path: string; access: string; source?: string }): Promise<ExtensionConfig> => {
   const loaderUrl = new URL("./loader.ts", import.meta.url).href;
   const script = `import { appendAllowedFilesystemRule } from ${JSON.stringify(loaderUrl)}; console.log(JSON.stringify(await appendAllowedFilesystemRule(${JSON.stringify(rule)})));`;
   const { stdout } = await promisify(execFile)(
@@ -155,6 +155,15 @@ test("appendAllowedFilesystemRule refuses to overwrite an existing explicit deny
 
     const onDisk = JSON.parse(await readFile(configPath, "utf8"));
     assert.deepEqual(onDisk, initial);
+
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: join(agentDir, "auth.json"), access: "read-only" }),
+      /explicit deny/,
+    );
+    await assert.rejects(
+      () => appendFsRuleTo(agentDir, { path: `${agentDir}/**`, access: "read-only", source: "approval" }),
+      /explicit deny/,
+    );
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }

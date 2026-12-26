@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { validFilesystemSelector } from "./selectors.ts";
 import type {
   AccessPolicy,
@@ -180,16 +181,37 @@ const validDnsName = (host: string): boolean =>
     /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label),
   );
 
+const validPort = (port: string): boolean =>
+  /^(?:[1-9][0-9]{0,4})$/.test(port) && Number(port) <= 65_535;
+
 const validHost = (host: string): boolean => {
-  const separator = host.lastIndexOf(":");
-  const name = separator === -1 ? host : host.slice(0, separator);
-  const port = separator === -1 ? undefined : host.slice(separator + 1);
-  const dnsName = name.startsWith("*.") ? name.slice(2) : name;
-  if (!validDnsName(dnsName)) {
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close === -1) return false;
+
+    const inner = host.slice(1, close);
+    if (isIP(inner) !== 6) return false;
+
+    const rest = host.slice(close + 1);
+    return rest === "" || (rest.startsWith(":") && validPort(rest.slice(1)));
+  }
+
+  const firstColon = host.indexOf(":");
+  const lastColon = host.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
     return false;
   }
-  return port === undefined ||
-    /^(?:[1-9][0-9]{0,4})$/.test(port) && Number(port) <= 65_535;
+
+  const name = firstColon === -1 ? host : host.slice(0, firstColon);
+  const port = firstColon === -1 ? undefined : host.slice(firstColon + 1);
+  if (port !== undefined && !validPort(port)) return false;
+
+  if (isIP(name) === 4) return true;
+  if (name.startsWith("*.")) {
+    const base = name.slice(2);
+    return isIP(base) === 0 && validDnsName(base);
+  }
+  return validDnsName(name);
 };
 
 const networkRule = (value: unknown, index: number): NetworkRule => {

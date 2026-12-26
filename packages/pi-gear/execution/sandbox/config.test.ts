@@ -239,7 +239,7 @@ test("a failing temp dir source degrades to a warning", async () => {
   assert.match(failed.warning ?? "", /getconf exploded/);
 });
 
-test("createSandboxConfig compiles default-deny read allowlist, external protected patterns, and readOnly mode", async () => {
+test("createSandboxConfig compiles explicit sensitive denyRead, default-deny write, external protected patterns, and readOnly mode", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-resource-config-")));
   const workspace = join(root, "workspace");
   const external = join(root, "external");
@@ -257,10 +257,8 @@ test("createSandboxConfig compiles default-deny read allowlist, external protect
     };
 
     const rw = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch") });
-    assert.ok(rw.filesystem.denyRead?.includes("/"));
-    assert.ok(rw.filesystem.allowRead?.includes(workspace));
-    assert.ok(rw.filesystem.allowRead?.includes(external));
-  assert.ok(!rw.filesystem.allowRead?.includes(`${external}/**`));
+    assert.ok(!rw.filesystem.denyRead?.includes("/"));
+    assert.deepEqual(rw.filesystem.allowRead, []);
     assert.ok(rw.filesystem.denyRead?.includes(`${external}/**/.env`));
     assert.ok(rw.filesystem.denyWrite?.includes(`${external}/**/*.key`));
     assert.ok(rw.filesystem.denyWrite?.includes("/tmp/claude"));
@@ -268,6 +266,25 @@ test("createSandboxConfig compiles default-deny read allowlist, external protect
     const ro = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch"), readOnly: true });
     assert.deepEqual(ro.filesystem.allowWrite, [join(root, "scratch")]);
     assert.ok(ro.filesystem.denyWrite?.includes(workspace));
+
+    // Glob deny rules strip matching allowWrite entries so SRT cannot carve them out.
+    const carveOutPolicy: AccessPolicy = {
+      filesystem: {
+        rules: [
+          { path: "**/.env", access: "deny" },
+          { path: `${external}/*.conf`, access: "deny" },
+          { path: `${workspace}/.env`, access: "read-write" },
+          { path: `${external}/.env`, access: "read-write" },
+          { path: `${external}/secret.conf`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    };
+    const carveOut = createSandboxConfig(workspace, carveOutPolicy);
+    assert.deepEqual(carveOut.filesystem.allowRead, []);
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${workspace}/.env`));
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/.env`));
+    assert.ok(!carveOut.filesystem.allowWrite?.includes(`${external}/secret.conf`));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

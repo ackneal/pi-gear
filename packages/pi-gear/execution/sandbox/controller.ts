@@ -212,7 +212,7 @@ export class SandboxController {
         if (this.generation !== generation) return false;
         const normalizedHost = normalizeNetworkHost(request.host);
         const decision = evaluateNetwork(currentPolicy, normalizedHost, request.port);
-        const risk = classifyNetworkRisk(currentPolicy, normalizedHost);
+        const risk = classifyNetworkRisk(currentPolicy, normalizedHost, request.port);
         const allowed = decision === "allow";
         this.observer.record({
           workspace: workspace.canonicalRoot,

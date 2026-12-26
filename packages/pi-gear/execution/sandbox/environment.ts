@@ -47,6 +47,7 @@ export const commandEnvironment = (
   }
   if (options.sessionTempDir !== undefined) {
     sanitized.TMPDIR = options.sessionTempDir;
+    sanitized.XDG_CACHE_HOME = options.sessionTempDir;
   }
   return sanitized;
 };

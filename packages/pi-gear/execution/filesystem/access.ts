@@ -166,9 +166,6 @@ export class FilesystemAccess {
     const authorization = await this.authorize(path, operation);
     if (signal?.aborted) return { ...authorization, decision: authorization.decision === "deny" ? "deny" : "ask" };
     if (authorization.decision !== "ask") return authorization;
-    const withinTemp = await this.withinRuntimeTemp(authorization);
-    if (signal?.aborted) return authorization;
-    if (withinTemp) return { ...authorization, decision: "allow" };
     if (options?.allowPrompt === false || !ctx.hasUI) return authorization;
 
     const key = `${authorization.path}:${operation}`;
@@ -343,7 +340,7 @@ export class FilesystemAccess {
     }
   }
 
-  private async withinRuntimeTemp(target: { readonly path: string; readonly canonicalPath: string }): Promise<boolean> {
+  private async withinRuntimeTemp(target: { readonly canonicalPath: string }): Promise<boolean> {
     if (this.tempPrefixes === undefined) {
       const candidate = this.options.sessionTempDir;
       this.tempPrefixes = candidate === undefined
@@ -352,7 +349,6 @@ export class FilesystemAccess {
     }
     const prefixes = await this.tempPrefixes;
     return prefixes.some((prefix) =>
-      target.path === prefix || target.path.startsWith(`${prefix}/`) ||
       target.canonicalPath === prefix || target.canonicalPath.startsWith(`${prefix}/`));
   }
 

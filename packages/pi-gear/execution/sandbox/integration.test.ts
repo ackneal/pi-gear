@@ -60,7 +60,7 @@ const runSandboxed = async (command: string, cwd: string, config: SandboxRuntime
   });
 };
 
-test("extension sandbox permits ordinary workspace work and denies unapproved outside reads and writes", {
+test("extension sandbox permits ordinary workspace work and denies outside writes and protected secret reads", {
   concurrency: false,
   skip: process.platform !== "darwin",
 }, async () => {
@@ -85,8 +85,6 @@ test("extension sandbox permits ordinary workspace work and denies unapproved ou
     const result = await runSandboxed(`[[ $(< '${ordinaryFile}') == ordinary ]] && printf changed > '${ordinaryFile}'`, workspace, sandbox);
     assert.equal(result.exitCode, 0, result.output);
     assert.equal(await readFile(ordinaryFile, "utf8"), "changed");
-    const outsideRead = await runSandboxed(`cat '${outsideFile}'`, workspace, sandbox);
-    assert.notEqual(outsideRead.exitCode, 0, outsideRead.output);
     const outsideWrite = await runSandboxed(`printf escaped > '${outsideFile}'`, workspace, sandbox);
     assert.notEqual(outsideWrite.exitCode, 0, outsideWrite.output);
     assert.equal(await readFile(outsideFile, "utf8"), "outside");

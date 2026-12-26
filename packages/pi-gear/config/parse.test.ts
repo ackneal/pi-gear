@@ -173,6 +173,34 @@ test("network mode, riskDomains, and allowUnixSockets enforce strict validation"
     sandbox: { network: { riskDomains: ["not a valid host!"] } },
   }), /valid host pattern/);
 
+  for (const invalidHost of ["[::1", "[::1]:0", "[::1]:70000", "[127.0.0.1]:443", "[example.com]", "*.127.0.0.1", "2001:db8::2", "2001:db8::zzz"]) {
+    assert.throws(() => parseExtensionConfig({
+      ...validConfig() as object,
+      sandbox: { network: { rules: [{ host: invalidHost, access: "allow" }] } },
+    }), /host is invalid/, invalidHost);
+  }
+
+  const ipv6Parsed = parseExtensionConfig({
+    ...validConfig() as object,
+    sandbox: {
+      network: {
+        mode: "strict",
+        riskDomains: ["[2001:db8::1]:8443", "evil.example:443"],
+        rules: [
+          { host: "[2001:db8::1]:443", access: "allow" },
+          { host: "[::1]", access: "allow" },
+          { host: "127.0.0.1:8080", access: "allow" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(ipv6Parsed.sandbox.network.rules.map((r) => r.host), [
+    "[2001:db8::1]:443",
+    "[::1]",
+    "127.0.0.1:8080",
+  ]);
+  assert.deepEqual(ipv6Parsed.sandbox.network.riskDomains, ["[2001:db8::1]:8443", "evil.example:443"]);
+
   assert.throws(() => parseExtensionConfig({
     ...validConfig() as object,
     sandbox: { network: { allowUnixSockets: ["relative.sock"] } },

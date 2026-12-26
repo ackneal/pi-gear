@@ -591,6 +591,31 @@ test("externalRead/externalWrite deny modes, frozenModes, and approval read-only
     };
     const mixedAccess = new FilesystemAccess(workspace, { loadConfig: async () => mixedConfig });
     assert.equal((await mixedAccess.authorize(outsideFile, "write")).decision, "allow");
+
+    // Symlink inside sessionTempDir pointing outside must not bypass external policy.
+    const scratchDir = join(root, "scratch");
+    await mkdir(scratchDir, { recursive: true });
+    const escapeLink = join(scratchDir, "leak.txt");
+    await symlink(outsideFile, escapeLink);
+    const askTempAccess = new FilesystemAccess(workspace, {
+      sessionTempDir: scratchDir,
+      loadConfig: async () => ({
+        ...policy(outsideFile, false),
+        filesystem: { rules: [], externalRead: "ask", externalWrite: "ask" },
+      }),
+    });
+    assert.equal((await askTempAccess.authorize(escapeLink, "read")).decision, "ask");
+    assert.equal((await askTempAccess.authorize(escapeLink, "write")).decision, "ask");
+
+    const denyTempAccess = new FilesystemAccess(workspace, {
+      sessionTempDir: scratchDir,
+      loadConfig: async () => ({
+        ...policy(outsideFile, false),
+        filesystem: { rules: [], externalRead: "deny", externalWrite: "deny" },
+      }),
+    });
+    assert.equal((await denyTempAccess.authorize(escapeLink, "read")).decision, "deny");
+    assert.equal((await denyTempAccess.authorize(escapeLink, "write")).decision, "deny");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

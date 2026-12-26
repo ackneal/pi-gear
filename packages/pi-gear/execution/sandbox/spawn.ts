@@ -73,7 +73,7 @@ export function createSandboxedBashOperations(
       const startGeneration = callbacks.getGeneration?.();
       const sessionTempDir = callbacks.getSessionTempDir?.();
       const innerCommand = sessionTempDir !== undefined
-        ? `export TMPDIR=${shellQuote(sessionTempDir)}; ${command}`
+        ? `export TMPDIR=${shellQuote(sessionTempDir)} XDG_CACHE_HOME=${shellQuote(sessionTempDir)}; ${command}`
         : command;
       try {
         const customConfig = await callbacks.customConfigFor();

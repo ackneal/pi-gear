@@ -28,6 +28,7 @@ test("commandEnvironment retains safe runtime vars and strips secrets and shell 
   assert.equal(result.PATH, "/usr/bin:/bin");
   assert.equal(result.HOME, "/Users/test");
   assert.equal(result.TMPDIR, "/private/var/folders/scratch");
+  assert.equal(result.XDG_CACHE_HOME, "/private/var/folders/scratch");
   assert.equal(result.SAFE_VAR, "ok");
   assert.equal(result.SSH_AUTH_SOCK, undefined);
   assert.equal(result.ANTHROPIC_API_KEY, undefined);

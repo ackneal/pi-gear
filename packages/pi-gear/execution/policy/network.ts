@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { AccessPolicy, NetworkMode } from "../../config/index.ts";
 
 export type NetworkDecision = "allow" | "ask" | "deny";
@@ -5,7 +6,15 @@ export type NetworkRisk = "known-risk" | "unknown";
 
 export const normalizeNetworkHost = (host: string): string => {
   const trimmed = host.trim().toLowerCase().replace(/\.+$/, "");
-  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const unbracketed = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  if (isIP(unbracketed) === 6) {
+    try {
+      return new URL(`http://[${unbracketed}]/`).hostname.slice(1, -1);
+    } catch {
+      return unbracketed;
+    }
+  }
+  return unbracketed;
 };
 
 export const effectiveNetworkMode = (policy: AccessPolicy): NetworkMode =>
@@ -38,10 +47,10 @@ const matchesHost = (selector: string, host: string, port: number | undefined): 
     : host === selectorHost;
 };
 
-export const classifyNetworkRisk = (policy: AccessPolicy, host: string): NetworkRisk => {
+export const classifyNetworkRisk = (policy: AccessPolicy, host: string, port?: number): NetworkRisk => {
   const normalized = normalizeNetworkHost(host);
   const riskDomains = policy.sandbox.network.riskDomains ?? [];
-  return riskDomains.some((pattern) => matchesHost(pattern, normalized, undefined))
+  return riskDomains.some((pattern) => matchesHost(pattern, normalized, port))
     ? "known-risk"
     : "unknown";
 };

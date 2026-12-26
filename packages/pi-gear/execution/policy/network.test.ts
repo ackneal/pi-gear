@@ -10,7 +10,7 @@ const observePolicy: AccessPolicy = {
     network: {
       mode: "observe",
       strictAllowlist: false,
-      riskDomains: ["evil.example", "*.bad.test"],
+      riskDomains: ["evil.example", "port-risk.example:443", "[2001:db8::1]:8443", "*.bad.test"],
       rules: [
         { host: "api.example.com:443", access: "allow" },
         { host: "*.example.com", access: "allow" },
@@ -35,6 +35,7 @@ const strictPolicy: AccessPolicy = {
 test("network policy honors observe/strict modes, deny precedence, normalization, and risk classification", () => {
   assert.equal(normalizeNetworkHost("API.Example.COM."), "api.example.com");
   assert.equal(normalizeNetworkHost("[::1]"), "::1");
+  assert.equal(normalizeNetworkHost("[2001:0db8:0000::1]"), "2001:db8::1");
 
   assert.equal(evaluateNetwork(observePolicy, "api.example.com.", 443), "allow");
   assert.equal(evaluateNetwork(observePolicy, "www.example.com"), "allow");
@@ -46,6 +47,12 @@ test("network policy honors observe/strict modes, deny precedence, normalization
   assert.equal(evaluateNetwork(strictPolicy, "blocked.example.com"), "deny");
 
   assert.equal(classifyNetworkRisk(observePolicy, "evil.example."), "known-risk");
+  assert.equal(classifyNetworkRisk(observePolicy, "port-risk.example", 443), "known-risk");
+  assert.equal(classifyNetworkRisk(observePolicy, "port-risk.example", 80), "unknown");
+  assert.equal(classifyNetworkRisk(observePolicy, "port-risk.example"), "unknown");
+  assert.equal(classifyNetworkRisk(observePolicy, "[2001:db8::1]", 8443), "known-risk");
+  assert.equal(classifyNetworkRisk(observePolicy, "2001:0db8:0000::1", 8443), "known-risk");
+  assert.equal(classifyNetworkRisk(observePolicy, "2001:db8::1", 443), "unknown");
   assert.equal(classifyNetworkRisk(observePolicy, "sub.bad.test"), "known-risk");
   assert.equal(classifyNetworkRisk(observePolicy, "github.com"), "unknown");
 });
