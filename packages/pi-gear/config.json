@@ -42,7 +42,11 @@
         "access": "deny"
       },
       {
-        "path": "~/.ssh",
+        "path": "~/.ssh/id_*",
+        "access": "deny"
+      },
+      {
+        "path": "~/.ssh/*_key",
         "access": "deny"
       },
       {

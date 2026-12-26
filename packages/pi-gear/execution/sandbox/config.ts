@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -122,6 +123,18 @@ const protectedRootPatterns = (
   return patterns;
 };
 
+const activeSshAuthSockets = (sshAuthSock: string | undefined = process.env.SSH_AUTH_SOCK): readonly string[] => {
+  if (!sshAuthSock || !isAbsolute(sshAuthSock) || /[*?\[\]]/.test(sshAuthSock)) return [];
+  try {
+    if (!statSync(sshAuthSock).isSocket()) return [];
+    const canonical = normalizeTempAlias(realpathSync(sshAuthSock));
+    if (/[*?\[\]]/.test(canonical)) return [];
+    return [...new Set([sshAuthSock, normalizeTempAlias(sshAuthSock), canonical])];
+  } catch {
+    return [];
+  }
+};
+
 export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy, runtime: RuntimeWritePaths = {}): SandboxRuntimeConfig => {
   const rawWorkspace = validateRuntimePath(workspaceRoot, "workspace root");
   if (!isAbsolute(rawWorkspace)) throw new Error("workspace root must be absolute");
@@ -169,6 +182,10 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
     ? policy.sandbox.network.rules.filter((rule) => rule.access === "allow").map((rule) => rule.host)
     : [];
   const deniedDomains = policy.sandbox.network.rules.filter((rule) => rule.access === "deny").map((rule) => rule.host);
+  const unixSockets = [...new Set([
+    ...(policy.sandbox.network.allowUnixSockets ?? []),
+    ...activeSshAuthSockets(),
+  ])];
   return {
     filesystem: {
       allowRead: [],
@@ -180,9 +197,7 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
       allowedDomains,
       deniedDomains,
       strictAllowlist: networkMode === "strict",
-      ...(policy.sandbox.network.allowUnixSockets !== undefined
-        ? { allowUnixSockets: [...policy.sandbox.network.allowUnixSockets] }
-        : {}),
+      ...(unixSockets.length > 0 ? { allowUnixSockets: unixSockets } : {}),
       ...(policy.sandbox.network.allowLocalPorts !== undefined
         ? { allowLocalPorts: [...policy.sandbox.network.allowLocalPorts] }
         : {}),
