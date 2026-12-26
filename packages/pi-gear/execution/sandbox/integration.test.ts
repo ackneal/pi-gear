@@ -254,7 +254,7 @@ test("sandboxed bash operations suppress harmless violation annotations on exit 
   }
 });
 
-test("sandbox network enforces strict allowlist callback and explicit deny rules", {
+test("sandbox network enforces strict allowlist, observe callback, and explicit deny rules", {
   concurrency: false,
   skip: process.platform !== "darwin",
 }, async () => {
@@ -268,7 +268,7 @@ test("sandbox network enforces strict allowlist callback and explicit deny rules
       JSON.parse(await readFile(new URL("../../config.json", import.meta.url), "utf8")) as unknown,
     );
 
-    // 1. Strict mode invokes callback for unlisted hosts and denies when callback returns false.
+    // 1. Strict mode deterministically denies unlisted hosts without invoking the callback.
     const strictPolicy: AccessPolicy = {
       ...baseConfig,
       sandbox: {
@@ -281,14 +281,14 @@ test("sandbox network enforces strict allowlist callback and explicit deny rules
     const strictSeen: string[] = [];
     await SandboxManager.initialize(strictSandbox, async (req) => {
       strictSeen.push(req.host);
-      return false;
+      return true;
     }, true);
     const strictResult = await runSandboxed("curl -fsS --max-time 5 http://unlisted.invalid", workspace, strictSandbox);
     assert.notEqual(strictResult.exitCode, 0, strictResult.output);
     assert.match(strictResult.output, /403|Connection blocked by network allowlist/i);
-    assert.ok(strictSeen.includes("unlisted.invalid"), `expected strict callback to see unlisted.invalid, got: ${strictSeen.join(", ")}`);
+    assert.deepEqual(strictSeen, [], "strictAllowlist must deny unlisted hosts without calling callback");
 
-    // 2. Observe mode still statically blocks explicit deny rules before reaching the callback.
+    // 2. Observe mode invokes callback for unlisted hosts while statically blocking explicit deny rules.
     const observePolicy: AccessPolicy = {
       ...baseConfig,
       sandbox: {
@@ -301,12 +301,16 @@ test("sandbox network enforces strict allowlist callback and explicit deny rules
     const observeSeen: string[] = [];
     await SandboxManager.initialize(observeSandbox, async (req) => {
       observeSeen.push(req.host);
-      return true;
+      return false;
     }, true);
     const deniedResult = await runSandboxed("curl -fsS --max-time 5 http://denied.invalid", workspace, observeSandbox);
     assert.notEqual(deniedResult.exitCode, 0, deniedResult.output);
     assert.match(deniedResult.output, /403|Connection blocked by network allowlist/i);
     assert.ok(!observeSeen.includes("denied.invalid"), `expected explicit deny to block before callback, got: ${observeSeen.join(", ")}`);
+
+    const observedResult = await runSandboxed("curl -fsS --max-time 5 http://observed.invalid", workspace, observeSandbox);
+    assert.notEqual(observedResult.exitCode, 0, observedResult.output);
+    assert.ok(observeSeen.includes("observed.invalid"), `expected observe mode callback to see observed.invalid, got: ${observeSeen.join(", ")}`);
   } finally {
     if (SandboxManager.isSandboxingEnabled()) await SandboxManager.reset();
     await rm(root, { recursive: true, force: true });
