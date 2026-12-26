@@ -118,8 +118,7 @@ for (const operation of ["read", "write"] as const) {
           const writes = sandbox.filesystem.allowWrite ?? [];
           const deniedWrites = sandbox.filesystem.denyWrite ?? [];
           const expectedPath = scope === "symlink" ? canonical : pattern;
-          const expectedReadPath = expectedPath.endsWith("/**") ? expectedPath.slice(0, -3) : expectedPath;
-          assert.equal(reads.includes(expectedReadPath), true);
+          assert.deepEqual(reads, []);
           assert.equal(writes.includes(expectedPath), operation === "write");
           // Approval-derived read-only grants do not emit denyWrite (external writes are already default-denied).
           assert.equal(deniedWrites.includes(expectedPath), false);

@@ -13,7 +13,7 @@ const entries = {
   gear: fileURLToPath(new URL("../index.ts", import.meta.url)),
   rostrix: fileURLToPath(new URL("../../pi-rostrix/src/extension.ts", import.meta.url)),
 };
-const gearTools = ["task_state", "team", "team_board_post", "team_board_list", "team_board_read"];
+const gearTools = ["request_command", "task_state", "team", "team_board_post", "team_board_list", "team_board_read"];
 const rostrixTools = ["delegate", "task_status", "task_wait", "task_cancel"];
 
 async function shutdown(extension: Extension, reason: SessionShutdownEvent["reason"]): Promise<void> {
