@@ -687,3 +687,176 @@ rl.on("line", (line) => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("InProcessSubagentRunner aligns MCP exposure with actual codemode/tool_search registration and keeps direct MCP tools visible when not opted in", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rostrix-mcp-runner-align-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+  );
+
+  const serverScript = join(root, "fake-mcp.mjs");
+  await writeFile(
+    serverScript,
+    `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const tools = [
+  { name: "search", description: "Direct search", inputSchema: { type: "object", properties: {} } },
+  { name: "code_only", description: "Codemode-only tool", inputSchema: { type: "object", properties: {} } },
+  { name: "deferred_only", description: "Deferred-only tool", inputSchema: { type: "object", properties: {} } },
+];
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "docs", version: "1.0.0" },
+      },
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: "direct-ok:" + msg.params?.name }] },
+    }) + "\\n");
+  }
+});
+`,
+  );
+
+  let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let observedRegisteredConfig: Record<string, unknown> | undefined;
+  let observedActiveTools: string[] = [];
+  let directCallOutput = "";
+
+  try {
+    // Denylist-only child (no explicit opt-in to codemode or tool_search) with MCP server
+    // whose default exposure is omitted (defaults to codemode) and explicit toolExposure overrides.
+    const childAgent = agent({
+      deniedTools: ["bash"],
+      mcpServers: {
+        docs: {
+          command: process.execPath,
+          args: [serverScript],
+          toolExposure: {
+            search: "direct",
+            code_only: "codemode",
+            deferred_only: "deferred",
+          },
+        },
+      },
+    });
+
+    const runner = new InProcessSubagentRunner(
+      {
+        agent: childAgent,
+        cwd: workspace,
+        onEvent: (ev) => {
+          if (ev.type === "tool_execution_end" && ev.toolName === "mcp__docs__search") {
+            const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+            directCallOutput = content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n");
+          }
+        },
+      },
+      async (options) => {
+        const settingsManager = SettingsManager.inMemory({
+          codemode: { mode: "on", inlineBudget: 0 },
+        });
+        const created = await createAgentSession({
+          ...options,
+          agentDir,
+          model: TEST_MODEL as any,
+          settingsManager,
+        });
+        createdSession = created.session;
+
+        const origBind = created.session.bindExtensions.bind(created.session);
+        created.session.bindExtensions = async (bindings) => {
+          await origBind(bindings);
+          observedRegisteredConfig = options.resourceLoader?.getExtensions().runtime.mcpServers.get("docs")?.config as
+            | Record<string, unknown>
+            | undefined;
+        };
+
+        let turn = 0;
+        (created.session.agent as any).streamFunction = () => {
+          if (turn === 0) {
+            observedActiveTools = created.session.getActiveToolNames();
+          }
+          const message =
+            turn++ === 0
+              ? {
+                  role: "assistant" as const,
+                  content: [{ type: "toolCall" as const, id: "call-direct-1", name: "mcp__docs__search", arguments: {} }],
+                  api: TEST_MODEL.api,
+                  provider: TEST_MODEL.provider,
+                  model: TEST_MODEL.id,
+                  usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "toolUse" as const,
+                  timestamp: Date.now(),
+                }
+              : {
+                  role: "assistant" as const,
+                  content: [{ type: "text" as const, text: "done" }],
+                  api: TEST_MODEL.api,
+                  provider: TEST_MODEL.provider,
+                  model: TEST_MODEL.id,
+                  usage: { input: 60, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 65, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "stop" as const,
+                  timestamp: Date.now(),
+                };
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { type: "start", partial: message };
+              yield { type: "done", reason: message.stopReason, message };
+            },
+            async result() {
+              return message;
+            },
+          };
+        };
+
+        return created as any;
+      },
+    );
+
+    const result = await runner.run("use direct mcp tool");
+    assert.equal(result.status, "completed");
+
+    // Server default exposure (omitted -> codemode) and codemode/deferred overrides must downgrade to hidden
+    assert.equal(observedRegisteredConfig?.exposure, "hidden");
+    assert.deepEqual(observedRegisteredConfig?.toolExposure, {
+      search: "direct",
+      code_only: "hidden",
+      deferred_only: "hidden",
+    });
+
+    // Direct MCP tool stays visible and callable; unregistered codemode/tool_search and hidden MCP tools do not
+    assert.ok(observedActiveTools.includes("mcp__docs__search"), `expected mcp__docs__search in ${observedActiveTools}`);
+    assert.ok(!observedActiveTools.includes("mcp__docs__code_only"));
+    assert.ok(!observedActiveTools.includes("mcp__docs__deferred_only"));
+    assert.ok(!observedActiveTools.includes("codemode"));
+    assert.ok(!observedActiveTools.includes("tool_search"));
+    assert.match(directCallOutput, /direct-ok:search/);
+  } finally {
+    await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+    createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

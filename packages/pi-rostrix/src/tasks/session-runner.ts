@@ -41,6 +41,10 @@ export function deriveAuthorizedMcpServerConfig(
   serverName: string,
   rawConfig: Readonly<Record<string, unknown>>,
   agent: ResolvedAgentDefinition,
+  options?: {
+    readonly allowCodemode?: boolean | undefined;
+    readonly allowToolSearch?: boolean | undefined;
+  },
 ): Record<string, unknown> {
   const prefix = `mcp__${serverName}__`;
   const rawExposure = normalizeExposureMode(rawConfig.exposure);
@@ -48,8 +52,8 @@ export function deriveAuthorizedMcpServerConfig(
     ? (rawConfig.toolExposure as Record<string, unknown>)
     : undefined;
 
-  const allowCodemode = isAgentToolAllowed("codemode", agent);
-  const allowToolSearch = isAgentToolAllowed("tool_search", agent);
+  const allowCodemode = options?.allowCodemode ?? isAgentToolAllowed("codemode", agent);
+  const allowToolSearch = options?.allowToolSearch ?? isAgentToolAllowed("tool_search", agent);
   const sanitizeMode = (mode: ToolExposureMode): ToolExposureMode => {
     if (mode === "codemode" && !allowCodemode) return "hidden";
     if (mode === "deferred" && !allowToolSearch) return "hidden";
@@ -442,6 +446,10 @@ export class InProcessSubagentRunner {
             name,
             config as Record<string, unknown>,
             this._agent,
+            {
+              allowCodemode: enableCodemode,
+              allowToolSearch: enableToolSearch,
+            },
           );
           childPi.registerMcpServer(name, authorizedConfig as any);
         }
