@@ -14,9 +14,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AccessPolicy } from "../config/index.ts";
 import { setupFilesystemGuard } from "./filesystem/guard.ts";
+import { FilesystemAccess } from "./filesystem/access.ts";
 import { setupRequestCommand } from "./request-command.ts";
+import { setupTaskState } from "../context/state/index.ts";
+import { createTeamBoardTools } from "../team/board-tools.ts";
+import { registerWorkspaceTools } from "../workspace/tools.ts";
 import { attachSessionMetrics, SessionMetricsObserver } from "../ui/monitor/metrics.ts";
 import { createToolStatsTracker, type SessionEntryLike } from "../ui/monitor/state.ts";
+import { TeamRun } from "pi-rostrix";
 
 const TEST_MODEL = {
   id: "offline-test-model",
@@ -340,6 +345,128 @@ test("Code Mode with models: false omits models namespace and model-only request
     assert.match(text, /"hasModels":false/);
     assert.match(text, /"hasRequestCommand":false/);
     assert.match(text, /"hasRead":true/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("control-plane mutating tools are model-only while read-only board tools remain available to Code Mode scripts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-ctrl-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+
+  const run = new TeamRun({ goal: "test", members: ["coordinator"] });
+  const boardTools = createTeamBoardTools(run, "coordinator");
+
+  const script = `
+    console.log(JSON.stringify({
+      hasTaskState: ALL_TOOLS.some((t) => t.name === "task_state") || "task_state" in tools,
+      hasBoardPost: ALL_TOOLS.some((t) => t.name === "team_board_post") || "team_board_post" in tools,
+      hasBoardList: typeof tools.team_board_list === "function",
+      hasBoardRead: typeof tools.team_board_read === "function",
+    }));
+  `;
+
+  try {
+    const { events } = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      tools: ["read", "codemode", "task_state", "team_board_post", "team_board_list", "team_board_read"],
+      turns: [
+        { kind: "toolCall", id: "cm-3", name: "codemode", arguments: { code: script } },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          setupTaskState(pi);
+          pi.registerTool(boardTools.list);
+          pi.registerTool(boardTools.read);
+          pi.registerTool(boardTools.post);
+        },
+      ],
+    });
+
+    const toolResultEnd = events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolName === "codemode",
+    ) as { result?: { content?: Array<{ type: string; text?: string }> }; isError?: boolean } | undefined;
+    assert.ok(toolResultEnd);
+    assert.equal(toolResultEnd.isError, false);
+    const text = (toolResultEnd.result?.content ?? [])
+      .map((c) => (c.type === "text" ? c.text ?? "" : ""))
+      .join("\n");
+    assert.match(text, /"hasTaskState":false/);
+    assert.match(text, /"hasBoardPost":false/);
+    assert.match(text, /"hasBoardList":true/);
+    assert.match(text, /"hasBoardRead":true/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nested workspace find/grep on external root fails closed without prompting", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-search-"));
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(outside, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(join(outside, "ext.txt"), "needle\n");
+
+  let promptCalls = 0;
+  const fakeSearch = {
+    root: workspace,
+    glob: async () => ({ items: [], totalMatched: 0 }),
+    grep: async () => ({ items: [], nextCursor: null }),
+  } as any;
+
+  const script = `
+    const out = {};
+    try { const r = await tools.find({ pattern: "*", path: ${JSON.stringify(outside)} }); out.findRes = r; out.findBlocked = false; }
+    catch (e) { out.findErr = String(e); out.findBlocked = String(e).includes("Nested tool calls cannot prompt"); }
+    try { const r = await tools.grep({ pattern: "needle", path: ${JSON.stringify(outside)} }); out.grepRes = r; out.grepBlocked = false; }
+    catch (e) { out.grepErr = String(e); out.grepBlocked = String(e).includes("Nested tool calls cannot prompt"); }
+    console.log(JSON.stringify(out));
+  `;
+
+  try {
+    const { events } = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      tools: ["find", "grep", "codemode"],
+      turns: [
+        { kind: "toolCall", id: "cm-4", name: "codemode", arguments: { code: script } },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          const access = new FilesystemAccess(workspace, { loadConfig: async () => defaultPolicy() });
+          pi.on("session_start", () => {
+            registerWorkspaceTools(pi, fakeSearch, access);
+          });
+        },
+      ],
+      uiConfirm: async () => {
+        promptCalls += 1;
+        return true;
+      },
+    });
+
+    assert.equal(promptCalls, 0);
+    const toolResultEnd = events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolName === "codemode",
+    ) as { result?: { content?: Array<{ type: string; text?: string }> }; isError?: boolean } | undefined;
+    assert.ok(toolResultEnd);
+    assert.equal(toolResultEnd.isError, false);
+    const text = (toolResultEnd.result?.content ?? [])
+      .map((c) => (c.type === "text" ? c.text ?? "" : ""))
+      .join("\n");
+    assert.match(text, /"findBlocked":true/);
+    assert.match(text, /"grepBlocked":true/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

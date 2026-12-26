@@ -329,14 +329,18 @@ test("runner isolates discovered resources but retains explicit factories", asyn
       const loader = options!.resourceLoader!;
       const extensions = loader.getExtensions();
       assert.deepEqual(extensions.errors, []);
-      assert.equal(extensions.extensions.length, 5, "Only explicitly supplied factories load");
+      assert.equal(extensions.extensions.length, 3, "Only explicitly supplied and authorized factories load");
       const hostPolicy = extensions.extensions[0]!.handlers.get("tool_call")![0]!;
       const denied: ToolCallEvent = { type: "tool_call", toolCallId: "outside", toolName: "read", input: { path: "/denied" } };
       assert.deepEqual(await hostPolicy(denied), { block: true, reason: "Filesystem policy" });
       const toolNames = extensions.extensions.flatMap((extension) => [...extension.tools.keys()]);
-      assert.ok(toolNames.includes("codemode"));
-      assert.ok(toolNames.includes("tool_search"));
-      assert.deepEqual(extensions.runtime.mcpServers.get("test")?.config, { url: "https://invalid.example/mcp" });
+      assert.ok(!toolNames.includes("codemode"));
+      assert.ok(!toolNames.includes("tool_search"));
+      assert.deepEqual(extensions.runtime.mcpServers.get("test")?.config, {
+        url: "https://invalid.example/mcp",
+        exposure: "hidden",
+        toolExposure: { search: "direct" },
+      });
       const policy = extensions.extensions.at(-1)!.handlers.get("tool_call")![0]!;
       for (const [toolName, blocked] of [["read", false], ["mcp__test__search", false], ["mcp__test__write", true], ["bash", true], ["mcp__other__search", true], ["mcp__test__outside", true], ["mcp__test__othersearch", true]] as const) {
         const event: ToolCallEvent = { type: "tool_call", toolCallId: "parent/1", parentToolCallId: "parent", toolName, input: {} };

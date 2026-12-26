@@ -199,6 +199,7 @@ export function setupTaskState(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_state",
     label: "Plan",
+    exposure: "model-only",
     description: "Maintain the task plan: goal, steps, constraints, and findings. Use set_plan to initialize or replace goal and steps while preserving findings and omitted constraints; clear first for a fresh task. Use advance_step to complete an active step and start the first pending step in plan order, preserving other active steps (id required when multiple are active; nextId selects a specific pending step). Use update_step to modify or reopen a step, add_step to append a pending step, add_finding to record facts, show to view, clear to reset.",
     parameters: TaskStateParams,
     renderCall,
