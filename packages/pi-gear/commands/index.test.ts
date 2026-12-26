@@ -86,6 +86,33 @@ test("doctor reports strict network allowlist mode accurately", () => {
   assert.match(output, /Network other hosts: denied/);
 });
 
+test("doctor lists deduplicated observed hosts grouped by risk tier", () => {
+  const output = formatDoctor(
+    {
+      ...sandboxStatus,
+      observer: {
+        retained: 3,
+        allowed: 2,
+        denied: 1,
+        knownRisk: 1,
+        hosts: {
+          knownRisk: ["pastebin.com"],
+          unknown: ["registry.npmjs.org"],
+          denied: ["metadata.google.internal"],
+        },
+      },
+    },
+    [],
+    [],
+    "darwin",
+  );
+
+  assert.match(output, /Security observer: 3 events \(2 allowed, 1 denied, 1 known-risk\)/);
+  assert.match(output, /Observed known-risk hosts: pastebin\.com/);
+  assert.match(output, /Observed unknown hosts: registry\.npmjs\.org/);
+  assert.match(output, /Observed denied hosts: metadata\.google\.internal/);
+});
+
 test("doctor reports workspace search health without normal-session status noise", () => {
   const output = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], {
     version: "0.10.5",

@@ -84,6 +84,17 @@ export function formatDoctor(
   }
   if (status.observer && status.observer.retained > 0) {
     lines.push(`Security observer: ${status.observer.retained} events (${status.observer.allowed} allowed, ${status.observer.denied} denied, ${status.observer.knownRisk} known-risk)`);
+    if (status.observer.hosts) {
+      if (status.observer.hosts.knownRisk.length > 0) {
+        lines.push(`Observed known-risk hosts: ${status.observer.hosts.knownRisk.join(", ")}`);
+      }
+      if (status.observer.hosts.unknown.length > 0) {
+        lines.push(`Observed unknown hosts: ${status.observer.hosts.unknown.join(", ")}`);
+      }
+      if (status.observer.hosts.denied.length > 0) {
+        lines.push(`Observed denied hosts: ${status.observer.hosts.denied.join(", ")}`);
+      }
+    }
   }
   if (status.configured && !status.enabled && status.reason !== undefined) {
     lines.splice(1, 0, `Reason: ${status.reason}`);

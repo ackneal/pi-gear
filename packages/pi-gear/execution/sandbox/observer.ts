@@ -15,12 +15,20 @@ export interface SecurityEvent {
 }
 
 const MAX_RETAINED_EVENTS = 200;
+const MAX_REPORTED_HOSTS = 20;
+
+export interface ObservedHostSummary {
+  readonly knownRisk: readonly string[];
+  readonly unknown: readonly string[];
+  readonly denied: readonly string[];
+}
 
 export interface SecurityObserverStats {
   readonly retained: number;
   readonly allowed: number;
   readonly denied: number;
   readonly knownRisk: number;
+  readonly hosts?: ObservedHostSummary | undefined;
 }
 
 export class SecurityObserver {
@@ -53,16 +61,29 @@ export class SecurityObserver {
     let allowed = 0;
     let denied = 0;
     let knownRisk = 0;
+    const knownRiskHosts = new Set<string>();
+    const unknownHosts = new Set<string>();
+    const deniedHosts = new Set<string>();
     for (const event of this.events) {
       if (event.decision === "allow") allowed += 1;
       else denied += 1;
       if (event.risk === "known-risk") knownRisk += 1;
+      if (event.destination) {
+        if (event.decision === "deny") deniedHosts.add(event.destination);
+        else if (event.risk === "known-risk") knownRiskHosts.add(event.destination);
+        else unknownHosts.add(event.destination);
+      }
     }
     return {
       retained: this.events.length,
       allowed,
       denied,
       knownRisk,
+      hosts: {
+        knownRisk: [...knownRiskHosts].slice(-MAX_REPORTED_HOSTS),
+        unknown: [...unknownHosts].slice(-MAX_REPORTED_HOSTS),
+        denied: [...deniedHosts].slice(-MAX_REPORTED_HOSTS),
+      },
     };
   }
 
