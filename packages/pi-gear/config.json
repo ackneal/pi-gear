@@ -83,10 +83,6 @@
         "access": "deny"
       },
       {
-        "path": "~/.config/gh/hosts.yml",
-        "access": "deny"
-      },
-      {
         "path": "~/.config/gcloud",
         "access": "deny"
       }

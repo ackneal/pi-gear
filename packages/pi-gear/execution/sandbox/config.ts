@@ -205,7 +205,7 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
         ? { allowLocalBinding: policy.sandbox.network.allowLocalBinding }
         : {}),
     },
-    enableWeakerNetworkIsolation: false,
+    enableWeakerNetworkIsolation: true,
   };
 };
 

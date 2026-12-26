@@ -133,8 +133,13 @@ export function createSandboxedBashOperations(
             clearTimeout(timer);
           }
           options.signal?.removeEventListener("abort", abort);
-          const annotation = sandbox.annotateStderrWithSandboxFailures(commandId, stderr);
-          if (annotation !== stderr) options.onData(Buffer.from(`\nSandbox violation: ${annotation.slice(stderr.length)}\nNo unsandboxed fallback occurred; the user may manually run the original command outside Pi.\n`));
+          const failed = result instanceof Error || result.exitCode !== 0;
+          if (failed) {
+            const annotation = sandbox.annotateStderrWithSandboxFailures(commandId, stderr);
+            if (annotation !== stderr) {
+              options.onData(Buffer.from(`\nSandbox violation: ${annotation.slice(stderr.length)}\nNo unsandboxed fallback occurred; the user may manually run the original command outside Pi.\n`));
+            }
+          }
           try {
             sandbox.cleanupAfterCommand();
           } catch {
