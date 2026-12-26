@@ -43,6 +43,11 @@ export interface BenchmarkTrialRecord {
 export interface BenchmarkSummary {
   readonly variant: string;
   readonly cacheCondition: BenchmarkCacheCondition;
+  readonly model: string;
+  readonly provider: string;
+  readonly thinkingLevel: string;
+  readonly repoRevision: string;
+  readonly sandboxPolicy: string;
   readonly sampleSize: number;
   readonly passedCount: number;
   readonly passRate: number;
@@ -58,7 +63,6 @@ export interface BenchmarkSummary {
   readonly totalToolErrors: number;
   readonly totalResultBytes: number;
   readonly totalCompactions: number;
-  readonly totalRetries: number;
   readonly weightedCacheHitRate?: number | undefined;
 }
 
@@ -112,14 +116,84 @@ function percentile(values: readonly number[], p: number): number {
   return sorted[low]! * (1 - weight) + sorted[high]! * weight;
 }
 
+const MAX_ERROR_MESSAGE_LENGTH = 240;
+
+export function sanitizeBenchmarkError(raw: string, maxLength = MAX_ERROR_MESSAGE_LENGTH): string {
+  const collapsed = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const redacted = collapsed
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, "$1 [redacted]")
+    .replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\b(token|api[_-]?key|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/(?:~\/|\/(?:Users|home|tmp|var|etc|private|opt)\/|(?<![A-Za-z0-9])[A-Za-z]:\\)[^\s"'`,;)\]}]+/g, "[path]");
+
+  if (redacted.length <= maxLength) return redacted;
+  return `${redacted.slice(0, Math.max(0, maxLength - 3))}...`;
+}
+
+function emptyMetricsSnapshot(runId: string): SessionMetricsSnapshot {
+  return {
+    identity: { runId },
+    wallTimeMs: 0,
+    turns: 0,
+    abortedTurns: 0,
+    firstDeltaMs: { count: 0 },
+    tools: {
+      outerTotal: 0,
+      outerErrors: 0,
+      outerBlocked: 0,
+      nestedTotal: 0,
+      nestedErrors: 0,
+      nestedBlocked: 0,
+      nestedPartial: false,
+      cumulativeDurationMs: 0,
+      nestedCumulativeDurationMs: 0,
+      criticalPathDurationMs: 0,
+      resultBytesTotal: 0,
+      nestedResultBytesTotal: 0,
+      byTool: {},
+    },
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cost: 0,
+      cacheReportedPromptTokens: 0,
+      cacheReportedReadTokens: 0,
+    },
+    compactions: 0,
+    truncated: false,
+    recentTurns: [],
+    recentTools: [],
+  };
+}
+
 export async function runBenchmarkTrial(
   fixture: BenchmarkTaskFixture,
   trialIndex: number,
   environment: BenchmarkEnvironmentSpec,
   execute: (fixture: BenchmarkTaskFixture) => Promise<SessionMetricsSnapshot>,
 ): Promise<BenchmarkTrialRecord> {
+  let metrics: SessionMetricsSnapshot;
   try {
-    const metrics = await execute(fixture);
+    metrics = await execute(fixture);
+  } catch (error) {
+    return {
+      taskId: fixture.id,
+      category: fixture.category,
+      trialIndex,
+      environment,
+      passed: false,
+      metrics: emptyMetricsSnapshot(`${fixture.id}#${trialIndex}`),
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  try {
     const passed = Boolean(await fixture.verify());
     return {
       taskId: fixture.id,
@@ -136,44 +210,8 @@ export async function runBenchmarkTrial(
       trialIndex,
       environment,
       passed: false,
-      metrics: {
-        identity: { runId: `${fixture.id}#${trialIndex}` },
-        wallTimeMs: 0,
-        turns: 0,
-        abortedTurns: 0,
-        firstDeltaMs: { count: 0 },
-        tools: {
-          outerTotal: 0,
-          outerErrors: 0,
-          outerAborted: 0,
-          outerBlocked: 0,
-          nestedTotal: 0,
-          nestedErrors: 0,
-          nestedAborted: 0,
-          nestedBlocked: 0,
-          nestedPartial: false,
-          cumulativeDurationMs: 0,
-          criticalPathDurationMs: 0,
-          resultBytesTotal: 0,
-          nestedResultBytesTotal: 0,
-          byTool: {},
-        },
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          cost: 0,
-          cacheReportedPromptTokens: 0,
-          cacheReportedReadTokens: 0,
-        },
-        compactions: 0,
-        retries: 0,
-        truncated: false,
-        recentTurns: [],
-        recentTools: [],
-      },
-      error: error instanceof Error ? error.message : String(error),
+      metrics,
+      error: `verify failed: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
 }
@@ -183,7 +221,16 @@ export function summarizeBenchmarkTrials(
 ): BenchmarkSummary[] {
   const groups = new Map<string, BenchmarkTrialRecord[]>();
   for (const trial of trials) {
-    const key = `${trial.environment.variant}::${trial.environment.cacheCondition}`;
+    const env = trial.environment;
+    const key = JSON.stringify([
+      env.variant,
+      env.cacheCondition,
+      env.model,
+      env.provider,
+      env.thinkingLevel,
+      env.repoRevision,
+      env.sandboxPolicy,
+    ]);
     const list = groups.get(key) ?? [];
     list.push(trial);
     groups.set(key, list);
@@ -203,6 +250,11 @@ export function summarizeBenchmarkTrials(
     summaries.push({
       variant: first.environment.variant,
       cacheCondition: first.environment.cacheCondition,
+      model: first.environment.model,
+      provider: first.environment.provider,
+      thinkingLevel: first.environment.thinkingLevel,
+      repoRevision: first.environment.repoRevision,
+      sandboxPolicy: first.environment.sandboxPolicy,
       sampleSize,
       passedCount,
       passRate: sampleSize > 0 ? passedCount / sampleSize : 0,
@@ -219,9 +271,11 @@ export function summarizeBenchmarkTrials(
         (acc, t) => acc + t.metrics.tools.outerErrors + t.metrics.tools.nestedErrors,
         0,
       ),
-      totalResultBytes: group.reduce((acc, t) => acc + t.metrics.tools.resultBytesTotal, 0),
+      totalResultBytes: group.reduce(
+        (acc, t) => acc + t.metrics.tools.resultBytesTotal + t.metrics.tools.nestedResultBytesTotal,
+        0,
+      ),
       totalCompactions: group.reduce((acc, t) => acc + t.metrics.compactions, 0),
-      totalRetries: group.reduce((acc, t) => acc + t.metrics.retries, 0),
       ...(cachePrompt > 0 ? { weightedCacheHitRate: (cacheRead / cachePrompt) * 100 } : {}),
     });
   }
@@ -242,6 +296,7 @@ export function formatBenchmarkJsonl(trials: readonly BenchmarkTrialRecord[]): s
         model: trial.environment.model,
         provider: trial.environment.provider,
         thinkingLevel: trial.environment.thinkingLevel,
+        sandboxPolicy: trial.environment.sandboxPolicy,
         passed: trial.passed,
         wallTimeMs: trial.metrics.wallTimeMs,
         turns: trial.metrics.turns,
@@ -249,10 +304,11 @@ export function formatBenchmarkJsonl(trials: readonly BenchmarkTrialRecord[]): s
         nestedTools: trial.metrics.tools.nestedTotal,
         toolErrors: trial.metrics.tools.outerErrors + trial.metrics.tools.nestedErrors,
         resultBytesTotal: trial.metrics.tools.resultBytesTotal,
+        nestedResultBytesTotal: trial.metrics.tools.nestedResultBytesTotal,
+        totalResultBytes: trial.metrics.tools.resultBytesTotal + trial.metrics.tools.nestedResultBytesTotal,
         usage: trial.metrics.usage,
         compactions: trial.metrics.compactions,
-        retries: trial.metrics.retries,
-        ...(trial.error ? { error: trial.error } : {}),
+        ...(trial.error ? { error: sanitizeBenchmarkError(trial.error) } : {}),
       }),
     )
     .join("\n");

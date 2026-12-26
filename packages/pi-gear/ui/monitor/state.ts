@@ -22,8 +22,6 @@ export interface SessionUsageSnapshot {
   readonly cost: number;
   /** Weighted session cache hit rate across cache-reporting turns; undefined when unavailable. */
   readonly cacheHitRate?: number | undefined;
-  /** Latest assistant turn cache hit rate; undefined when unavailable. */
-  readonly latestCacheHitRate?: number | undefined;
   readonly contextTokens: number | null;
   readonly contextWindow: number;
   readonly contextPercent: number | null;
@@ -60,6 +58,7 @@ export interface MonitorSnapshot {
 export interface ToolStatsTracker {
   recordStart(toolCallId: string, toolName: string, parentToolCallId?: string): void;
   recordEnd(toolCallId: string, toolName: string, isError: boolean, parentToolCallId?: string): void;
+  clearActive(): void;
   resetFromEntries(entries: readonly SessionEntryLike[]): void;
   snapshot(): ToolStatsSnapshot;
 }
@@ -118,7 +117,7 @@ const MAX_SEEN_TOOL_IDS = 2048;
 
 export function createToolStatsTracker(): ToolStatsTracker {
   const activeOuter = new Map<string, string>();
-  const activeNested = new Map<string, string>();
+  const activeNested = new Map<string, { readonly toolName: string; readonly parentToolCallId: string }>();
   const completedIds = new Set<string>();
   let total = 0;
   let errors = 0;
@@ -146,10 +145,18 @@ export function createToolStatsTracker(): ToolStatsTracker {
     if (isError) nestedErrors += 1;
   };
 
+  const pruneOrphanedNested = (parentToolCallId: string) => {
+    for (const [id, entry] of activeNested.entries()) {
+      if (entry.parentToolCallId === parentToolCallId) {
+        activeNested.delete(id);
+      }
+    }
+  };
+
   return {
     recordStart(toolCallId, toolName, parentToolCallId) {
       if (parentToolCallId !== undefined) {
-        activeNested.set(toolCallId, toolName);
+        activeNested.set(toolCallId, { toolName, parentToolCallId });
       } else {
         activeOuter.set(toolCallId, toolName);
       }
@@ -161,9 +168,14 @@ export function createToolStatsTracker(): ToolStatsTracker {
         recordNestedResult(isError);
       } else {
         activeOuter.delete(toolCallId);
+        pruneOrphanedNested(toolCallId);
         if (!rememberCompleted(toolCallId)) return;
         recordOuterResult(isError);
       }
+    },
+    clearActive() {
+      activeOuter.clear();
+      activeNested.clear();
     },
     resetFromEntries(entries) {
       activeOuter.clear();
@@ -184,6 +196,10 @@ export function createToolStatsTracker(): ToolStatsTracker {
         if (nested) {
           if (nested.complete === false) nestedPartial = true;
           for (const call of nested.calls ?? []) {
+            if (call.status === "unfinished") {
+              nestedPartial = true;
+              continue;
+            }
             recordNestedResult(call.status === "error");
           }
         }
@@ -198,7 +214,7 @@ export function createToolStatsTracker(): ToolStatsTracker {
           ? {
               nestedTotal,
               nestedErrors,
-              activeNestedTools: [...activeNested.values()],
+              activeNestedTools: [...activeNested.values()].map((entry) => entry.toolName),
               ...(nestedPartial ? { nestedPartial: true } : {}),
             }
           : {}),
@@ -221,7 +237,6 @@ export function summarizeSessionUsage(
   let cacheReportedPromptTokens = 0;
   let cacheReportedReadTokens = 0;
   let hasCacheData = false;
-  let latestCacheHitRate: number | undefined;
 
   const add = (usage: UsageLike | undefined) => {
     if (!usage) return;
@@ -247,7 +262,6 @@ export function summarizeSessionUsage(
             hasCacheData = true;
             cacheReportedPromptTokens += promptTokens;
             cacheReportedReadTokens += u.cacheRead ?? 0;
-            latestCacheHitRate = ((u.cacheRead ?? 0) / promptTokens) * 100;
           }
         }
       }
@@ -270,7 +284,6 @@ export function summarizeSessionUsage(
     cacheWrite,
     cost,
     cacheHitRate,
-    latestCacheHitRate,
     contextTokens: contextUsage?.tokens ?? null,
     contextWindow: contextUsage?.contextWindow ?? fallbackContextWindow,
     contextPercent: contextUsage?.percent ?? null,

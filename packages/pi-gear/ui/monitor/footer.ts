@@ -22,14 +22,34 @@ function formatDurationCompact(ms: number): string {
 
 function formatTurnsAndToolsSummary(snapshot: MonitorSnapshot): string | undefined {
   const turns = snapshot.sessionUsage.turns;
-  const { total, errors, activeTools } = snapshot.tools;
+  const {
+    total,
+    errors,
+    activeTools,
+    nestedTotal,
+    nestedErrors,
+    activeNestedTools,
+    nestedPartial,
+  } = snapshot.tools;
   if (turns === 0 && total === 0 && activeTools.length === 0) return undefined;
 
   const activeSuffix = activeTools.length > 0 ? ` (+${activeTools.length})` : "";
   const rateSuffix = total > 0
     ? ` (${Math.round(((total - errors) / total) * 100)}%)`
     : "";
-  return `↻ step ${turns} · ⚙ activity ${total}${activeSuffix}${rateSuffix}`;
+
+  let nestedSuffix = "";
+  if ((nestedTotal ?? 0) > 0 || (activeNestedTools?.length ?? 0) > 0 || nestedPartial) {
+    const count = nestedTotal ?? 0;
+    const partialMark = nestedPartial ? "+" : "";
+    const activeNestedMark = activeNestedTools && activeNestedTools.length > 0
+      ? `+${activeNestedTools.length}`
+      : "";
+    const errorMark = nestedErrors && nestedErrors > 0 ? `/${nestedErrors}!` : "";
+    nestedSuffix = ` · ↳ ${count}${partialMark}${activeNestedMark}${errorMark}`;
+  }
+
+  return `↻ step ${turns} · ⚙ activity ${total}${activeSuffix}${rateSuffix}${nestedSuffix}`;
 }
 
 function shortAgentLabel(id: string): string {
@@ -164,7 +184,7 @@ export function renderFooterLine2(snapshot: MonitorSnapshot, theme: Theme, width
   if (usage.output) statsParts.push(`↓${formatTokens(usage.output)}`);
   if (usage.cacheRead) statsParts.push(`R${formatTokens(usage.cacheRead)}`);
   if (usage.cacheWrite) statsParts.push(`W${formatTokens(usage.cacheWrite)}`);
-  if ((usage.cacheRead > 0 || usage.cacheWrite > 0) && usage.cacheHitRate !== undefined) {
+  if (usage.cacheHitRate !== undefined) {
     statsParts.push(`CH${usage.cacheHitRate.toFixed(1)}%`);
   }
   if (usage.cost || snapshot.model?.usingSubscription) {

@@ -4,6 +4,7 @@ import type { Runtime } from "pi-rostrix";
 import type { TeamWidgetController } from "../../team/index.ts";
 import { createMonitorFooterComponent } from "./footer.ts";
 import { readWorkspaceGitSnapshot } from "./git-status.ts";
+import { attachSessionMetrics, SessionMetricsObserver } from "./metrics.ts";
 import {
   createMonitorState,
   summarizeSessionUsage,
@@ -18,13 +19,19 @@ export interface WorkspaceMonitorServices {
   readonly team?: TeamWidgetController | undefined;
 }
 
+export interface WorkspaceMonitorHandle {
+  readonly metrics: SessionMetricsObserver;
+}
+
 const MUTATING_TOOLS = new Set(["write", "edit", "bash"]);
 
 export function setupWorkspaceMonitor(
   pi: ExtensionAPI,
   services: WorkspaceMonitorServices,
-): void {
+): WorkspaceMonitorHandle {
   const state = createMonitorState();
+  const metrics = new SessionMetricsObserver({ identity: { role: "main" } });
+  attachSessionMetrics(pi, metrics);
   let currentCtx: ExtensionContext | undefined;
   let currentTui: TUI | undefined;
   let branchUnsubscribe: (() => void) | undefined;
@@ -260,6 +267,12 @@ export function setupWorkspaceMonitor(
     }
   });
 
+  pi.on("agent_end", (_event, ctx) => {
+    currentCtx = ctx;
+    state.toolTracker.clearActive();
+    requestRender();
+  });
+
   pi.on("turn_end", (_event, ctx) => {
     currentCtx = ctx;
     refreshSessionCache(ctx);
@@ -272,4 +285,6 @@ export function setupWorkspaceMonitor(
     disposeUi(true);
     currentCtx = undefined;
   });
+
+  return { metrics };
 }
