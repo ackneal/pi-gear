@@ -86,18 +86,22 @@ export function deriveAuthorizedMcpServerConfig(
     }
 
     const nextToolExposure: Record<string, ToolExposureMode> = {};
+    // Insert denied patterns before rawToolExposure wildcards because Pi's
+    // getMcpToolExposure returns the first matching wildcard in key insertion order.
+    for (const localPattern of deniedLocalPatterns) {
+      nextToolExposure[localPattern] = "hidden";
+    }
     if (rawToolExposure) {
       for (const [shortName, rawMode] of Object.entries(rawToolExposure)) {
         const mode = normalizeExposureMode(rawMode);
         if (!mode) continue;
         const fullName = `${prefix}${shortName}`;
-        nextToolExposure[shortName] = isAgentToolAllowed(fullName, agent)
-          ? sanitizeMode(mode)
-          : "hidden";
+        if (!isAgentToolAllowed(fullName, agent)) {
+          nextToolExposure[shortName] = "hidden";
+        } else if (!(shortName in nextToolExposure)) {
+          nextToolExposure[shortName] = sanitizeMode(mode);
+        }
       }
-    }
-    for (const localPattern of deniedLocalPatterns) {
-      nextToolExposure[localPattern] = "hidden";
     }
     return {
       ...rawConfig,
@@ -412,7 +416,6 @@ export class InProcessSubagentRunner {
       (this._agent.parentActiveTools === undefined ? this._agent.allowedTools : undefined);
     const isChildToolEligible = (toolName: string): boolean => {
       if (!isAgentToolAllowed(toolName, this._agent)) return false;
-      if (hasMcpServers) return true;
       return explicitAllowlist?.includes(toolName) === true;
     };
     const enableCodemode = isChildToolEligible("codemode");

@@ -3,7 +3,15 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAgentSession, SettingsManager } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  DefaultResourceLoader,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { AgentRegistry } from "../src/agents/registry.ts";
 import { AgentResolver } from "../src/agents/resolver.ts";
 import {
@@ -260,6 +268,20 @@ test("InProcessSubagentRunner registers only eligible tools and requires explici
     description: "Worker explicitly opting into codemode",
     tools: { allow: ["read", "codemode"] },
   });
+  registry.register({
+    id: "test:denylist-mcp-worker",
+    label: "Denylist MCP Worker",
+    description: "Denylist-only worker with MCP server and no explicit codemode opt-in",
+    tools: { deny: ["bash"] },
+    mcpServers: { docs: { url: "https://example.test/mcp" } },
+  });
+  registry.register({
+    id: "test:explicit-mcp-cm-worker",
+    label: "Explicit MCP Code Mode Worker",
+    description: "Worker with MCP explicitly opting into codemode and tool_search",
+    tools: { allow: ["read", "codemode", "tool_search", "mcp__docs__*"] },
+    mcpServers: { docs: { url: "https://example.test/mcp" } },
+  });
   const resolver = new AgentResolver(registry);
 
   const cases = [
@@ -270,6 +292,22 @@ test("InProcessSubagentRunner registers only eligible tools and requires explici
       }),
       expectTools: [] as string[],
       forbidTools: ["codemode", "tool_search"],
+    },
+    {
+      name: "denylist-only subagent WITH MCP does NOT implicitly inherit codemode or tool_search when parent has them active",
+      def: resolver.resolve("test:denylist-mcp-worker", {
+        activeTools: ["read", "edit", "codemode", "tool_search"],
+      }),
+      expectTools: [] as string[],
+      forbidTools: ["codemode", "tool_search"],
+    },
+    {
+      name: "explicitly opted-in subagent WITH MCP registers codemode and tool_search when parent has them active",
+      def: resolver.resolve("test:explicit-mcp-cm-worker", {
+        activeTools: ["read", "codemode", "tool_search"],
+      }),
+      expectTools: ["codemode", "tool_search"],
+      forbidTools: [] as string[],
     },
     {
       name: "explicitly opted-in subagent registers codemode when parent has it active",
@@ -294,8 +332,19 @@ test("InProcessSubagentRunner registers only eligible tools and requires explici
       forbidTools: ["codemode", "tool_search"],
     },
     {
-      name: "child with MCP and denied codemode skips codemode but registers tool_search",
+      name: "child with MCP and denied codemode without explicit tool_search opt-in registers neither",
       def: agent({
+        deniedTools: ["codemode"],
+        mcpServers: { docs: { url: "https://example.test/mcp" } },
+      }),
+      expectTools: [] as string[],
+      forbidTools: ["codemode", "tool_search"],
+    },
+    {
+      name: "child with MCP, denied codemode, and explicit tool_search opt-in registers tool_search only",
+      def: agent({
+        allowedTools: ["read", "tool_search"],
+        agentAllowedTools: ["read", "tool_search"],
         deniedTools: ["codemode"],
         mcpServers: { docs: { url: "https://example.test/mcp" } },
       }),
@@ -428,6 +477,213 @@ test("InProcessSubagentRunner enforces models: false on child Code Mode extensio
     assert.equal(result.status, "completed");
     assert.match(codemodeOutput, /"hasModels":false/, codemodeOutput);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("denylist-only MCP wildcard denies take precedence over raw wildcard exposures in direct tools, tool_search, and Code Mode", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rostrix-mcp-precedence-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+  );
+
+  // Minimal offline stdio MCP server exposing 6 tools across direct, codemode, and deferred exposures.
+  const serverScript = join(root, "fake-mcp.mjs");
+  await writeFile(
+    serverScript,
+    `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const tools = [
+  { name: "search", description: "Search docs", inputSchema: { type: "object", properties: {} } },
+  { name: "read_public", description: "Read public doc", inputSchema: { type: "object", properties: {} } },
+  { name: "read_secret", description: "Read secret doc", inputSchema: { type: "object", properties: {} } },
+  { name: "find_public", description: "Find public doc", inputSchema: { type: "object", properties: {} } },
+  { name: "find_secret", description: "Find secret doc", inputSchema: { type: "object", properties: {} } },
+  { name: "delete_file", description: "Delete file", inputSchema: { type: "object", properties: {} } },
+];
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "docs", version: "1.0.0" },
+      },
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: "ok:" + msg.params?.name }] },
+    }) + "\\n");
+  }
+});
+`,
+  );
+
+  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  try {
+    const childAgent = agent({
+      deniedTools: ["mcp__docs__delete_*", "mcp__docs__read_secret", "mcp__docs__find_secret"],
+      mcpServers: {
+        docs: {
+          command: process.execPath,
+          args: [serverScript],
+          exposure: "codemode",
+          toolExposure: {
+            "read_*": "codemode",
+            "find_*": "deferred",
+            "*": "direct",
+          },
+        },
+      },
+    });
+
+    const authorizedConfig = deriveAuthorizedMcpServerConfig(
+      "docs",
+      childAgent.mcpServers.docs as any,
+      childAgent,
+    );
+
+    const settingsManager = SettingsManager.inMemory({
+      codemode: { mode: "on", inlineBudget: 0 },
+    });
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: workspace,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      extensionFactories: [
+        createCodemodeExtension({ models: false }),
+        createToolSearchExtension(),
+        createMcpExtension({
+          loadConfig: () => ({ servers: [], errors: [] }),
+        }),
+        (pi) => {
+          pi.registerMcpServer("docs", authorizedConfig as any);
+        },
+      ],
+    });
+    await resourceLoader.reload();
+
+    ({ session } = await createAgentSession({
+      cwd: workspace,
+      agentDir,
+      model: TEST_MODEL as any,
+      settingsManager,
+      resourceLoader,
+      sessionManager: SessionManager.inMemory(workspace),
+    }));
+
+    const toolOutputs = new Map<string, string>();
+    session.subscribe((ev) => {
+      if (ev.type === "tool_execution_end") {
+        const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+        toolOutputs.set(
+          ev.toolCallId,
+          content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n"),
+        );
+      }
+    });
+
+    const inspectScript = `
+      console.log(JSON.stringify({
+        allTools: ALL_TOOLS.map((t) => t.name).sort(),
+        hasDeleteTool: "mcp__docs__delete_file" in tools,
+        hasReadSecretTool: "mcp__docs__read_secret" in tools,
+        hasFindSecretTool: "mcp__docs__find_secret" in tools,
+        hasPublicTool: "mcp__docs__read_public" in tools,
+        hasSearchTool: "mcp__docs__search" in tools,
+      }));
+    `;
+
+    let turn = 0;
+    (session.agent as any).streamFunction = () => {
+      const message =
+        turn === 0
+          ? {
+              role: "assistant" as const,
+              content: [
+                { type: "toolCall" as const, id: "ts-delete", name: "tool_search", arguments: { query: "delete" } },
+                { type: "toolCall" as const, id: "ts-secret", name: "tool_search", arguments: { query: "secret" } },
+                { type: "toolCall" as const, id: "ts-public", name: "tool_search", arguments: { query: "find_public" } },
+                { type: "toolCall" as const, id: "cm-inspect", name: "codemode", arguments: { code: inspectScript } },
+              ],
+              api: TEST_MODEL.api,
+              provider: TEST_MODEL.provider,
+              model: TEST_MODEL.id,
+              usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "toolUse" as const,
+              timestamp: Date.now(),
+            }
+          : {
+              role: "assistant" as const,
+              content: [{ type: "text" as const, text: "done" }],
+              api: TEST_MODEL.api,
+              provider: TEST_MODEL.provider,
+              model: TEST_MODEL.id,
+              usage: { input: 60, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 65, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "stop" as const,
+              timestamp: Date.now(),
+            };
+      turn++;
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial: message };
+          yield { type: "done", reason: message.stopReason, message };
+        },
+        async result() {
+          return message;
+        },
+      };
+    };
+
+    await session.bindExtensions({});
+    await session.prompt("inspect mcp exposure");
+
+    // 1. Direct tools check
+    const activeTools = session.getActiveToolNames();
+    assert.ok(activeTools.includes("mcp__docs__search"), `expected direct mcp__docs__search in ${activeTools}`);
+    assert.ok(!activeTools.includes("mcp__docs__delete_file"), "denied delete_file must not be in direct tools");
+    assert.ok(!activeTools.includes("mcp__docs__read_secret"), "denied read_secret must not be in direct tools");
+    assert.ok(!activeTools.includes("mcp__docs__find_secret"), "denied find_secret must not be in direct tools");
+
+    // 2. tool_search check (deferred tools)
+    assert.doesNotMatch(toolOutputs.get("ts-delete") ?? "", /delete_file/);
+    assert.doesNotMatch(toolOutputs.get("ts-secret") ?? "", /secret/);
+    assert.match(toolOutputs.get("ts-public") ?? "", /find_public/);
+
+    // 3. Code Mode ALL_TOOLS & tools check
+    const cmOut = toolOutputs.get("cm-inspect") ?? "";
+    assert.doesNotMatch(cmOut, /mcp__docs__delete_file/, cmOut);
+    assert.doesNotMatch(cmOut, /mcp__docs__read_secret/, cmOut);
+    assert.doesNotMatch(cmOut, /mcp__docs__find_secret/, cmOut);
+    assert.match(cmOut, /"hasDeleteTool":false/, cmOut);
+    assert.match(cmOut, /"hasReadSecretTool":false/, cmOut);
+    assert.match(cmOut, /"hasFindSecretTool":false/, cmOut);
+    assert.match(cmOut, /"hasPublicTool":true/, cmOut);
+  } finally {
+    await session?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+    session?.dispose();
     await rm(root, { recursive: true, force: true });
   }
 });

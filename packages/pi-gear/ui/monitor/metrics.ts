@@ -710,6 +710,7 @@ interface CompactedChildTotals {
 export class SessionMetricsAggregator {
   private mainSnapshot: SessionMetricsSnapshot | undefined;
   private readonly childSnapshots = new Map<string, SessionMetricsSnapshot>();
+  private readonly strippedChildren = new Map<string, SessionMetricsSnapshot>();
   private readonly maxRetainedChildren: number;
   private compactedSpans: TimeInterval[] = [];
   private readonly compacted: CompactedChildTotals = {
@@ -745,27 +746,41 @@ export class SessionMetricsAggregator {
   }
 
   setChild(childKey: string, snapshot: SessionMetricsSnapshot): void {
-    if (this.childSnapshots.has(childKey)) {
-      this.childSnapshots.delete(childKey);
-    }
+    this.childSnapshots.delete(childKey);
+    this.strippedChildren.delete(childKey);
     this.childSnapshots.set(childKey, snapshot);
 
     while (this.childSnapshots.size > this.maxRetainedChildren) {
       const oldestKey = this.childSnapshots.keys().next().value;
       if (oldestKey === undefined) break;
-      this.compactChild(oldestKey);
+      const oldest = this.childSnapshots.get(oldestKey);
+      this.childSnapshots.delete(oldestKey);
+      if (oldest) {
+        // Retain a detail-stripped scalar snapshot by key instead of folding an active
+        // child into compacted totals, so later cumulative updates for the same childKey
+        // replace rather than double-count.
+        this.strippedChildren.set(oldestKey, {
+          ...oldest,
+          truncated: true,
+          recentTurns: [],
+          recentTools: [],
+        });
+      }
     }
   }
 
+  /** Fold an explicitly finished child into scalar compacted totals and release its key. */
   compactChild(childKey: string): void {
-    const snapshot = this.childSnapshots.get(childKey);
+    const snapshot = this.childSnapshots.get(childKey) ?? this.strippedChildren.get(childKey);
     if (!snapshot) return;
     this.childSnapshots.delete(childKey);
+    this.strippedChildren.delete(childKey);
     this.foldIntoCompacted(snapshot);
   }
 
   removeChild(childKey: string): void {
     this.childSnapshots.delete(childKey);
+    this.strippedChildren.delete(childKey);
   }
 
   snapshot(): AggregatedMetricsSnapshot {
@@ -774,6 +789,9 @@ export class SessionMetricsAggregator {
     const children: Record<string, SessionMetricsSnapshot> = {};
     for (const [key, value] of this.childSnapshots.entries()) {
       children[key] = value;
+      all.push(value);
+    }
+    for (const value of this.strippedChildren.values()) {
       all.push(value);
     }
 

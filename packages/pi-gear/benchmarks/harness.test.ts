@@ -125,9 +125,9 @@ test("runBenchmarkTrial preserves real metrics when fixture.verify() throws and 
   );
 
   assert.equal(trial.passed, false);
-  assert.equal(trial.metrics.wallTimeMs, 850);
-  assert.equal(trial.metrics.turns, 1);
-  assert.equal(trial.metrics.usage.cost, 0.12);
+  assert.equal(trial.metrics?.wallTimeMs, 850);
+  assert.equal(trial.metrics?.turns, 1);
+  assert.equal(trial.metrics?.usage.cost, 0.12);
   assert.ok(trial.error?.includes("verify failed:"));
 
   const [summary] = summarizeBenchmarkTrials([trial]);
@@ -145,23 +145,104 @@ test("runBenchmarkTrial preserves real metrics when fixture.verify() throws and 
   assert.ok(parsed.error?.includes("Bearer [redacted]"));
 });
 
-test("summarizeBenchmarkTrials separates groups by full environment identity", async () => {
+test("summarizeBenchmarkTrials separates groups by full environment identity including normalized activeTools", async () => {
   const fixture = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => true };
-  const baseEnv = makeEnv("codemode", "warm");
+  const baseEnv = makeEnv("codemode", "warm", { activeTools: ["read", "edit", "write", "bash"] });
+  const sameToolsReordered = makeEnv("codemode", "warm", {
+    activeTools: ["bash", "read", "write", "edit", "read"],
+  });
+  const diffToolsEnv = makeEnv("codemode", "warm", {
+    activeTools: ["read", "edit", "write", "bash", "codemode"],
+  });
   const diffModelEnv = makeEnv("codemode", "warm", { model: "other-model" });
   const diffRevEnv = makeEnv("codemode", "warm", { repoRevision: "deadbeef" });
   const diffSandboxEnv = makeEnv("codemode", "warm", { sandboxPolicy: "strict" });
 
   const trials = [
     await runBenchmarkTrial(fixture, 0, baseEnv, async () => makeMetrics(500, 0.05, 400, 100)),
+    await runBenchmarkTrial(fixture, 1, sameToolsReordered, async () => makeMetrics(700, 0.07, 400, 100)),
+    await runBenchmarkTrial(fixture, 0, diffToolsEnv, async () => makeMetrics(400, 0.04, 400, 100)),
     await runBenchmarkTrial(fixture, 0, diffModelEnv, async () => makeMetrics(600, 0.06, 400, 100)),
     await runBenchmarkTrial(fixture, 0, diffRevEnv, async () => makeMetrics(700, 0.07, 400, 100)),
     await runBenchmarkTrial(fixture, 0, diffSandboxEnv, async () => makeMetrics(800, 0.08, 400, 100)),
   ];
 
   const summaries = summarizeBenchmarkTrials(trials);
-  assert.equal(summaries.length, 4);
-  assert.equal(new Set(summaries.map((s) => `${s.model}|${s.repoRevision}|${s.sandboxPolicy}`)).size, 4);
+  assert.equal(summaries.length, 5);
+  const baseGroup = summaries.find(
+    (s) =>
+      s.model === "deterministic-offline" &&
+      s.repoRevision === "687ac8c" &&
+      s.sandboxPolicy === "default" &&
+      !s.activeTools.includes("codemode"),
+  )!;
+  assert.equal(baseGroup.sampleSize, 2);
+  assert.deepEqual(baseGroup.activeTools, ["bash", "edit", "read", "write"]);
+
+  const cmGroup = summaries.find((s) => s.activeTools.includes("codemode"))!;
+  assert.equal(cmGroup.sampleSize, 1);
+  assert.deepEqual(cmGroup.activeTools, ["bash", "codemode", "edit", "read", "write"]);
+
+  const jsonlRows = formatBenchmarkJsonl(trials).split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.deepEqual(jsonlRows[1]!.activeTools, ["bash", "edit", "read", "write"]);
+  assert.deepEqual(jsonlRows[2]!.activeTools, ["bash", "codemode", "edit", "read", "write"]);
+});
+
+test("execute() failures without metrics do not dilute latency or cost while preserving passRate and partial metrics when provided", async () => {
+  const fixture = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => true };
+  const env = makeEnv("baseline", "cold");
+
+  const okTrial = await runBenchmarkTrial(fixture, 0, env, async () => makeMetrics(1000, 0.1, 0, 500));
+  const unmeasuredFail = await runBenchmarkTrial(fixture, 1, env, async () => {
+    throw new Error("network timeout");
+  });
+  const partialFail = await runBenchmarkTrial(
+    fixture,
+    2,
+    env,
+    async () => {
+      throw new Error("mid-run failure");
+    },
+    () => makeMetrics(600, 0.05, 0, 250),
+  );
+
+  assert.equal(unmeasuredFail.passed, false);
+  assert.equal(unmeasuredFail.metrics, undefined);
+  assert.equal(partialFail.passed, false);
+  assert.equal(partialFail.metrics?.wallTimeMs, 600);
+
+  const [summary] = summarizeBenchmarkTrials([okTrial, unmeasuredFail, partialFail]);
+  assert.ok(summary);
+  assert.equal(summary.sampleSize, 3);
+  assert.equal(summary.measuredSampleSize, 2);
+  assert.equal(summary.unmeasuredErrorCount, 1);
+  assert.equal(summary.passedCount, 1);
+  assert.ok(Math.abs(summary.passRate - 1 / 3) < 1e-9);
+  // Only the two measured trials (600ms and 1000ms) enter latency and cost calculations
+  assert.equal(summary.wallTimeMedianMs, 800);
+  assert.equal(summary.wallTimeMaxMs, 1000);
+  assert.equal(summary.wallTimePerSuccessMs, 1600);
+  assert.ok(Math.abs((summary.costPerSuccess ?? 0) - 0.15) < 1e-9);
+
+  // When all trials fail without metrics, latency fields are null (not 0)
+  const [allUnmeasured] = summarizeBenchmarkTrials([unmeasuredFail]);
+  assert.ok(allUnmeasured);
+  assert.equal(allUnmeasured.measuredSampleSize, 0);
+  assert.equal(allUnmeasured.unmeasuredErrorCount, 1);
+  assert.equal(allUnmeasured.wallTimeMedianMs, null);
+  assert.equal(allUnmeasured.wallTimeP95Ms, null);
+  assert.equal(allUnmeasured.wallTimeMaxMs, null);
+  assert.equal(allUnmeasured.wallTimePerSuccessMs, null);
+  assert.equal(allUnmeasured.costPerSuccess, null);
+
+  const jsonlRows = formatBenchmarkJsonl([okTrial, unmeasuredFail, partialFail])
+    .split("\n")
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.equal(jsonlRows[0]!.metricsMissing, false);
+  assert.equal(jsonlRows[1]!.metricsMissing, true);
+  assert.equal("wallTimeMs" in jsonlRows[1]!, false);
+  assert.equal(jsonlRows[2]!.metricsMissing, false);
+  assert.equal(jsonlRows[2]!.wallTimeMs, 600);
 });
 
 test("sanitizeBenchmarkError truncates long messages and strips tokens, paths, and newlines", () => {

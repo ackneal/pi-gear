@@ -446,6 +446,28 @@ test("SessionMetricsAggregator merges active wall spans, bounds retained childre
   assert.ok(Math.abs(combined.totals.usage.cost - 0.08) < 1e-9);
   // Weighted across main (1000/2000) + worker1 (0/1000) + worker2 (100/400) = 1100 / 3400
   assert.ok(Math.abs((combined.totals.usage.cacheHitRate ?? 0) - (1100 / 3400) * 100) < 1e-6);
+
+  // Updating an evicted childKey later with a newer cumulative snapshot must replace, not double-count
+  worker1.onAgentStart(700);
+  worker1.onTurnStart(700);
+  worker1.onUsage({ input: 200, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } }, true);
+  worker1.onTurnEnd(false, 900);
+  worker1.onAgentEnd(900);
+  aggregator.setChild("worker-1", worker1.snapshot(900));
+
+  const updated = aggregator.snapshot();
+  assert.deepEqual(Object.keys(updated.children), ["worker-1"]);
+  assert.equal(updated.totals.wallTimeMs, 900);
+  assert.equal(updated.totals.turns, 4);
+  assert.equal(updated.totals.outerTools, 1);
+  assert.equal(updated.totals.usage.input, 2000);
+  assert.ok(Math.abs(updated.totals.usage.cost - 0.09) < 1e-9);
+
+  // Explicitly compacting a finished child preserves totals and frees its key
+  aggregator.compactChild("worker-2");
+  const afterCompact = aggregator.snapshot();
+  assert.equal(afterCompact.totals.turns, 4);
+  assert.equal(afterCompact.totals.usage.input, 2000);
 });
 
 test("computeCriticalPathMs merges overlapping and disjoint intervals", () => {

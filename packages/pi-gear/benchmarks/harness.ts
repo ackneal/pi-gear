@@ -36,7 +36,7 @@ export interface BenchmarkTrialRecord {
   readonly trialIndex: number;
   readonly environment: BenchmarkEnvironmentSpec;
   readonly passed: boolean;
-  readonly metrics: SessionMetricsSnapshot;
+  readonly metrics?: SessionMetricsSnapshot | undefined;
   readonly error?: string | undefined;
 }
 
@@ -46,14 +46,17 @@ export interface BenchmarkSummary {
   readonly model: string;
   readonly provider: string;
   readonly thinkingLevel: string;
+  readonly activeTools: readonly string[];
   readonly repoRevision: string;
   readonly sandboxPolicy: string;
   readonly sampleSize: number;
+  readonly measuredSampleSize: number;
+  readonly unmeasuredErrorCount: number;
   readonly passedCount: number;
   readonly passRate: number;
-  readonly wallTimeMedianMs: number;
-  readonly wallTimeP95Ms: number;
-  readonly wallTimeMaxMs: number;
+  readonly wallTimeMedianMs: number | null;
+  readonly wallTimeP95Ms: number | null;
+  readonly wallTimeMaxMs: number | null;
   readonly wallTimePerSuccessMs: number | null;
   readonly totalCost: number;
   readonly costPerSuccess: number | null;
@@ -134,42 +137,8 @@ export function sanitizeBenchmarkError(raw: string, maxLength = MAX_ERROR_MESSAG
   return `${redacted.slice(0, Math.max(0, maxLength - 3))}...`;
 }
 
-function emptyMetricsSnapshot(runId: string): SessionMetricsSnapshot {
-  return {
-    identity: { runId },
-    wallTimeMs: 0,
-    turns: 0,
-    abortedTurns: 0,
-    firstDeltaMs: { count: 0 },
-    tools: {
-      outerTotal: 0,
-      outerErrors: 0,
-      outerBlocked: 0,
-      nestedTotal: 0,
-      nestedErrors: 0,
-      nestedBlocked: 0,
-      nestedPartial: false,
-      cumulativeDurationMs: 0,
-      nestedCumulativeDurationMs: 0,
-      criticalPathDurationMs: 0,
-      resultBytesTotal: 0,
-      nestedResultBytesTotal: 0,
-      byTool: {},
-    },
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      cost: 0,
-      cacheReportedPromptTokens: 0,
-      cacheReportedReadTokens: 0,
-    },
-    compactions: 0,
-    truncated: false,
-    recentTurns: [],
-    recentTools: [],
-  };
+function normalizeActiveTools(tools: readonly string[]): readonly string[] {
+  return [...new Set(tools)].sort();
 }
 
 export async function runBenchmarkTrial(
@@ -177,18 +146,25 @@ export async function runBenchmarkTrial(
   trialIndex: number,
   environment: BenchmarkEnvironmentSpec,
   execute: (fixture: BenchmarkTaskFixture) => Promise<SessionMetricsSnapshot>,
+  getPartialMetrics?: () => SessionMetricsSnapshot | undefined,
 ): Promise<BenchmarkTrialRecord> {
+  const normalizedEnvironment: BenchmarkEnvironmentSpec = {
+    ...environment,
+    activeTools: normalizeActiveTools(environment.activeTools),
+  };
+
   let metrics: SessionMetricsSnapshot;
   try {
     metrics = await execute(fixture);
   } catch (error) {
+    const partialMetrics = getPartialMetrics?.();
     return {
       taskId: fixture.id,
       category: fixture.category,
       trialIndex,
-      environment,
+      environment: normalizedEnvironment,
       passed: false,
-      metrics: emptyMetricsSnapshot(`${fixture.id}#${trialIndex}`),
+      ...(partialMetrics !== undefined ? { metrics: partialMetrics } : {}),
       error: error instanceof Error ? error.message : String(error),
     };
   }
@@ -199,7 +175,7 @@ export async function runBenchmarkTrial(
       taskId: fixture.id,
       category: fixture.category,
       trialIndex,
-      environment,
+      environment: normalizedEnvironment,
       passed,
       metrics,
     };
@@ -208,7 +184,7 @@ export async function runBenchmarkTrial(
       taskId: fixture.id,
       category: fixture.category,
       trialIndex,
-      environment,
+      environment: normalizedEnvironment,
       passed: false,
       metrics,
       error: `verify failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -222,12 +198,14 @@ export function summarizeBenchmarkTrials(
   const groups = new Map<string, BenchmarkTrialRecord[]>();
   for (const trial of trials) {
     const env = trial.environment;
+    const activeTools = normalizeActiveTools(env.activeTools);
     const key = JSON.stringify([
       env.variant,
       env.cacheCondition,
       env.model,
       env.provider,
       env.thinkingLevel,
+      activeTools,
       env.repoRevision,
       env.sandboxPolicy,
     ]);
@@ -239,13 +217,20 @@ export function summarizeBenchmarkTrials(
   const summaries: BenchmarkSummary[] = [];
   for (const group of groups.values()) {
     const first = group[0]!;
+    const activeTools = normalizeActiveTools(first.environment.activeTools);
     const sampleSize = group.length;
     const passedCount = group.filter((t) => t.passed).length;
-    const wallTimes = group.map((t) => t.metrics.wallTimeMs);
+    const measured = group.filter(
+      (t): t is BenchmarkTrialRecord & { readonly metrics: SessionMetricsSnapshot } =>
+        t.metrics !== undefined,
+    );
+    const measuredSampleSize = measured.length;
+    const unmeasuredErrorCount = sampleSize - measuredSampleSize;
+    const wallTimes = measured.map((t) => t.metrics.wallTimeMs);
     const totalWallTimeMs = wallTimes.reduce((acc, v) => acc + v, 0);
-    const totalCost = group.reduce((acc, t) => acc + t.metrics.usage.cost, 0);
-    const cachePrompt = group.reduce((acc, t) => acc + t.metrics.usage.cacheReportedPromptTokens, 0);
-    const cacheRead = group.reduce((acc, t) => acc + t.metrics.usage.cacheReportedReadTokens, 0);
+    const totalCost = measured.reduce((acc, t) => acc + t.metrics.usage.cost, 0);
+    const cachePrompt = measured.reduce((acc, t) => acc + t.metrics.usage.cacheReportedPromptTokens, 0);
+    const cacheRead = measured.reduce((acc, t) => acc + t.metrics.usage.cacheReportedReadTokens, 0);
 
     summaries.push({
       variant: first.environment.variant,
@@ -253,29 +238,32 @@ export function summarizeBenchmarkTrials(
       model: first.environment.model,
       provider: first.environment.provider,
       thinkingLevel: first.environment.thinkingLevel,
+      activeTools,
       repoRevision: first.environment.repoRevision,
       sandboxPolicy: first.environment.sandboxPolicy,
       sampleSize,
+      measuredSampleSize,
+      unmeasuredErrorCount,
       passedCount,
       passRate: sampleSize > 0 ? passedCount / sampleSize : 0,
-      wallTimeMedianMs: percentile(wallTimes, 50),
-      wallTimeP95Ms: percentile(wallTimes, 95),
-      wallTimeMaxMs: wallTimes.length > 0 ? Math.max(...wallTimes) : 0,
-      wallTimePerSuccessMs: passedCount > 0 ? totalWallTimeMs / passedCount : null,
+      wallTimeMedianMs: wallTimes.length > 0 ? percentile(wallTimes, 50) : null,
+      wallTimeP95Ms: wallTimes.length > 0 ? percentile(wallTimes, 95) : null,
+      wallTimeMaxMs: wallTimes.length > 0 ? Math.max(...wallTimes) : null,
+      wallTimePerSuccessMs: passedCount > 0 && measuredSampleSize > 0 ? totalWallTimeMs / passedCount : null,
       totalCost,
-      costPerSuccess: passedCount > 0 ? totalCost / passedCount : null,
-      totalTurns: group.reduce((acc, t) => acc + t.metrics.turns, 0),
-      totalOuterTools: group.reduce((acc, t) => acc + t.metrics.tools.outerTotal, 0),
-      totalNestedTools: group.reduce((acc, t) => acc + t.metrics.tools.nestedTotal, 0),
-      totalToolErrors: group.reduce(
+      costPerSuccess: passedCount > 0 && measuredSampleSize > 0 ? totalCost / passedCount : null,
+      totalTurns: measured.reduce((acc, t) => acc + t.metrics.turns, 0),
+      totalOuterTools: measured.reduce((acc, t) => acc + t.metrics.tools.outerTotal, 0),
+      totalNestedTools: measured.reduce((acc, t) => acc + t.metrics.tools.nestedTotal, 0),
+      totalToolErrors: measured.reduce(
         (acc, t) => acc + t.metrics.tools.outerErrors + t.metrics.tools.nestedErrors,
         0,
       ),
-      totalResultBytes: group.reduce(
+      totalResultBytes: measured.reduce(
         (acc, t) => acc + t.metrics.tools.resultBytesTotal + t.metrics.tools.nestedResultBytesTotal,
         0,
       ),
-      totalCompactions: group.reduce((acc, t) => acc + t.metrics.compactions, 0),
+      totalCompactions: measured.reduce((acc, t) => acc + t.metrics.compactions, 0),
       ...(cachePrompt > 0 ? { weightedCacheHitRate: (cacheRead / cachePrompt) * 100 } : {}),
     });
   }
@@ -296,18 +284,27 @@ export function formatBenchmarkJsonl(trials: readonly BenchmarkTrialRecord[]): s
         model: trial.environment.model,
         provider: trial.environment.provider,
         thinkingLevel: trial.environment.thinkingLevel,
+        activeTools: normalizeActiveTools(trial.environment.activeTools),
         sandboxPolicy: trial.environment.sandboxPolicy,
         passed: trial.passed,
-        wallTimeMs: trial.metrics.wallTimeMs,
-        turns: trial.metrics.turns,
-        outerTools: trial.metrics.tools.outerTotal,
-        nestedTools: trial.metrics.tools.nestedTotal,
-        toolErrors: trial.metrics.tools.outerErrors + trial.metrics.tools.nestedErrors,
-        resultBytesTotal: trial.metrics.tools.resultBytesTotal,
-        nestedResultBytesTotal: trial.metrics.tools.nestedResultBytesTotal,
-        totalResultBytes: trial.metrics.tools.resultBytesTotal + trial.metrics.tools.nestedResultBytesTotal,
-        usage: trial.metrics.usage,
-        compactions: trial.metrics.compactions,
+        ...(trial.metrics !== undefined
+          ? {
+              metricsMissing: false,
+              wallTimeMs: trial.metrics.wallTimeMs,
+              turns: trial.metrics.turns,
+              outerTools: trial.metrics.tools.outerTotal,
+              nestedTools: trial.metrics.tools.nestedTotal,
+              toolErrors: trial.metrics.tools.outerErrors + trial.metrics.tools.nestedErrors,
+              resultBytesTotal: trial.metrics.tools.resultBytesTotal,
+              nestedResultBytesTotal: trial.metrics.tools.nestedResultBytesTotal,
+              totalResultBytes:
+                trial.metrics.tools.resultBytesTotal + trial.metrics.tools.nestedResultBytesTotal,
+              usage: trial.metrics.usage,
+              compactions: trial.metrics.compactions,
+            }
+          : {
+              metricsMissing: true,
+            }),
         ...(trial.error ? { error: sanitizeBenchmarkError(trial.error) } : {}),
       }),
     )
