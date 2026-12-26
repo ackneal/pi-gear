@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { init } from "pi-rostrix";
 import { setupCommands } from "./commands/index.ts";
-import { loadExtensionConfig } from "./config/index.ts";
+import { loadExtensionConfig, type FrozenSandboxModes } from "./config/index.ts";
 import { setupPromptComposer } from "./context/prompt/index.ts";
 import { setupTaskState } from "./context/state/index.ts";
 import { setupExecution } from "./execution/index.ts";
@@ -25,15 +25,17 @@ export async function setupExtension(
     child: boolean;
     readOnly?: boolean | undefined;
     sharedController?: SandboxController | undefined;
+    frozenModes?: FrozenSandboxModes | undefined;
     fffEndpoint?: ((cwd?: string) => string | undefined) | undefined;
   },
 ): Promise<void> {
-  const { child, readOnly, sharedController, fffEndpoint } = options;
+  const { child, readOnly, sharedController, frozenModes, fffEndpoint } = options;
   const config = await loadExtensionConfig();
   const execution = setupExecution(pi, config, {
     child,
     readOnly,
     sharedController,
+    frozenModes,
     deferShutdown: !child,
   });
   const lifecycle = setupLifecycle(pi, { child });
@@ -69,7 +71,14 @@ export async function setupExtension(
   // Children share runtime services but cannot spawn another layer of subagents.
   if (child) return;
 
-  const subagents = setupSubagents(pi, workspace, runtime, config, execution.sandbox.controller);
+  const subagents = setupSubagents(
+    pi,
+    workspace,
+    runtime,
+    config,
+    execution.sandbox.controller,
+    execution.frozenModes,
+  );
   // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
   pi.on("session_shutdown", async () => {
     await execution.shutdown();

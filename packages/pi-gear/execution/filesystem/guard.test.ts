@@ -100,7 +100,7 @@ test("concurrent filesystem asks are shown sequentially and all tool calls resol
   try {
     await Promise.all([mkdir(workspace), mkdir(trustedTemp)]);
     await Promise.all(outside.map((path) => writeFile(path, "test")));
-    setupFilesystemGuard(pi, { tempSource: async () => trustedTemp });
+    setupFilesystemGuard(pi);
     assert.ok(handler);
 
     const requests = outside.map((path, index) => handler!({ type: "tool_call", toolName: "read", toolCallId: `read-${index}`, input: { path } }, ctx));
@@ -335,7 +335,7 @@ test("nested tool calls do not prompt for ungranted outside-workspace access", a
   try {
     await Promise.all([mkdir(workspace), mkdir(outside)]);
     await writeFile(join(outside, "file.txt"), "secret");
-    setupFilesystemGuard(pi, { tempSource: async () => join(root, "temp") });
+    setupFilesystemGuard(pi);
     assert.ok(handler);
 
     const ctx = {

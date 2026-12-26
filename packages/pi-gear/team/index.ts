@@ -2,7 +2,7 @@ import { parseArgs, type ExtensionAPI, type ExtensionContext } from "@earendil-w
 import { init, type ResolvedAgentDefinition, type Runtime } from "pi-rostrix";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import type { ExtensionConfig } from "../config/types.ts";
+import type { ExtensionConfig, FrozenSandboxModes } from "../config/types.ts";
 import type { WorkspaceServices } from "../workspace/setup.ts";
 import { setupExtension } from "../index.ts";
 import type { SandboxController } from "../execution/sandbox/controller.ts";
@@ -117,6 +117,7 @@ export function setupSubagents(
   providedRuntime?: Runtime,
   config?: ExtensionConfig,
   sharedSandboxController?: SandboxController,
+  frozenModes?: FrozenSandboxModes,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const settings = setupSubagentSettings(pi);
@@ -155,6 +156,7 @@ export function setupSubagents(
           child: true,
           readOnly,
           sharedController: sharedSandboxController,
+          frozenModes,
           fffEndpoint: workspace?.endpoint,
         })],
         cwd,

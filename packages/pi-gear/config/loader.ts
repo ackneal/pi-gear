@@ -98,7 +98,6 @@ export interface SandboxModeUpdate {
 
 export const updateSandboxModes = async (
   update: SandboxModeUpdate,
-  _options: { home?: string } = {},
 ): Promise<ExtensionConfig> => {
   const configPath = getGlobalConfigPath();
 

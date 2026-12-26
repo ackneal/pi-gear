@@ -82,7 +82,7 @@
             },
             "allowUnixSockets": {
               "type": "array",
-              "description": "Absolute literal Unix socket paths allowed inside sandboxed Bash.",
+              "description": "Absolute or ~/ literal Unix socket paths allowed inside sandboxed Bash.",
               "items": { "type": "string", "minLength": 1 }
             },
             "allowLocalPorts": {
@@ -226,7 +226,7 @@
         },
         "access": {
           "enum": ["allow", "deny"],
-          "description": "Whether sandboxed Bash may connect to the matching host without approval."
+          "description": "Whether sandboxed Bash may connect to the matching host."
         }
       }
     },

@@ -100,7 +100,7 @@ const sandboxConfig = (value: unknown): ExtensionConfig["sandbox"] => {
           socketPath.split("/").includes("..") ||
           /[*?[\]{}]/.test(socketPath)
         ) {
-          throw new Error(`sandbox.network.allowUnixSockets[${index}] must be an absolute literal path`);
+          throw new Error(`sandbox.network.allowUnixSockets[${index}] must be an absolute or ~/ literal path`);
         }
         return socketPath;
       }));

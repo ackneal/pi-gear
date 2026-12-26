@@ -205,12 +205,12 @@ test("network mode, riskDomains, and allowUnixSockets enforce strict validation"
   assert.throws(() => parseExtensionConfig({
     ...validConfig() as object,
     sandbox: { network: { allowUnixSockets: ["relative.sock"] } },
-  }), /absolute literal path/);
+  }), /absolute or ~\/ literal path/);
 
   assert.throws(() => parseExtensionConfig({
     ...validConfig() as object,
     sandbox: { network: { allowUnixSockets: ["/tmp/*.sock"] } },
-  }), /absolute literal path/);
+  }), /absolute or ~\/ literal path/);
 
   const parsed = parseExtensionConfig({
     ...validConfig() as object,

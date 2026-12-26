@@ -85,7 +85,6 @@ test("customConfigFor merges dynamic session approvals into sandbox filesystem a
   const controller = new SandboxController(
     manager,
     async () => staticConfig,
-    undefined,
     (baseRules) => [...baseRules, ...sessionRules],
   );
 

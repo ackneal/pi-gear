@@ -73,7 +73,6 @@ test("filesystem requests notify approval and denial and retain session authoriz
       await writeFile(outside, "test");
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(outside, false),
-        tempSource: async () => join(root, "trusted-temp"),
       });
       const authorization = await access.authorize(outside, "read");
       assert.equal(authorization.decision, "ask");
@@ -133,7 +132,6 @@ test("project approval options allow session-wide and persistent project access"
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileA, false),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async (rule) => { persisted.push(rule); },
     });
 
@@ -187,7 +185,6 @@ test("file choices distinguish session approval vs persistent approval and upgra
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileOnce, false),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async (rule) => { persisted.push(rule); },
     });
 
@@ -255,7 +252,6 @@ test("concurrent outside-workspace requests share a prompt and deduplicate notif
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(fileA, false),
-      tempSource: async () => join(root, "trusted-temp"),
     });
     t.after(() => { access.clear(); resolvePrompt?.(""); });
 
@@ -307,7 +303,6 @@ test("concurrent request with abort signal does not abort independent concurrent
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(outsideFile, false),
-      tempSource: async () => join(root, "trusted-temp"),
     });
     t.after(() => { access.clear(); resolvePrompt?.(""); });
     const abortController = new AbortController();
@@ -360,7 +355,6 @@ test("prompt callback delayed return after reset/clear does not apply approval o
     const queue = new ConfirmationQueue();
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(outsideFile, false),
-      tempSource: async () => join(root, "trusted-temp"),
       confirmationQueue: queue,
       persistRule: async (rule) => { persisted.push(rule.path); },
     });
@@ -433,7 +427,6 @@ test("project session approvals respect canonical boundaries, follow rules, and 
       } as unknown as ExtensionContext;
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => config,
-        tempSource: async () => join(root, "trusted-temp"),
       });
       assert.equal((await access.request(seed, "write", "write", ctx)).decision, "allow");
       if (row.follow) rules.push({ path: linked, access: "read-write", follow: true });
@@ -473,7 +466,6 @@ test("approving a project from an escaping symlink does not approve its target",
       await symlink(external, linked);
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(linked, false),
-        tempSource: async () => join(root, "trusted-temp"),
         persistRule: async (rule) => { persisted.push(rule); },
       });
       const ctx = {
@@ -514,7 +506,6 @@ test("canonical filenames do not become wildcard session approvals", async () =>
       }
       const access = new FilesystemAccess(workspace, {
         loadConfig: async () => policy(alias, false),
-        tempSource: async () => join(root, "trusted-temp"),
       });
       const ctx = {
         hasUI: true,

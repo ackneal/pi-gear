@@ -19,5 +19,5 @@ test("SecurityObserver bounds retained events and rate-limits host alerts", () =
   assert.equal(recent[0]?.destination, "host-50.example");
   assert.equal(observer.shouldAlertHost("evil.example"), true);
   assert.equal(observer.shouldAlertHost("EVIL.EXAMPLE"), false);
-  assert.deepEqual(observer.stats(), { retained: 200, failures: 0, allowed: 200, denied: 0, knownRisk: 0 });
+  assert.deepEqual(observer.stats(), { retained: 200, allowed: 200, denied: 0, knownRisk: 0 });
 });

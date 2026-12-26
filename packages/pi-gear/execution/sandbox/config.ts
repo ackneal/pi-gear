@@ -84,27 +84,37 @@ export interface RuntimeWritePaths {
 const rootBasePath = (selector: string): string =>
   selector.endsWith("/**") ? selector.slice(0, -3) : selector;
 
-const entryPath = (entry: string | { readonly path: string; readonly literal: true }): string =>
-  typeof entry === "string" ? entry : entry.path;
-
-const isCoveredByExplicitDeny = (
-  candidate: string | { readonly path: string; readonly literal: true },
-  denies: readonly (string | { readonly path: string; readonly literal: true })[],
-): boolean => {
-  const baseCandidate = rootBasePath(entryPath(candidate));
+const isCoveredByExplicitDeny = (candidate: string, denies: readonly string[]): boolean => {
+  const baseCandidate = rootBasePath(candidate);
   const rootRelative = baseCandidate.replace(/^\/+/, "");
-  return denies.some((deny) => {
-    const denyStr = entryPath(deny);
-    if (denyStr === "/") return false;
+  return denies.some((denyStr) => {
     if (denyStr.includes("*")) {
       return denyStr.startsWith("**/")
         ? matchesFilesystemSelector(denyStr, rootRelative)
         : matchesFilesystemSelector(denyStr, baseCandidate);
     }
     const baseDeny = rootBasePath(denyStr);
-    return baseCandidate === baseDeny || baseCandidate.startsWith(`${baseDeny}/`);
+    return baseCandidate === baseDeny || (baseDeny === "/" ? baseCandidate.startsWith("/") : baseCandidate.startsWith(`${baseDeny}/`));
   });
 };
+
+const explicitDenyWriteMatchers = (
+  rules: readonly FilesystemRule[],
+  workspace: string,
+): readonly string[] => {
+  const denyWriteRules = rules.filter(
+    (rule) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"),
+  );
+  return [
+    ...denyWriteRules.map((rule) => normalizedSelectorPath(rule.path, workspace)),
+    ...denyWriteRules.filter((rule) => rule.path.startsWith("**/")).map((rule) => rule.path),
+  ];
+};
+
+const hostWildcardDenyPatterns = (rules: readonly FilesystemRule[]): string[] =>
+  rules
+    .filter((rule) => rule.access === "deny" && rule.path.startsWith("**/"))
+    .map((rule) => `/${rule.path}`);
 
 const protectedRootPatterns = (
   rules: readonly FilesystemRule[],
@@ -135,6 +145,9 @@ const activeSshAuthSockets = (sshAuthSock: string | undefined = process.env.SSH_
   }
 };
 
+export const hasActiveSshAuthSock = (sshAuthSock: string | undefined = process.env.SSH_AUTH_SOCK): boolean =>
+  activeSshAuthSockets(sshAuthSock).length > 0;
+
 export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy, runtime: RuntimeWritePaths = {}): SandboxRuntimeConfig => {
   const rawWorkspace = validateRuntimePath(workspaceRoot, "workspace root");
   if (!isAbsolute(rawWorkspace)) throw new Error("workspace root must be absolute");
@@ -155,12 +168,12 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
         .filter((rule) => rule.access === "read-write")
         .map((rule) => normalizedSelectorPath(rule.path, workspace));
   const grantedRoots = [...new Set([workspace, ...grantedReadRules])];
-  const protectedPatterns = protectedRootPatterns(policy.filesystem.rules, grantedRoots);
+  const protectedPatterns = [
+    ...hostWildcardDenyPatterns(policy.filesystem.rules),
+    ...protectedRootPatterns(policy.filesystem.rules, grantedRoots),
+  ];
 
-  const wildcardDenyWrite = policy.filesystem.rules
-    .filter((rule) => (rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval")) && rule.path.startsWith("**/"))
-    .map((rule) => rule.path);
-  const denyWriteMatchers = [...explicitDenyWrite, ...wildcardDenyWrite];
+  const denyWriteMatchers = explicitDenyWriteMatchers(policy.filesystem.rules, workspace);
 
   const allowWrite = [...new Set([
     ...(runtime.readOnly ? [] : [workspace]),
@@ -274,12 +287,7 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
     .filter(([rule]) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
     .map(([, path]) => path);
   const explicitPolicyDenyWrite = [
-    ...policy.filesystem.rules
-      .filter((rule) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
-      .map((rule) => normalizedSelectorPath(rule.path, normalizeTempAlias(workspaceRoot))),
-    ...policy.filesystem.rules
-      .filter((rule) => (rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval")) && rule.path.startsWith("**/"))
-      .map((rule) => rule.path),
+    ...explicitDenyWriteMatchers(policy.filesystem.rules, normalizeTempAlias(workspaceRoot)),
     ...followedDenyWrite,
   ];
 
@@ -287,9 +295,8 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
     ...config,
     filesystem: {
       ...config.filesystem,
-      allowRead: [],
       allowWrite: [...new Set([
-        ...(config.filesystem.allowWrite ?? []),
+        ...(config.filesystem.allowWrite ?? []).filter((entry): entry is string => typeof entry === "string"),
         ...followedAllowWrite,
       ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitPolicyDenyWrite)),
       denyRead: [...new Set([

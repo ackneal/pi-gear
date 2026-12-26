@@ -259,9 +259,22 @@ test("createSandboxConfig compiles explicit secret denyRead, default-deny write,
     const rw = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch") });
     assert.ok(!rw.filesystem.denyRead?.includes("/"));
     assert.deepEqual(rw.filesystem.allowRead, []);
+    assert.ok(rw.filesystem.denyRead?.includes("/**/.env"));
+    assert.ok(rw.filesystem.denyWrite?.includes("/**/*.key"));
     assert.ok(rw.filesystem.denyRead?.includes(`${external}/**/.env`));
     assert.ok(rw.filesystem.denyWrite?.includes(`${external}/**/*.key`));
     assert.ok(rw.filesystem.denyWrite?.includes("/tmp/claude"));
+
+    const rootDeny = createSandboxConfig(workspace, {
+      filesystem: {
+        rules: [
+          { path: "/", access: "deny" },
+          { path: `${external}/**`, access: "read-write" },
+        ],
+      },
+      sandbox: { enabled: true, network: { rules: [], strictAllowlist: false } },
+    });
+    assert.deepEqual(rootDeny.filesystem.allowWrite, []);
 
     const ro = createSandboxConfig(workspace, resourcePolicy, { tempDir: join(root, "scratch"), readOnly: true });
     assert.deepEqual(ro.filesystem.allowWrite, [join(root, "scratch")]);

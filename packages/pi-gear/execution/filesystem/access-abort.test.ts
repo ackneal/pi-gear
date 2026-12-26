@@ -64,7 +64,6 @@ const fixture = async (t: TestContext, choice: Choice) => {
   const access = new FilesystemAccess(workspace, {
     confirmationQueue: queue,
     loadConfig: async () => policy,
-    tempSource: async () => join(root, "runtime-temp"),
     persistRule: async (rule) => { persisted.push(rule); },
   });
   const authorization = await access.authorize(path, "read");

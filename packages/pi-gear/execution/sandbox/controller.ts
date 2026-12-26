@@ -2,11 +2,10 @@ import { SandboxManager, type NetworkHostPattern, type SandboxRuntimeConfig } fr
 import type { BashOperations, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { classifyNetworkRisk, evaluateNetwork, normalizeNetworkHost } from "../policy/network.ts";
 import { canonicalizeWorkspace, type CanonicalWorkspace } from "../filesystem/paths.ts";
-import { loadExtensionConfig, type AccessPolicy, type ExtensionConfig, type FilesystemRule, type FrozenSandboxModes, type NetworkMode } from "../../config/index.ts";
-import { createEffectiveSandboxConfig, resolveRuntimeTempDir } from "./config.ts";
+import { loadExtensionConfig, type AccessPolicy, type ExtensionConfig, type FilesystemRule, type FrozenSandboxModes } from "../../config/index.ts";
+import { createEffectiveSandboxConfig, hasActiveSshAuthSock, resolveRuntimeTempDir } from "./config.ts";
 import { SecurityObserver, type SecurityObserverStats } from "./observer.ts";
 import { createSandboxedBashOperations } from "./spawn.ts";
-import { ConfirmationQueue } from "../confirmation-queue.ts";
 
 export interface SandboxManagerLike {
   isSandboxingEnabled(): boolean;
@@ -26,9 +25,8 @@ type SandboxState =
       readonly kind: "ready";
       readonly workspace: CanonicalWorkspace;
       readonly config: SandboxRuntimeConfig;
-      readonly networkMode: NetworkMode;
       readonly policyAllowedDomains: readonly string[];
-      readonly monitorActive: boolean;
+      readonly sshAuthSockAllowed: boolean;
     }
   | { readonly kind: "unavailable"; readonly reason: string }
   | { readonly kind: "stopped" };
@@ -39,8 +37,6 @@ export interface SandboxStatus {
   readonly workspace: string;
   readonly reason: string | undefined;
   readonly network: { allowedDomains: readonly string[]; deniedDomains: readonly string[]; strictAllowlist: boolean } | undefined;
-  readonly networkMode?: NetworkMode | undefined;
-  readonly monitorActive?: boolean | undefined;
   readonly observer?: SecurityObserverStats | undefined;
   readonly sockets?: readonly string[] | undefined;
   readonly localPorts?: readonly number[] | undefined;
@@ -94,7 +90,6 @@ const applyFrozenModes = (config: ExtensionConfig, frozenModes?: FrozenSandboxMo
 export class SandboxController {
   private readonly manager: SandboxManagerLike;
   private readonly loadConfig: typeof loadExtensionConfig;
-  private readonly confirmationQueue: ConfirmationQueue;
   private readonly getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
   private readonly sessionTempDir?: string | undefined;
   private readonly readOnly: boolean | (() => boolean);
@@ -103,7 +98,6 @@ export class SandboxController {
   constructor(
     manager: SandboxManagerLike = SandboxManager,
     loadConfig: typeof loadExtensionConfig = loadExtensionConfig,
-    confirmationQueue: ConfirmationQueue = new ConfirmationQueue(),
     getEffectiveFilesystemRules?: ((baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined,
     options: {
       readonly sessionTempDir?: string | undefined;
@@ -113,7 +107,6 @@ export class SandboxController {
   ) {
     this.manager = manager;
     this.loadConfig = loadConfig;
-    this.confirmationQueue = confirmationQueue;
     this.getEffectiveFilesystemRules = getEffectiveFilesystemRules;
     this.sessionTempDir = options.sessionTempDir;
     this.readOnly = options.readOnly ?? false;
@@ -127,47 +120,33 @@ export class SandboxController {
   private tempDirPath: string | undefined;
   private effectiveCache: EffectiveConfigCache | undefined;
 
-  readonly operations: BashOperations = createSandboxedBashOperations({
-    isAvailable: () => this.state.kind === "ready",
-    unavailableReason: () => this.state.kind === "unavailable" ? this.state.reason : this.state.kind,
-    onCleanupFailure: () => {
-      this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
-    },
-    onExecutionPrevented: (command, reason) => {
-      this.observer.record({
-        workspace: this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable",
-        decision: "deny",
-        source: "execution",
-        reason: `${reason}: ${command.slice(0, 80)}`,
-      });
-    },
-    customConfigFor: () => this.sessionConfig(),
-    getGeneration: () => this.generation,
-    getSessionTempDir: () => this.sessionTempDir ?? this.tempDirPath,
-    allowSshAuthSock: () => this.state.kind === "ready" && (this.state.config.network.allowUnixSockets?.length ?? 0) > 0,
-  });
+  private createOperations(overrides?: ChildSandboxSessionOptions): BashOperations {
+    return createSandboxedBashOperations({
+      isAvailable: () => this.state.kind === "ready",
+      unavailableReason: () => this.state.kind === "unavailable" ? this.state.reason : this.state.kind,
+      onCleanupFailure: () => {
+        this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
+      },
+      onExecutionPrevented: (command, reason) => {
+        this.observer.record({
+          workspace: overrides?.cwd ?? (this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable"),
+          decision: "deny",
+          source: "execution",
+          reason: `${reason}: ${command.slice(0, 80)}`,
+        });
+      },
+      customConfigFor: () => this.sessionConfig(overrides),
+      getGeneration: () => this.generation,
+      getSessionTempDir: () => overrides?.sessionTempDir ?? this.sessionTempDir ?? this.tempDirPath,
+      allowSshAuthSock: () => this.state.kind === "ready" && this.state.sshAuthSockAllowed,
+    });
+  }
+
+  readonly operations: BashOperations = this.createOperations();
 
   forChildSession(options: ChildSandboxSessionOptions = {}): ChildSandboxSession {
     return {
-      operations: createSandboxedBashOperations({
-        isAvailable: () => this.state.kind === "ready",
-        unavailableReason: () => this.state.kind === "unavailable" ? this.state.reason : this.state.kind,
-        onCleanupFailure: () => {
-          this.state = { kind: "unavailable", reason: "sandbox command cleanup failed" };
-        },
-        onExecutionPrevented: (command, reason) => {
-          this.observer.record({
-            workspace: options.cwd ?? (this.state.kind === "ready" ? this.state.workspace.canonicalRoot : "unavailable"),
-            decision: "deny",
-            source: "execution",
-            reason: `${reason}: ${command.slice(0, 80)}`,
-          });
-        },
-        customConfigFor: () => this.sessionConfig(options),
-        getGeneration: () => this.generation,
-        getSessionTempDir: () => options.sessionTempDir ?? this.tempDirPath,
-        allowSshAuthSock: () => this.state.kind === "ready" && (this.state.config.network.allowUnixSockets?.length ?? 0) > 0,
-      }),
+      operations: this.createOperations(options),
       status: () => this.status(),
     };
   }
@@ -235,9 +214,8 @@ export class SandboxController {
         kind: "ready",
         workspace,
         config,
-        networkMode: config.network.strictAllowlist ? "strict" : "observe",
         policyAllowedDomains,
-        monitorActive: process.platform === "darwin",
+        sshAuthSockAllowed: hasActiveSshAuthSock(),
       };
     } catch (error) {
       let reason = errorMessage(error);
@@ -286,8 +264,6 @@ export class SandboxController {
             deniedDomains: this.state.config.network.deniedDomains ?? [],
             strictAllowlist: this.state.config.network.strictAllowlist ?? false,
           },
-          networkMode: this.state.networkMode,
-          monitorActive: this.state.monitorActive,
           observer: this.observer.stats(),
           sockets: this.state.config.network.allowUnixSockets,
           localPorts: this.state.config.network.allowLocalPorts,
@@ -299,7 +275,6 @@ export class SandboxController {
           workspace: "unavailable",
           reason: this.state.kind === "unavailable" ? this.state.reason : this.state.kind,
           network: undefined,
-          monitorActive: false,
           observer: this.observer.stats(),
         };
   }

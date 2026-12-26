@@ -86,7 +86,6 @@ export interface FilesystemEvaluation {
   readonly decision: FilesystemDecision;
   readonly matchedRule: boolean;
   readonly explicitDeny: boolean;
-  readonly withinWorkspace: boolean;
 }
 
 export const evaluateFilesystemDetailed = (
@@ -123,12 +122,12 @@ export const evaluateFilesystemDetailed = (
   if (access === undefined) {
     if (followFallback !== undefined) {
       const decision = decisionForAccess(followFallback, operation);
-      return { decision, matchedRule: true, explicitDeny: followFallback === "deny", withinWorkspace };
+      return { decision, matchedRule: true, explicitDeny: followFallback === "deny" };
     }
-    return { decision: externalMode, matchedRule: false, explicitDeny: false, withinWorkspace };
+    return { decision: externalMode, matchedRule: false, explicitDeny: false };
   }
   const decision = decisionForAccess(access, operation);
-  return { decision, matchedRule, explicitDeny: explicitDeny || (decision === "deny" && matchedRule), withinWorkspace };
+  return { decision, matchedRule, explicitDeny: explicitDeny || (decision === "deny" && matchedRule) };
 };
 
 export const evaluateFilesystem = (

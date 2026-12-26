@@ -22,12 +22,32 @@ export interface ExecutionOptions {
   readonly child?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
   readonly sharedController?: SandboxController | undefined;
+  readonly frozenModes?: FrozenSandboxModes | undefined;
   readonly deferShutdown?: boolean | undefined;
 }
 
+const withFrozenModes = (config: ExtensionConfig, frozenModes: FrozenSandboxModes): ExtensionConfig => ({
+  ...config,
+  sandbox: {
+    ...config.sandbox,
+    enabled: frozenModes.enabled,
+    network: {
+      ...config.sandbox.network,
+      mode: frozenModes.networkMode,
+      strictAllowlist: frozenModes.networkMode === "strict",
+    },
+  },
+  filesystem: {
+    ...config.filesystem,
+    externalRead: frozenModes.externalRead,
+    externalWrite: frozenModes.externalWrite,
+  },
+});
+
 export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, options: ExecutionOptions = {}): ExecutionServices {
   const confirmationQueue = new ConfirmationQueue();
-  const frozenModes = extractFrozenSandboxModes(config);
+  const frozenModes = options.frozenModes ?? extractFrozenSandboxModes(config);
+  const effectiveConfig = withFrozenModes(config, frozenModes);
   let sessionTempDir: string | undefined;
   try {
     sessionTempDir = normalizeTempAlias(realpathSync(mkdtempSync(join(tmpdir(), "pi-gear-scratch-"))));
@@ -36,17 +56,16 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
   }
 
   const filesystem = setupFilesystemGuard(pi, { confirmationQueue, sessionTempDir, frozenModes });
-  const sandbox = setupSandbox(pi, config, {
+  const sandbox = setupSandbox(pi, effectiveConfig, {
     child: options.child,
     readOnly: options.readOnly,
     sharedController: options.sharedController,
     deferShutdown: options.deferShutdown,
     frozenModes,
     sessionTempDir,
-    confirmationQueue,
     getEffectiveFilesystemRules: (cwd, baseRules) => filesystem.getEffectiveRules(cwd, baseRules),
   });
-  if (!options.child && config.sandbox.enabled) {
+  if (!options.child && effectiveConfig.sandbox.enabled) {
     setupRequestCommand(pi, { confirmationQueue });
   }
   setupFileToolUi(pi);

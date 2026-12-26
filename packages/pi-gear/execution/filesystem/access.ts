@@ -9,7 +9,7 @@ import {
 } from "../../config/index.ts";
 import { realpath } from "node:fs/promises";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
-import { normalizeTempAlias, type TempDirSource } from "../sandbox/config.ts";
+import { normalizeTempAlias } from "../sandbox/config.ts";
 import {
   evaluateFilesystemDetailed,
   followFallbackAccess,
@@ -44,7 +44,6 @@ const GLOB_METACHAR_PATTERN = /[*?[\]{}]/;
 export interface FilesystemAccessOptions {
   readonly sessionTempDir?: string | undefined;
   readonly frozenModes?: FrozenSandboxModes | undefined;
-  readonly tempSource?: TempDirSource;
   readonly loadConfig?: () => Promise<AccessPolicy>;
   readonly confirmationQueue?: ConfirmationQueue;
   readonly persistRule?: (rule: FilesystemRule) => Promise<void>;

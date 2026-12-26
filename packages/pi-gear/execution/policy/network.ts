@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import type { AccessPolicy, NetworkMode } from "../../config/index.ts";
 
-export type NetworkDecision = "allow" | "ask" | "deny";
+export type NetworkDecision = "allow" | "deny";
 export type NetworkRisk = "known-risk" | "unknown";
 
 export const normalizeNetworkHost = (host: string): string => {

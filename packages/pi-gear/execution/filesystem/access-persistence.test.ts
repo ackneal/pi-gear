@@ -56,7 +56,6 @@ for (const operation of ["read", "write"] as const) {
         const ctx = { hasUI: true, ui } as unknown as ExtensionContext;
         const options = {
           loadConfig: async () => policy(persisted),
-          tempSource: async () => join(root, "trusted-temp"),
           persistRule: async (rule: FilesystemRule) => { persisted.push(rule); },
         };
         const initial = new FilesystemAccess(workspace, options);
@@ -156,7 +155,6 @@ test("failed persistence leaves session and durable state unchanged without fals
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy([]),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async () => { throw new Error("disk full"); },
     });
 
@@ -199,7 +197,6 @@ test("retargeting symlink while prompt is pending rejects grant", async () => {
 
     const access = new FilesystemAccess(workspace, {
       loadConfig: async () => policy(persisted),
-      tempSource: async () => join(root, "trusted-temp"),
       persistRule: async (rule) => { persisted.push(rule); },
     });
 

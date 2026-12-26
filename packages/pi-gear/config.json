@@ -4,7 +4,6 @@
   "sandbox": {
     "network": {
       "mode": "observe",
-      "strictAllowlist": false,
       "rules": [
         {
           "host": "github.com",

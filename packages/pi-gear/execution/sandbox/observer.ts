@@ -1,7 +1,7 @@
 import type { NetworkRisk } from "../policy/network.ts";
 
-export type SecurityEventSource = "callback" | "static-deny" | "violation" | "execution" | "filesystem";
-export type SecurityEventDecision = "allow" | "deny" | "alert" | "info";
+export type SecurityEventSource = "callback" | "execution";
+export type SecurityEventDecision = "allow" | "deny";
 
 export interface SecurityEvent {
   readonly timestamp: string;
@@ -18,7 +18,6 @@ const MAX_RETAINED_EVENTS = 200;
 
 export interface SecurityObserverStats {
   readonly retained: number;
-  readonly failures: number;
   readonly allowed: number;
   readonly denied: number;
   readonly knownRisk: number;
@@ -27,20 +26,15 @@ export interface SecurityObserverStats {
 export class SecurityObserver {
   private readonly events: SecurityEvent[] = [];
   private readonly alertedHosts = new Set<string>();
-  private failureCount = 0;
 
   record(event: Omit<SecurityEvent, "timestamp">): void {
-    try {
-      if (this.events.length >= MAX_RETAINED_EVENTS) {
-        this.events.shift();
-      }
-      this.events.push({
-        ...event,
-        timestamp: new Date().toISOString(),
-      });
-    } catch {
-      this.failureCount += 1;
+    if (this.events.length >= MAX_RETAINED_EVENTS) {
+      this.events.shift();
     }
+    this.events.push({
+      ...event,
+      timestamp: new Date().toISOString(),
+    });
   }
 
   shouldAlertHost(host: string): boolean {
@@ -61,12 +55,11 @@ export class SecurityObserver {
     let knownRisk = 0;
     for (const event of this.events) {
       if (event.decision === "allow") allowed += 1;
-      else if (event.decision === "deny") denied += 1;
+      else denied += 1;
       if (event.risk === "known-risk") knownRisk += 1;
     }
     return {
       retained: this.events.length,
-      failures: this.failureCount,
       allowed,
       denied,
       knownRisk,

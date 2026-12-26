@@ -18,8 +18,7 @@ const describeSrtRuntime = (status: SandboxStatus, platform: NodeJS.Platform): s
   if (!status.configured) return "SRT: 0.0.84 (inactive; sandbox disabled)";
   if (platform !== "darwin") return `SRT: 0.0.84 (unsupported on ${platform})`;
   if (!status.enabled) return "SRT: 0.0.84 (macOS Seatbelt; inactive)";
-  const monitor = status.monitorActive === false ? "violation monitor inactive" : "violation monitor active";
-  return `SRT: 0.0.84 (macOS Seatbelt; ${monitor})`;
+  return "SRT: 0.0.84 (macOS Seatbelt; violation monitor active)";
 };
 
 export function formatDoctor(
@@ -63,7 +62,11 @@ export function formatDoctor(
   if (!status.configured) {
     lines.push("Network: not applied; Bash runs on the host");
   } else if (status.network !== undefined) {
-    lines.push(`Network mode: ${status.network.strictAllowlist ? "strict" : "observe"} (callback logs proxied destinations; direct localhost bypasses proxy)`);
+    lines.push(
+      status.network.strictAllowlist
+        ? "Network mode: strict (allowlist enforced; direct localhost bypasses proxy)"
+        : "Network mode: observe (callback logs proxied destinations; direct localhost bypasses proxy)",
+    );
     lines.push(`Network allow: ${describeDomains(status.network.allowedDomains)}`);
     lines.push(`Network deny: ${describeDomains(status.network.deniedDomains)}`);
     lines.push(`Network other hosts: ${status.network.strictAllowlist ? "denied" : "observed and allowed"}`);

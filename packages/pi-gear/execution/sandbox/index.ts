@@ -2,7 +2,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ExtensionConfig, FilesystemRule, FrozenSandboxModes } from "../../config/index.ts";
 import { SandboxController, type SandboxStatus } from "./controller.ts";
 import { createSandboxBashTool } from "../../ui/tools/index.ts";
-import { ConfirmationQueue } from "../confirmation-queue.ts";
 
 export interface SandboxDiagnostics {
   status(): SandboxStatus;
@@ -16,7 +15,6 @@ const disabledStatus: SandboxStatus = Object.freeze({
   workspace: "host",
   reason: undefined,
   network: undefined,
-  monitorActive: false,
 });
 
 export interface SandboxSetupOptions {
@@ -26,7 +24,6 @@ export interface SandboxSetupOptions {
   readonly frozenModes?: FrozenSandboxModes | undefined;
   readonly sharedController?: SandboxController | undefined;
   readonly deferShutdown?: boolean | undefined;
-  readonly confirmationQueue?: ConfirmationQueue | undefined;
   readonly createController?: (() => SandboxController) | undefined;
   readonly getEffectiveFilesystemRules?: ((cwd: string, baseRules: readonly FilesystemRule[]) => readonly FilesystemRule[]) | undefined;
 }
@@ -58,7 +55,6 @@ export function setupSandbox(
 
   let activeCwd = process.cwd();
   const readOnlyGetter = (): boolean => isReadOnlySession(pi, options);
-  const confirmationQueue = options.confirmationQueue ?? new ConfirmationQueue();
   const getEffectiveRules = options.getEffectiveFilesystemRules
     ? (baseRules: readonly FilesystemRule[]) => options.getEffectiveFilesystemRules!(activeCwd, baseRules)
     : undefined;
@@ -84,7 +80,6 @@ export function setupSandbox(
   const createController = options.createController ?? (() => new SandboxController(
     undefined,
     undefined,
-    confirmationQueue,
     getEffectiveRules,
     {
       sessionTempDir: options.sessionTempDir,
