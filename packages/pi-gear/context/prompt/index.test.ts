@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import type {
-  BeforeAgentStartEvent,
-  BeforeAgentStartEventResult,
-  ExtensionAPI,
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  SessionManager,
+  SettingsManager,
+  type BeforeAgentStartEvent,
+  type BeforeAgentStartEventResult,
+  type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import {
   applyGearPromptSection,
@@ -137,7 +144,7 @@ test("native section diff emits no delta on stable turns and section-only patche
   assert.deepEqual(removePatch, { [GEAR_PROMPT_SECTION]: null });
 });
 
-test("applyGearPromptSection preserves explicit external forceSystemPrompt overrides", () => {
+test("applyGearPromptSection preserves explicit external forceSystemPrompt overrides without transcript section churn", () => {
   const options = normalizeBuildSystemPromptOptions({
     cwd: "/workspace",
     forceSystemPrompt: "Explicit external override",
@@ -148,7 +155,7 @@ test("applyGearPromptSection preserves explicit external forceSystemPrompt overr
   applyGearPromptSection(options);
 
   assert.equal(options.forceSystemPrompt, "Explicit external override");
-  assert.equal(options.sections[GEAR_PROMPT_SECTION], undefined);
+  assert.match(options.sections[GEAR_PROMPT_SECTION] ?? "", /Plan:\n[\s\S]*Team:\n/);
   assert.equal(options.sections.other_extension, "keep");
   assert.deepEqual(buildSystemPromptState(options), {
     content: "Explicit external override",
@@ -180,4 +187,125 @@ test("team guidance defines coordinator role, teammate permissions, user skills,
   assert.match(section, /assigning coordinator/);
   assert.match(section, /notifies you if a teammate turn fails or ends without a handoff/);
   assert.match(section, /team_board_read with detailRef/);
+});
+
+test("setupPromptComposer integrates with createAgentSession without spurious system prompt churn across turns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-gear-prompt-session-"));
+  try {
+    const model = {
+      id: "test-offline-model",
+      name: "Test Offline Model",
+      api: "openai-completions",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:0",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128000,
+      maxTokens: 4096,
+    } as any;
+
+    const settingsManager = SettingsManager.inMemory();
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: dir,
+      agentDir: dir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      extensionFactories: [
+        (pi) => {
+          pi.registerTool({
+            name: "task_state",
+            label: "Plan",
+            description: "Plan tool",
+            parameters: { type: "object", properties: {} } as any,
+            execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+          });
+          setupPromptComposer(pi);
+        },
+      ],
+    });
+    await resourceLoader.reload();
+
+    writeFileSync(
+      join(dir, "auth.json"),
+      JSON.stringify({ openai: { type: "api_key", key: "test-offline-key" } }),
+    );
+
+    const { session } = await createAgentSession({
+      cwd: dir,
+      agentDir: dir,
+      model,
+      settingsManager,
+      resourceLoader,
+      sessionManager: SessionManager.inMemory(dir),
+    });
+
+    await session.bindExtensions({});
+
+    const observedSystemMessages: Array<Array<Record<string, unknown>>> = [];
+    (session.agent as any).streamFunction = (
+      _m: unknown,
+      context: { systemPrompt?: string; messages: Array<Record<string, unknown>> },
+    ) => {
+      observedSystemMessages.push(
+        context.messages
+          .filter((msg) => msg.role === "system")
+          .map((msg) => ({ ...msg })),
+      );
+      const message = {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "done" }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop" as const,
+        timestamp: Date.now(),
+      };
+      const events = [
+        { type: "start", partial: message },
+        { type: "done", reason: "stop", message },
+      ];
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const ev of events) yield ev;
+        },
+        result: async () => message,
+      };
+    };
+
+    await session.prompt("turn 1");
+    await session.prompt("turn 2");
+
+    assert.equal(observedSystemMessages.length, 2);
+    assert.equal(observedSystemMessages[0]!.length, 1);
+    const turn1Sections = observedSystemMessages[0]![0]!.sections as Record<string, string | null> | undefined;
+    assert.match(turn1Sections?.[GEAR_PROMPT_SECTION] ?? "", /^<pi_gear_context>\nPlan:/);
+    // Unchanged turn 2 must NOT append any additional system prompt patch message
+    assert.equal(observedSystemMessages[1]!.length, 1);
+    assert.deepEqual(observedSystemMessages[1], observedSystemMessages[0]);
+
+    // Disable task_state and verify Pi emits a section-only removal patch for pi_gear_context
+    session.setActiveToolsByName(session.getActiveToolNames().filter((n) => n !== "task_state"));
+    await session.prompt("turn 3");
+    assert.equal(observedSystemMessages.length, 3);
+    assert.equal(observedSystemMessages[2]!.length, 2);
+    const patchSections = observedSystemMessages[2]![1]!.sections as Record<string, string | null> | undefined;
+    assert.deepEqual(patchSections, { [GEAR_PROMPT_SECTION]: null });
+    assert.doesNotMatch(session.systemPrompt, /<pi_gear_context>/);
+
+    session.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

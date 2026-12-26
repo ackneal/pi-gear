@@ -37,10 +37,8 @@ export function buildGearPromptSection(
 }
 
 export function applyGearPromptSection(
-  options: Pick<NormalizedBuildSystemPromptOptions, "selectedTools" | "sections" | "forceSystemPrompt">,
+  options: Pick<NormalizedBuildSystemPromptOptions, "selectedTools" | "sections">,
 ): void {
-  if (options.forceSystemPrompt !== undefined) return;
-
   const content = buildGearPromptSection(options.selectedTools);
   if (content === undefined) {
     delete options.sections[GEAR_PROMPT_SECTION];
