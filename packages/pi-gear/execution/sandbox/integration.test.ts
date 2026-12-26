@@ -283,8 +283,9 @@ test("sandbox network enforces strict allowlist callback and explicit deny rules
       strictSeen.push(req.host);
       return false;
     }, true);
-    const strictResult = await runSandboxed("curl -sS --max-time 5 http://unlisted.invalid", workspace, strictSandbox);
+    const strictResult = await runSandboxed("curl -fsS --max-time 5 http://unlisted.invalid", workspace, strictSandbox);
     assert.notEqual(strictResult.exitCode, 0, strictResult.output);
+    assert.match(strictResult.output, /403|Connection blocked by network allowlist/i);
     assert.ok(strictSeen.includes("unlisted.invalid"), `expected strict callback to see unlisted.invalid, got: ${strictSeen.join(", ")}`);
 
     // 2. Observe mode still statically blocks explicit deny rules before reaching the callback.
@@ -302,8 +303,9 @@ test("sandbox network enforces strict allowlist callback and explicit deny rules
       observeSeen.push(req.host);
       return true;
     }, true);
-    const deniedResult = await runSandboxed("curl -sS --max-time 5 http://denied.invalid", workspace, observeSandbox);
+    const deniedResult = await runSandboxed("curl -fsS --max-time 5 http://denied.invalid", workspace, observeSandbox);
     assert.notEqual(deniedResult.exitCode, 0, deniedResult.output);
+    assert.match(deniedResult.output, /403|Connection blocked by network allowlist/i);
     assert.ok(!observeSeen.includes("denied.invalid"), `expected explicit deny to block before callback, got: ${observeSeen.join(", ")}`);
   } finally {
     if (SandboxManager.isSandboxingEnabled()) await SandboxManager.reset();
