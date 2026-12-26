@@ -1,12 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { composePrompt, setupPromptComposer } from "./index.ts";
+import type {
+  BeforeAgentStartEvent,
+  BeforeAgentStartEventResult,
+  ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
+import {
+  applyGearPromptSection,
+  buildGearPromptSection,
+  GEAR_PROMPT_SECTION,
+  setupPromptComposer,
+} from "./index.ts";
 
-const base = "Pi base\n<user_append>keep</user_append>\n<other_extension>keep</other_extension>";
+const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
+const {
+  buildSystemPrompt,
+  buildSystemPromptSections,
+  buildSystemPromptState,
+  diffSystemPromptSections,
+  normalizeBuildSystemPromptOptions,
+} = await import(new URL("./core/system-prompt.js", sdk).href);
 
-test("composes only selected pi-gear capability sections", () => {
-  const cases: Array<{ name: string; tools: string[] | undefined; plan: boolean; team: boolean }> = [
+test("buildGearPromptSection composes only selected pi-gear capability sections in Plan-before-Team order", () => {
+  const cases: Array<{
+    name: string;
+    tools: string[] | undefined;
+    plan: boolean;
+    team: boolean;
+  }> = [
     { name: "undefined", tools: undefined, plan: false, team: false },
     { name: "none", tools: [], plan: false, team: false },
     { name: "task_state", tools: ["task_state"], plan: true, team: false },
@@ -15,29 +36,27 @@ test("composes only selected pi-gear capability sections", () => {
     { name: "both team and plan", tools: ["team", "task_state"], plan: true, team: true },
     { name: "unrelated tool", tools: ["bash"], plan: false, team: false },
   ];
+
   for (const current of cases) {
-    const prompt = composePrompt(base, current.tools);
-    assert.equal(prompt.includes("Plan:\n"), current.plan, current.name);
-    assert.equal(prompt.includes("Team:\n"), current.team, current.name);
-    assert.doesNotMatch(prompt, /<task_state_snapshot>/, current.name);
-    assert.doesNotMatch(prompt, /Working memory:/, current.name);
-    assert.match(prompt, /<user_append>keep<\/user_append>/, current.name);
-    assert.match(prompt, /<other_extension>keep<\/other_extension>/, current.name);
+    const section = buildGearPromptSection(current.tools);
+    if (!current.plan && !current.team) {
+      assert.equal(section, undefined, current.name);
+      continue;
+    }
+
+    assert.ok(section, current.name);
+    assert.equal(section.includes("Plan:\n"), current.plan, current.name);
+    assert.equal(section.includes("Team:\n"), current.team, current.name);
+    assert.doesNotMatch(section, /<task_state_snapshot>/, current.name);
+    assert.doesNotMatch(section, /Working memory:/, current.name);
+    if (current.plan && current.team) {
+      assert.ok(section.indexOf("Plan:\n") < section.indexOf("Team:\n"), current.name);
+    }
   }
-  assert.equal(composePrompt("Pi base  ", undefined), "Pi base  ");
 });
 
-test("keeps system prompt static without dynamic working memory to preserve prompt cache", () => {
-  const prompt = composePrompt(base, ["task_state"]);
-  assert.match(prompt, /Plan:\nUse task_state for multi-step tasks that require tracking progress\./);
-  assert.equal(composePrompt(base, ["task_state"]), prompt);
-  assert.equal(composePrompt(prompt, ["task_state"]), prompt);
-  assert.doesNotMatch(prompt, /Working memory:/);
-  assert.doesNotMatch(prompt, /<task_state_snapshot>/);
-});
-
-test("setupPromptComposer composes static prompt on before_agent_start", () => {
-  let handler: ((event: { systemPrompt: string; systemPromptOptions: { selectedTools?: string[] } }) => { systemPrompt: string }) | undefined;
+test("setupPromptComposer mutates only sections.pi_gear_context and never returns a forced systemPrompt", () => {
+  let handler: ((event: BeforeAgentStartEvent) => BeforeAgentStartEventResult | void) | undefined;
   const pi = {
     on(event: string, fn: typeof handler) {
       if (event === "before_agent_start") handler = fn;
@@ -46,47 +65,119 @@ test("setupPromptComposer composes static prompt on before_agent_start", () => {
 
   setupPromptComposer(pi);
   assert.ok(handler);
-  const prompt = handler({
-    systemPrompt: base,
-    systemPromptOptions: { selectedTools: ["task_state"] },
+
+  const options = normalizeBuildSystemPromptOptions({
+    cwd: "/workspace",
+    customPrompt: "Custom SYSTEM.md",
+    appendSystemPrompt: "User appended instruction",
+    contextFiles: [{ path: "/workspace/AGENTS.md", content: "Project rules" }],
+    selectedTools: ["task_state"],
+    sections: { other_extension: "keep me" },
   });
-  assert.match(prompt.systemPrompt, /Plan:\nUse task_state for multi-step tasks that require tracking progress\./);
-  assert.doesNotMatch(prompt.systemPrompt, /Working memory:/);
+
+  const result = handler({
+    type: "before_agent_start",
+    prompt: "hello",
+    systemPrompt: buildSystemPrompt(options),
+    systemPromptOptions: options,
+  } as BeforeAgentStartEvent);
+
+  assert.equal(result, undefined);
+  assert.equal(options.forceSystemPrompt, undefined);
+  assert.equal(options.sections.other_extension, "keep me");
+  assert.match(options.sections[GEAR_PROMPT_SECTION] ?? "", /^Plan:\nUse task_state/);
+
+  const state = buildSystemPromptState(options);
+  assert.equal(state.content, "");
+  assert.ok(state.sections);
+  assert.equal(state.sections.preamble, "Custom SYSTEM.md");
+  assert.equal(state.sections.addendum, "<addendum>\nUser appended instruction\n</addendum>");
+  assert.match(state.sections.project_context ?? "", /Project rules/);
+  assert.equal(state.sections.other_extension, "<other_extension>\nkeep me\n</other_extension>");
+  assert.match(
+    state.sections[GEAR_PROMPT_SECTION] ?? "",
+    /^<pi_gear_context>\nPlan:\nUse task_state[\s\S]*<\/pi_gear_context>$/,
+  );
 });
 
-test("orders Plan before Team and replaces only its idempotent block", () => {
-  const prompt = composePrompt(base, ["team", "task_state"]);
-  assert.ok(prompt.indexOf("Plan:\n") < prompt.indexOf("Team:\n"));
-  assert.equal((prompt.match(/<pi_gear_context>/g) ?? []).length, 1);
+test("native section diff emits no delta on stable turns and section-only patches on capability changes", () => {
+  const makeOptions = (selectedTools: string[]) => {
+    const options = normalizeBuildSystemPromptOptions({
+      cwd: "/workspace",
+      selectedTools,
+      sections: { other_extension: "stable" },
+    });
+    applyGearPromptSection(options);
+    return options;
+  };
 
-  const replaced = composePrompt(prompt, ["team"]);
-  assert.equal((replaced.match(/<pi_gear_context>/g) ?? []).length, 1);
-  assert.doesNotMatch(replaced, /Plan:\n/);
-  assert.match(replaced, /Team:\n/);
+  const turn1 = buildSystemPromptSections(makeOptions(["read"]));
+  assert.equal(turn1[GEAR_PROMPT_SECTION], undefined);
 
-  const removed = composePrompt(replaced, []);
-  assert.equal(removed, base);
+  const turn2Same = buildSystemPromptSections(makeOptions(["read"]));
+  assert.equal(diffSystemPromptSections(turn1, turn2Same), undefined);
+
+  const turn3AddPlan = buildSystemPromptSections(makeOptions(["read", "task_state"]));
+  const addPatch = diffSystemPromptSections(turn2Same, turn3AddPlan);
+  assert.ok(addPatch);
+  assert.deepEqual(Object.keys(addPatch), [GEAR_PROMPT_SECTION]);
+  assert.match(addPatch[GEAR_PROMPT_SECTION] ?? "", /Plan:\n/);
+
+  const turn4StablePlan = buildSystemPromptSections(makeOptions(["read", "task_state"]));
+  assert.equal(diffSystemPromptSections(turn3AddPlan, turn4StablePlan), undefined);
+
+  const turn5AddTeam = buildSystemPromptSections(makeOptions(["read", "task_state", "team"]));
+  const teamPatch = diffSystemPromptSections(turn4StablePlan, turn5AddTeam);
+  assert.ok(teamPatch);
+  assert.deepEqual(Object.keys(teamPatch), [GEAR_PROMPT_SECTION]);
+  assert.match(teamPatch[GEAR_PROMPT_SECTION] ?? "", /Plan:\n[\s\S]*Team:\n/);
+
+  const turn6RemoveGear = buildSystemPromptSections(makeOptions(["read"]));
+  const removePatch = diffSystemPromptSections(turn5AddTeam, turn6RemoveGear);
+  assert.deepEqual(removePatch, { [GEAR_PROMPT_SECTION]: null });
+});
+
+test("applyGearPromptSection preserves explicit external forceSystemPrompt overrides", () => {
+  const options = normalizeBuildSystemPromptOptions({
+    cwd: "/workspace",
+    forceSystemPrompt: "Explicit external override",
+    selectedTools: ["task_state", "team"],
+    sections: { other_extension: "keep" },
+  });
+
+  applyGearPromptSection(options);
+
+  assert.equal(options.forceSystemPrompt, "Explicit external override");
+  assert.equal(options.sections[GEAR_PROMPT_SECTION], undefined);
+  assert.equal(options.sections.other_extension, "keep");
+  assert.deepEqual(buildSystemPromptState(options), {
+    content: "Explicit external override",
+  });
 });
 
 test("plan guidance is concise and completion-oriented", () => {
-  const prompt = composePrompt(base, ["task_state"]);
-  assert.equal(prompt, `${base}\n\n<pi_gear_context>\nPlan:\nUse task_state for multi-step tasks that require tracking progress. Mark a step complete only after its doneWhen condition is met. Update the plan only when the remaining steps are no longer valid.\n</pi_gear_context>`);
+  const section = buildGearPromptSection(["task_state"]);
+  assert.equal(
+    section,
+    "Plan:\nUse task_state for multi-step tasks that require tracking progress. Mark a step complete only after its doneWhen condition is met. Update the plan only when the remaining steps are no longer valid.",
+  );
 });
 
 test("team guidance defines coordinator role, teammate permissions, user skills, and workflows", () => {
-  const prompt = composePrompt(base, ["team", "team_board_post"]);
-  assert.match(prompt, /You are coordinator on the session's shared team board/);
-  assert.match(prompt, /researcher \(read-only workspace, GitHub, and web search\)/);
-  assert.match(prompt, /worker \(read-write implementation and shell commands\)/);
-  assert.match(prompt, /reviewer \(read-only code inspection and verification\)/);
-  assert.match(prompt, /All teammates inherit user skills/);
-  assert.match(prompt, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?/);
-  assert.match(prompt, /one worker per post with non-overlapping targetFiles/);
-  assert.match(prompt, /does not restrict file access/);
-  assert.match(prompt, /start_workflow/);
-  assert.match(prompt, /implement-review, fix-verify, research-synthesis/);
-  assert.match(prompt, /end your turn/);
-  assert.match(prompt, /assigning coordinator/);
-  assert.match(prompt, /notifies you if a teammate turn fails or ends without a handoff/);
-  assert.match(prompt, /team_board_read with detailRef/);
+  const section = buildGearPromptSection(["team", "team_board_post"]);
+  assert.ok(section);
+  assert.match(section, /You are coordinator on the session's shared team board/);
+  assert.match(section, /researcher \(read-only workspace, GitHub, and web search\)/);
+  assert.match(section, /worker \(read-write implementation and shell commands\)/);
+  assert.match(section, /reviewer \(read-only code inspection and verification\)/);
+  assert.match(section, /All teammates inherit user skills/);
+  assert.match(section, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?/);
+  assert.match(section, /one worker per post with non-overlapping targetFiles/);
+  assert.match(section, /does not restrict file access/);
+  assert.match(section, /start_workflow/);
+  assert.match(section, /implement-review, fix-verify, research-synthesis/);
+  assert.match(section, /end your turn/);
+  assert.match(section, /assigning coordinator/);
+  assert.match(section, /notifies you if a teammate turn fails or ends without a handoff/);
+  assert.match(section, /team_board_read with detailRef/);
 });

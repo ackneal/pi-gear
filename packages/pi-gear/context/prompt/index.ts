@@ -1,4 +1,9 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  NormalizedBuildSystemPromptOptions,
+} from "@earendil-works/pi-coding-agent";
+
+export const GEAR_PROMPT_SECTION = "pi_gear_context";
 
 const PLAN_POLICY =
   "Use task_state for multi-step tasks that require tracking progress. " +
@@ -17,32 +22,36 @@ const TEAM_POLICY =
   "After assigning work, continue independent work or end your turn. Teammates wake you by assigning coordinator; passive posts do not wake anyone. Gear also notifies you if a teammate turn fails or ends without a handoff. Notifications wait while you are busy. Use team_board_read with detailRef for full details. " +
   "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, or resetting between unrelated tasks.";
 
-export function setupPromptComposer(pi: ExtensionAPI): void {
-  pi.on("before_agent_start", (event) => ({
-    systemPrompt: composePrompt(
-      event.systemPrompt,
-      event.systemPromptOptions.selectedTools,
-    ),
-  }));
-}
-
-export function composePrompt(
-  systemPrompt: string,
-  selectedTools: string[] | undefined,
-): string {
-  const ownedBlock = /\n*<pi_gear_context>[\s\S]*?<\/pi_gear_context>\n*/;
-  const base = ownedBlock.test(systemPrompt)
-    ? systemPrompt.replace(new RegExp(ownedBlock.source, "g"), "\n").trimEnd()
-    : systemPrompt;
-
-  if (selectedTools === undefined) return base;
+export function buildGearPromptSection(
+  selectedTools: readonly string[] | undefined,
+): string | undefined {
+  if (selectedTools === undefined) return undefined;
   const plan = selectedTools.includes("task_state");
   const team = selectedTools.includes("team");
-  if (!plan && !team) return base;
+  if (!plan && !team) return undefined;
 
   const sections: string[] = [];
   if (plan) sections.push(`Plan:\n${PLAN_POLICY}`);
   if (team) sections.push(`Team:\n${TEAM_POLICY}`);
+  return sections.join("\n\n");
+}
 
-  return `${base}\n\n<pi_gear_context>\n${sections.join("\n\n")}\n</pi_gear_context>`;
+export function applyGearPromptSection(
+  options: Pick<NormalizedBuildSystemPromptOptions, "selectedTools" | "sections" | "forceSystemPrompt">,
+): void {
+  if (options.forceSystemPrompt !== undefined) return;
+
+  const content = buildGearPromptSection(options.selectedTools);
+  if (content === undefined) {
+    delete options.sections[GEAR_PROMPT_SECTION];
+    return;
+  }
+
+  options.sections[GEAR_PROMPT_SECTION] = content;
+}
+
+export function setupPromptComposer(pi: ExtensionAPI): void {
+  pi.on("before_agent_start", (event) => {
+    applyGearPromptSection(event.systemPromptOptions);
+  });
 }
