@@ -3,7 +3,8 @@
   "version": 1,
   "sandbox": {
     "network": {
-      "strictAllowlist": false,
+      "mode": "strict",
+      "strictAllowlist": true,
       "rules": [
         {
           "host": "github.com",

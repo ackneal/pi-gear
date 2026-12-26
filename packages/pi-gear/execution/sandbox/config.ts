@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import { matchesFilesystemSelector, selectorPath } from "../policy/filesystem.ts";
@@ -81,6 +82,105 @@ export interface RuntimeWritePaths {
   readonly readOnly?: boolean | undefined;
 }
 
+const SYSTEM_TOOLCHAIN_READ_DEFAULTS: readonly string[] = [
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/System",
+  "/Library",
+  "/dev",
+  // macOS /var is a symlink to private/var; xcode-select/git needs metadata access on /var to resolve /var/select/developer_dir.
+  "/var",
+  "/private/var/db",
+  "/private/var/select",
+  "/var/select",
+  "/private/etc",
+  "/etc",
+  "/opt/homebrew",
+  "/usr/local",
+];
+
+const isSafeToolchainRoot = (candidate: string, home: string): boolean =>
+  candidate !== "/" && candidate !== home && !home.startsWith(`${candidate}/`);
+
+const addSymlinkChain = (startPath: string, addIfSafe: (raw: string) => void): void => {
+  let current = startPath;
+  for (let hop = 0; hop < 8; hop += 1) {
+    try {
+      if (!lstatSync(current).isSymbolicLink()) break;
+      addIfSafe(current);
+      const linkTarget = readlinkSync(current);
+      current = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(current), linkTarget);
+    } catch {
+      break;
+    }
+  }
+};
+
+const runtimeToolchainReadPaths = (): string[] => {
+  const paths = new Set<string>();
+  const home = normalizeTempAlias(resolve(homedir()));
+  const addIfSafe = (raw: string): void => {
+    const normalized = normalizeTempAlias(resolve(raw));
+    if (isSafeToolchainRoot(normalized, home)) {
+      paths.add(normalized);
+    }
+  };
+
+  try {
+    addIfSafe(dirname(dirname(realpathSync(process.execPath))));
+  } catch {
+    // Ignore unresolvable process.execPath.
+  }
+
+  const developerDir = "/var/select/developer_dir";
+  try {
+    addSymlinkChain(developerDir, addIfSafe);
+    const resolvedDevDir = normalizeTempAlias(realpathSync(developerDir));
+    const appRoot = resolvedDevDir.endsWith("/Contents/Developer")
+      ? resolvedDevDir.slice(0, -"/Contents/Developer".length)
+      : resolvedDevDir;
+    addIfSafe(appRoot);
+  } catch {
+    // Ignore when Xcode / Command Line Tools developer_dir is absent.
+  }
+
+  const pathEntries = (process.env.PATH ?? "").split(delimiter).filter((entry) => entry.length > 0 && isAbsolute(entry));
+  for (const bin of ["node", "bun"] as const) {
+    for (const dir of pathEntries) {
+      const candidateBin = join(dir, bin);
+      if (!existsSync(candidateBin)) continue;
+
+      addIfSafe(dir);
+      addSymlinkChain(candidateBin, addIfSafe);
+      addSymlinkChain(dir, addIfSafe);
+      addSymlinkChain(dirname(dir), addIfSafe);
+      try {
+        const realBin = realpathSync(candidateBin);
+        addIfSafe(bin === "node" ? dirname(dirname(realBin)) : dirname(realBin));
+      } catch {
+        // Ignore broken PATH symlinks.
+      }
+      break;
+    }
+  }
+
+  // Exact non-secret Git/SSH metadata files needed for git status/commit/push under denyRead: ["/"].
+  for (const rel of [".gitconfig", ".ssh/known_hosts", ".ssh/config"] as const) {
+    const candidate = join(home, rel);
+    try {
+      if (existsSync(candidate)) {
+        addIfSafe(candidate);
+        addIfSafe(realpathSync(candidate));
+      }
+    } catch {
+      // Ignore unreadable metadata files.
+    }
+  }
+
+  return [...paths];
+};
+
 const rootBasePath = (selector: string): string =>
   selector.endsWith("/**") ? selector.slice(0, -3) : selector;
 
@@ -157,17 +257,29 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
   const grantedRoots = [...new Set([workspace, ...grantedReadRules])];
   const protectedPatterns = protectedRootPatterns(policy.filesystem.rules, grantedRoots);
 
+  const wildcardDenyRead = policy.filesystem.rules
+    .filter((rule) => rule.access === "deny" && rule.path.startsWith("**/"))
+    .map((rule) => rule.path);
   const wildcardDenyWrite = policy.filesystem.rules
     .filter((rule) => (rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval")) && rule.path.startsWith("**/"))
     .map((rule) => rule.path);
+  const denyReadMatchers = [...explicitDenyRead, ...wildcardDenyRead];
   const denyWriteMatchers = [...explicitDenyWrite, ...wildcardDenyWrite];
 
+  const toolchainReads = runtimeToolchainReadPaths();
+  const allowRead = [...new Set([
+    ...SYSTEM_TOOLCHAIN_READ_DEFAULTS,
+    ...toolchainReads,
+    workspace,
+    ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
+    ...grantedReadRules,
+  ])].filter((entry) => !isCoveredByExplicitDeny(entry, denyReadMatchers));
   const allowWrite = [...new Set([
     ...(runtime.readOnly ? [] : [workspace]),
     ...(runtime.tempDir !== undefined ? [validateRuntimePath(runtime.tempDir, "TMPDIR")] : []),
     ...grantedWriteRules,
   ])].filter((entry) => !isCoveredByExplicitDeny(entry, denyWriteMatchers));
-  const denyRead = [...new Set([...explicitDenyRead, ...protectedPatterns])];
+  const denyRead = [...new Set(["/", ...explicitDenyRead, ...protectedPatterns])];
   const denyWrite = [...new Set([
     ...(runtime.readOnly ? [workspace] : []),
     ...explicitDenyWrite,
@@ -188,7 +300,7 @@ export const createSandboxConfig = (workspaceRoot: string, policy: AccessPolicy,
   ])];
   return {
     filesystem: {
-      allowRead: [],
+      allowRead,
       allowWrite,
       denyRead,
       denyWrite,
@@ -273,6 +385,15 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
   const followedDenyWrite = followedRules
     .filter(([rule]) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
     .map(([, path]) => path);
+  const explicitPolicyDenyRead = [
+    ...policy.filesystem.rules
+      .filter((rule) => rule.access === "deny")
+      .map((rule) => normalizedSelectorPath(rule.path, normalizeTempAlias(workspaceRoot))),
+    ...policy.filesystem.rules
+      .filter((rule) => rule.access === "deny" && rule.path.startsWith("**/"))
+      .map((rule) => rule.path),
+    ...followedDenyRead,
+  ];
   const explicitPolicyDenyWrite = [
     ...policy.filesystem.rules
       .filter((rule) => rule.access === "deny" || (rule.access === "read-only" && rule.source !== "approval"))
@@ -287,7 +408,10 @@ export const createEffectiveSandboxConfig = async (workspaceRoot: string, policy
     ...config,
     filesystem: {
       ...config.filesystem,
-      allowRead: [],
+      allowRead: [...new Set([
+        ...(config.filesystem.allowRead ?? []),
+        ...followedAllowRead,
+      ])].filter((entry) => !isCoveredByExplicitDeny(entry, explicitPolicyDenyRead)),
       allowWrite: [...new Set([
         ...(config.filesystem.allowWrite ?? []),
         ...followedAllowWrite,

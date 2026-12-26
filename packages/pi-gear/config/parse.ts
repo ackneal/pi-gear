@@ -119,8 +119,8 @@ const sandboxConfig = (value: unknown): ExtensionConfig["sandbox"] => {
       })();
 
   const rules = network.rules === undefined ? Object.freeze([]) : networkRules(network.rules);
-  const strictAllowlist = network.strictAllowlist ?? (network.mode === "strict");
-  const mode: NetworkMode = network.mode ?? (strictAllowlist ? "strict" : "observe");
+  const mode: NetworkMode = network.mode ?? (network.strictAllowlist === false ? "observe" : "strict");
+  const strictAllowlist = network.strictAllowlist ?? (mode === "strict");
   return Object.freeze({
     enabled: sandbox.enabled ?? true,
     network: Object.freeze({

@@ -61,13 +61,13 @@
           "properties": {
             "mode": {
               "enum": ["observe", "strict"],
-              "default": "observe",
-              "description": "Network enforcement mode for sandboxed Bash: 'observe' allows non-denied hosts with observation; 'strict' denies unlisted hosts."
+              "default": "strict",
+              "description": "Network enforcement mode for sandboxed Bash: 'strict' (default) denies unlisted hosts; 'observe' allows non-denied hosts with observation."
             },
             "strictAllowlist": {
               "type": "boolean",
-              "default": false,
-              "description": "When true, denies hosts not matched by an allow rule (equivalent to mode: 'strict')."
+              "default": true,
+              "description": "When true (default), denies hosts not matched by an allow rule (equivalent to mode: 'strict')."
             },
             "rules": {
               "type": "array",
