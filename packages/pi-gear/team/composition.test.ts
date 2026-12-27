@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { TeamRun } from "pi-rostrix";
 import { parseExtensionConfig } from "../config/parse.ts";
@@ -200,7 +201,7 @@ test("FileModelSettingsStore migrates v1 legacy keys to v2 canonical agent IDs",
       model: "claude-sonnet-4",
       thinkingLevel: "high",
     });
-    assert.deepEqual(store.get("reviewer"), store.get("gear:reviewer"));
+    assert.equal(store.get("reviewer"), undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -385,22 +386,30 @@ test("SessionSwarm transitions tracked work pending->active, preserves completed
   }
 });
 
-test("SessionSwarm validates non-default teams at startup and preserves pendingResetTeam across concurrent resets", async () => {
+test("SessionSwarm defers validation of inactive teams until reset and preserves pendingResetTeam across concurrent resets", async () => {
   const invalidTeams = buildTeamDefinitions({
     broken: { members: { sec: { agent: "custom:missing", role: "reviewer" } } },
   });
-  assert.throws(
-    () => new SessionSwarm({
-      teams: invalidTeams,
-      validateTeam: (team) => {
-        if (team.id === "broken") throw new Error("Unknown agent: custom:missing");
-      },
-      async openMember() {
-        return { async prompt() {}, async abort() {}, async close() {} };
-      },
-    }),
-    /Unknown agent: custom:missing/,
-  );
+  const swarmWithBrokenInactive = new SessionSwarm({
+    teams: invalidTeams,
+    validateTeam: (team) => {
+      if (team.id === "broken") throw new Error("Unknown agent: custom:missing");
+    },
+    async openMember() {
+      return { async prompt() {}, async abort() {}, async close() {} };
+    },
+  });
+  try {
+    const activeRunId = swarmWithBrokenInactive.currentRun().id;
+    await assert.rejects(
+      () => swarmWithBrokenInactive.reset("Switch to broken", "broken"),
+      /Unknown agent: custom:missing/,
+    );
+    assert.equal(swarmWithBrokenInactive.currentRun().id, activeRunId);
+    assert.equal(swarmWithBrokenInactive.currentTeam().id, "default");
+  } finally {
+    await swarmWithBrokenInactive.dispose();
+  }
 
   let releaseClose!: () => void;
   const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
@@ -501,6 +510,28 @@ test("prototype keys, whitespace agent/role, and invalid teams.default are rejec
   assert.throws(
     () => parseExtensionConfig({ ...base, teams: { bad: { members: { a: { agent: "gear:worker", role: "   " } } } } }),
     /must not be blank/,
+  );
+  assert.throws(
+    () => parseExtensionConfig({ ...base, teams: { bad: { members: { a: { agent: "gear:worker", role: " coordinator " } } } } }),
+    /reserved role "coordinator"/,
+  );
+  assert.throws(
+    () => parseExtensionConfig({ ...base, teams: { bad: { members: { a: { agent: "gear:worker", role: "Senior Reviewer" } } } } }),
+    /invalid role/,
+  );
+  assert.throws(
+    () => validateTeamDefinition(
+      buildTeamDefinitions({ bad: { members: { a: { agent: "gear:worker", role: " coordinator " } } } }).bad!,
+      () => { throw new Error("should not resolve"); },
+    ),
+    /reserved role "coordinator"/,
+  );
+  assert.throws(
+    () => validateTeamDefinition(
+      buildTeamDefinitions({ bad: { members: { a: { agent: "gear:worker", role: "Bad Role" } } } }).bad!,
+      () => { throw new Error("should not resolve"); },
+    ),
+    /invalid role/,
   );
 
   const overriddenDefault = buildTeamDefinitions({
@@ -632,5 +663,200 @@ test("SessionSwarm rejects prototype team IDs, preserves report: blocked on turn
     assert.equal(statusesSeen.at(-1), "active");
   } finally {
     await swarm.dispose();
+  }
+});
+
+test("SessionSwarm preserves passive report: blocked while owner turn is queued and attaches workItemId to helper failure notifications", async () => {
+  let releaseFirst!: () => void;
+  const firstBusy = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  let onSecondTurn!: () => void;
+  const secondTurnDone = new Promise<void>((resolve) => { onSecondTurn = resolve; });
+  let workerTurns = 0;
+  const notifications: Array<{ details?: { deliveries?: Array<{ author: string; summary: string; workItemId?: string }> } }> = [];
+  const fakePi = {
+    on() { return () => {}; },
+    sendMessage(message: unknown) {
+      notifications.push(message as { details?: { deliveries?: Array<{ author: string; summary: string; workItemId?: string }> } });
+    },
+  } as unknown as ExtensionAPI;
+
+  const swarm = new SessionSwarm({
+    pi: fakePi,
+    async openMember(member) {
+      return {
+        async prompt() {
+          if (member === "worker-1") {
+            workerTurns += 1;
+            if (workerTurns === 1) await firstBusy;
+            else onSecondTurn();
+            return;
+          }
+          if (member === "reviewer-1") {
+            throw new Error("Helper failure");
+          }
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  try {
+    // Keep worker-1 busy on turn 1.
+    swarm.currentRun().post("coordinator", { summary: "Busy turn 1", assign: ["worker-1"] });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Queue tracked work W1 while worker-1 is busy.
+    const tracked = swarm.currentRun().post("coordinator", {
+      summary: "Queued tracked work",
+      assign: ["worker-1"],
+      track: true,
+    });
+    const w1 = tracked.workItemId!;
+
+    // Coordinator marks W1 blocked passively (no assign), and helper adds an unrelated passive note.
+    swarm.currentRun().post("coordinator", {
+      workItemId: w1,
+      report: "blocked",
+      summary: "Blocked on credential",
+      detail: "Missing API key",
+    });
+    swarm.currentRun().addMember("reviewer-1");
+    swarm.currentRun().post("reviewer-1", {
+      workItemId: w1,
+      summary: "Helper note",
+    });
+    assert.equal(swarm.currentRun().getWork(w1)?.status, "blocked");
+
+    // Releasing turn 1 starts queued delivery for W1; passive blocked report must NOT be overwritten to active.
+    releaseFirst();
+    await secondTurnDone;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(swarm.currentRun().getWork(w1)?.status, "blocked");
+
+    // Helper turn failure carries workItemId in coordinator notification.
+    swarm.currentRun().post("coordinator", {
+      workItemId: w1,
+      summary: "Helper assist",
+      assign: ["reviewer-1"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const helperNotice = notifications
+      .flatMap((msg) => msg.details?.deliveries ?? [])
+      .find((item) => item.author === "reviewer-1" && item.summary === "reviewer-1 turn failed");
+    assert.ok(helperNotice);
+    assert.equal(helperNotice.workItemId, w1);
+  } finally {
+    await swarm.dispose();
+  }
+});
+
+test("setupExtension discovers project agents before configuring teams, defers inactive team validation, and reports all agents in doctor", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-e2e-teams-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevChild = process.env.PI_GEAR_CHILD;
+  const prevCwd = process.cwd();
+  const runtimeSymbol = Symbol.for("pi.rostrix.runtime");
+  const currentRuntime = () => (globalThis as typeof globalThis & { [runtimeSymbol]?: { dispose?: () => Promise<void> } })[runtimeSymbol];
+
+  try {
+    const agentDir = join(root, "agent");
+    const projectDir = join(root, "project");
+    await mkdir(join(agentDir, "gear"), { recursive: true });
+    await mkdir(join(projectDir, ".pi", "rostrix"), { recursive: true });
+
+    await writeFile(join(projectDir, ".pi", "rostrix", "sec-reviewer.json"), JSON.stringify({
+      id: "custom:sec-reviewer",
+      label: "Security Reviewer",
+      description: "Project-scoped security reviewer",
+      model: { preferred: "anthropic/claude-opus-4" },
+      tools: { allow: ["read", "grep", "find"] },
+    }), "utf8");
+    await writeFile(join(projectDir, ".pi", "rostrix", "extra-helper.json"), JSON.stringify({
+      id: "custom:extra-helper",
+      label: "Extra Helper",
+      description: "Discovered agent outside teams config",
+      tools: { allow: ["read"] },
+    }), "utf8");
+    await writeFile(join(agentDir, "gear", "config.json"), JSON.stringify({
+      version: 1,
+      filesystem: { rules: [] },
+      sandbox: { enabled: false },
+      teams: {
+        audit: {
+          members: {
+            sec: { agent: "custom:sec-reviewer", role: "reviewer" },
+          },
+        },
+        "other-project": {
+          members: {
+            ghost: { agent: "custom:other-project-only", role: "worker" },
+          },
+        },
+      },
+    }), "utf8");
+
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    delete process.env.PI_GEAR_CHILD;
+    process.chdir(projectDir);
+    await currentRuntime()?.dispose?.();
+
+    const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+    const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const { loadExtensions } = await import(loaderUrl.href);
+    const loaded = await loadExtensions([entry], projectDir);
+
+    assert.deepEqual(loaded.errors, []);
+    const ext = loaded.extensions[0]!;
+    assert.equal(ext.commands.has("gear:agent-model"), true);
+    assert.equal(ext.commands.has("gear:subagent-model"), false);
+
+    const teamTool = ext.tools.get("team")!.definition;
+    const before = await teamTool.execute("c1", { action: "status" }, new AbortController().signal, () => {}, {} as any);
+    const beforeSnapshot = JSON.parse((before.content[0] as { text: string }).text);
+    assert.equal(beforeSnapshot.teamId, "default");
+
+    // Inactive team referencing a missing agent fails cleanly on reset without losing active run.
+    await assert.rejects(
+      () => teamTool.execute("c2", { action: "reset", team: "other-project" }, new AbortController().signal, () => {}, {} as any),
+      /custom:other-project-only/,
+    );
+
+    // Valid discovered project agent team activates via reset.
+    const switched = await teamTool.execute("c3", { action: "reset", team: "audit", goal: "Security pass" }, new AbortController().signal, () => {}, {} as any);
+    const auditSnapshot = JSON.parse((switched.content[0] as { text: string }).text);
+    assert.equal(auditSnapshot.teamId, "audit");
+    assert.deepEqual(auditSnapshot.roster, [{ alias: "sec", role: "reviewer", agentId: "custom:sec-reviewer" }]);
+
+    // Run /gear:doctor via registered command and verify active/inactive/unassigned/missing statuses.
+    const sentMessages: Array<{ customType?: string; content?: string }> = [];
+    loaded.runtime.sendMessage = (message: { customType?: string; content?: string }) => {
+      sentMessages.push(message);
+    };
+    loaded.runtime.getActiveTools = () => ["team"];
+    const doctorCmd = ext.commands.get("gear:doctor")!;
+    await doctorCmd.handler("", {
+      cwd: projectDir,
+      model: { provider: "openai", id: "gpt-5" },
+      thinkingLevel: "low",
+      modelRegistry: { getAvailable: () => [{ provider: "anthropic", id: "claude-opus-4" }, { provider: "openai", id: "gpt-5" }] },
+    } as any);
+    const doctorText = sentMessages.find((m) => m.customType === "gear:doctor")?.content ?? "";
+    assert.match(doctorText, /- custom:sec-reviewer: enabled · definition override · \(anthropic\) claude-opus-4 • low/);
+    assert.match(doctorText, /- gear:worker: inactive · main inherit/);
+    assert.match(doctorText, /- custom:extra-helper: disabled · main inherit/);
+    assert.match(doctorText, /- custom:other-project-only: inactive · main inherit · \(openai\) gpt-5 • low · missing agent/);
+
+    for (const handler of ext.handlers.get("session_shutdown") ?? []) {
+      await handler({ type: "session_shutdown", reason: "quit" });
+    }
+  } finally {
+    process.chdir(prevCwd);
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevChild === undefined) delete process.env.PI_GEAR_CHILD;
+    else process.env.PI_GEAR_CHILD = prevChild;
+    await currentRuntime()?.dispose?.();
+    await rm(root, { recursive: true, force: true });
   }
 });

@@ -22,6 +22,8 @@ export interface SubagentSummary {
   source: "main" | "runtime" | "definition";
   modelSelection: ModelSelection;
   available: boolean;
+  teamStatus?: "active" | "inactive" | "unassigned";
+  agentExists?: boolean;
 }
 
 export interface ModelSettingsStore {
@@ -33,6 +35,11 @@ export interface ModelSettingsStore {
 
 export interface SubagentSettingsOptions {
   readonly getAgentIds?: () => readonly string[];
+  readonly getAllAgentIds?: () => readonly string[];
+  readonly describeAgent?: (agentId: string) => {
+    readonly teamStatus: "active" | "inactive" | "unassigned";
+    readonly exists: boolean;
+  };
   readonly getPreferredModel?: (agentId: string) => string | undefined;
 }
 
@@ -65,8 +72,8 @@ function mainModelSelection(ctx: ExtensionContext): ModelSelection {
   };
 }
 
-function isModelAvailable(selection: ModelSelection, availableModels: readonly { provider: string; id: string }[], ctx: ExtensionContext): boolean {
-  if (!selection.model) return ctx.model !== undefined;
+function isModelAvailable(selection: ModelSelection, availableModels: readonly { provider: string; id: string }[]): boolean {
+  if (!selection.model) return false;
   const slash = selection.model.indexOf("/");
   if (slash <= 0 || slash === selection.model.length - 1) {
     return false;
@@ -119,11 +126,12 @@ async function selectSubagent(
 ): Promise<SubagentId | undefined> {
   const requested = args.trim();
   if (requested) {
-    const canonical = canonicalSubagentId(requested);
-    if (candidates.includes(canonical)) return canonical;
+    if (candidates.includes(requested)) return requested;
+    const legacy = canonicalSubagentId(requested);
+    if (legacy !== requested && candidates.includes(legacy)) return legacy;
   }
 
-  const selected = await selectOption(ctx, "Configure subagent", candidates);
+  const selected = await selectOption(ctx, "Configure agent model", candidates);
   return selected && candidates.includes(selected) ? selected : undefined;
 }
 
@@ -137,15 +145,22 @@ export function setupSubagentSettings(
   const listCandidates = (): readonly string[] => {
     const ids = new Set<string>(DEFAULT_AGENT_IDS);
     for (const id of options.getAgentIds?.() ?? []) {
-      ids.add(canonicalSubagentId(id));
+      ids.add(id);
+    }
+    return [...ids];
+  };
+
+  const listSummaryAgentIds = (): readonly string[] => {
+    const ids = new Set<string>(listCandidates());
+    for (const id of options.getAllAgentIds?.() ?? []) {
+      ids.add(id);
     }
     return [...ids];
   };
 
   const resolveWithSource = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelResolutionResult => {
-    const canonicalId = canonicalSubagentId(id);
-    const effectivePreferred = preferredModel ?? options.getPreferredModel?.(canonicalId);
-    return resolveModelSelection(settingsStore.get(canonicalId), effectivePreferred, ctx);
+    const effectivePreferred = preferredModel ?? options.getPreferredModel?.(id);
+    return resolveModelSelection(settingsStore.get(id), effectivePreferred, ctx);
   };
 
   const resolve = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection =>
@@ -157,10 +172,11 @@ export function setupSubagentSettings(
     summaries(ctx) {
       const availableModels = ctx.modelRegistry.getAvailable();
 
-      return listCandidates().map((id) => {
+      return listSummaryAgentIds().map((id) => {
         const setting = settingsStore.get(id);
         const preferred = options.getPreferredModel?.(id);
         const resolved = resolveModelSelection(setting, preferred, ctx);
+        const info = options.describeAgent?.(id);
 
         return {
           id,
@@ -169,7 +185,8 @@ export function setupSubagentSettings(
           modelSelection: resolved.selection,
           available: resolved.source === "main" || (resolved.source === "runtime" && resolved.mode === "inherit")
             ? ctx.model !== undefined
-            : isModelAvailable(resolved.selection, availableModels, ctx),
+            : isModelAvailable(resolved.selection, availableModels),
+          ...(info ? { teamStatus: info.teamStatus, agentExists: info.exists } : {}),
         };
       });
     },

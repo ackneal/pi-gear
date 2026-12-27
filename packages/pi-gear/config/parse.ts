@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { validFilesystemSelector } from "./selectors.ts";
+import { HOST_MEMBER_ID, MEMBER_ID_PATTERN } from "../team/composition.ts";
 import type {
   AccessPolicy,
   ExtensionConfig,
@@ -395,14 +396,12 @@ const externalAccessMode = (value: unknown, name: string): ExternalAccessMode | 
   return value;
 };
 
-const TEAM_ALIAS_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
 const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
   const teams = object(value, "teams");
   const result: Record<string, TeamConfig> = {};
   for (const [teamId, rawTeam] of Object.entries(teams)) {
     const teamName = `teams.${teamId}`;
-    if (!TEAM_ALIAS_PATTERN.test(teamId)) {
+    if (!MEMBER_ID_PATTERN.test(teamId)) {
       throw new Error(`${teamName} has invalid team ID "${teamId}"`);
     }
     const teamObj = object(rawTeam, teamName);
@@ -415,10 +414,10 @@ const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
     const members: Record<string, TeamMemberConfig> = {};
     for (const [alias, rawMember] of memberEntries) {
       const memberName = `${teamName}.members.${alias}`;
-      if (alias === "coordinator") {
-        throw new Error(`${memberName} cannot use reserved alias "coordinator"`);
+      if (alias === HOST_MEMBER_ID) {
+        throw new Error(`${memberName} cannot use reserved alias "${HOST_MEMBER_ID}"`);
       }
-      if (!TEAM_ALIAS_PATTERN.test(alias)) {
+      if (!MEMBER_ID_PATTERN.test(alias)) {
         throw new Error(`${memberName} has invalid member alias "${alias}"`);
       }
       const memberObj = object(rawMember, memberName);
@@ -431,8 +430,11 @@ const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
       if (role !== undefined && !role.trim()) {
         throw new Error(`${memberName}.role must not be blank`);
       }
-      if (role === "coordinator") {
-        throw new Error(`${memberName}.role cannot use reserved role "coordinator"`);
+      if (role !== undefined && role.trim() === HOST_MEMBER_ID) {
+        throw new Error(`${memberName}.role cannot use reserved role "${HOST_MEMBER_ID}"`);
+      }
+      if (role !== undefined && !MEMBER_ID_PATTERN.test(role)) {
+        throw new Error(`${memberName}.role has invalid role "${role}"`);
       }
       members[alias] = Object.freeze({
         agent,

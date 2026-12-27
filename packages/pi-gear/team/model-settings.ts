@@ -108,9 +108,8 @@ export class FileModelSettingsStore {
   }
 
   get(id: SubagentId): SubagentModelSetting | undefined {
-    const canonical = canonicalSubagentId(id);
-    return this.config.subagents && Object.hasOwn(this.config.subagents, canonical)
-      ? this.config.subagents[canonical]
+    return this.config.subagents && Object.hasOwn(this.config.subagents, id)
+      ? this.config.subagents[id]
       : undefined;
   }
 
@@ -118,11 +117,10 @@ export class FileModelSettingsStore {
     await this.load();
     if (this.loadError) throw new Error(`Invalid runtime config: ${this.loadError}`);
 
-    const canonicalId = canonicalSubagentId(id);
     await withFileMutationQueue(this.path, async () => {
       const subagents = { ...this.config.subagents };
-      if (setting) subagents[canonicalId] = setting;
-      else delete subagents[canonicalId];
+      if (setting) subagents[id] = setting;
+      else delete subagents[id];
       const next: SubagentModelSettings = { version: 2, ...(Object.keys(subagents).length ? { subagents } : {}) };
       const serialized = `${JSON.stringify(next, null, 2)}\n`;
 

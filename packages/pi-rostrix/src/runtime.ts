@@ -65,6 +65,7 @@ class RuntimeImpl implements Runtime {
   private _interactiveStatusKey?: string;
   private _shortcutRegistered = false;
   private _discoveryPromise?: Promise<AgentDiscoveryResult> | undefined;
+  private _inFlightDefaultDiscovery?: Promise<AgentDiscoveryResult> | undefined;
   private _discoveredAgents: DiscoveredAgent[] = [];
 
   constructor(pi: ExtensionAPI, options: RuntimeOptions = {}) {
@@ -199,9 +200,12 @@ class RuntimeImpl implements Runtime {
     return this._activator.activeAgent;
   }
 
-  async loadAgentDefinitions(options?: DiscoverAgentsOptions): Promise<AgentDiscoveryResult> {
+  loadAgentDefinitions(options?: DiscoverAgentsOptions): Promise<AgentDiscoveryResult> {
     if (this._disposePromise) {
-      throw new Error("Cannot discover agents while the Rostrix runtime is disposing or disposed");
+      return Promise.reject(new Error("Cannot discover agents while the Rostrix runtime is disposing or disposed"));
+    }
+    if (options === undefined && this._inFlightDefaultDiscovery) {
+      return this._inFlightDefaultDiscovery;
     }
 
     const discovery = discoverAllAgents(options).then((result) => {
@@ -216,6 +220,14 @@ class RuntimeImpl implements Runtime {
       return result;
     });
     this._discoveryPromise ??= discovery;
+    if (options === undefined) {
+      this._inFlightDefaultDiscovery = discovery;
+      discovery.finally(() => {
+        if (this._inFlightDefaultDiscovery === discovery) {
+          this._inFlightDefaultDiscovery = undefined;
+        }
+      }).catch(() => {});
+    }
     return discovery;
   }
 
@@ -226,6 +238,7 @@ class RuntimeImpl implements Runtime {
         this._agents.clear();
         this._discoveredAgents = [];
         this._discoveryPromise = undefined;
+        this._inFlightDefaultDiscovery = undefined;
         this._initialized = false;
         delete (globalThis as any)[RUNTIME_SYMBOL];
       });

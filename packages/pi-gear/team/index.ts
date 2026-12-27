@@ -127,8 +127,30 @@ export function setupSubagents(
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const teams = buildTeamDefinitions(config?.teams);
+  const configuredAgentIds = new Set(listConfiguredAgentIds(teams));
+  let swarmRef: SessionSwarm | undefined;
   const settings = setupSubagentSettings(pi, undefined, {
-    getAgentIds: () => listConfiguredAgentIds(teams),
+    getAgentIds: () => [...configuredAgentIds],
+    getAllAgentIds: () => runtime.getAllAgents().map((agent) => agent.id),
+    describeAgent: (agentId) => {
+      const activeTeam = swarmRef?.currentTeam();
+      const inActive = activeTeam
+        ? Object.values(activeTeam.members).some((spec) => spec.agent === agentId)
+        : false;
+      const teamStatus = inActive
+        ? "active"
+        : configuredAgentIds.has(agentId)
+          ? "inactive"
+          : "unassigned";
+      let exists = false;
+      try {
+        runtime.resolveAgent(agentId);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      return { teamStatus, exists };
+    },
     getPreferredModel: (agentId) => {
       try {
         return runtime.resolveAgent(agentId).model?.preferred;
@@ -190,6 +212,7 @@ export function setupSubagents(
       });
     },
   });
+  swarmRef = swarm;
 
   const historyIndex = new TeamHistoryIndex();
   const anchoredTurnIds = new Set<string>();

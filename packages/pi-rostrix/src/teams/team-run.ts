@@ -177,6 +177,17 @@ export class TeamRun {
     if (existing === "retired") return;
 
     this.memberStates.set(member, "retired");
+    for (const item of this.work.values()) {
+      if (item.assignee === member && (item.status === "pending" || item.status === "active")) {
+        this.work.set(item.id, Object.freeze({
+          id: item.id,
+          title: item.title,
+          assignee: item.assignee,
+          status: "blocked" as const,
+          reason: `Owner retired: ${member}`,
+        }));
+      }
+    }
     this.turns?.retireMember(member);
     if (this.onRetire) {
       try {
@@ -282,7 +293,8 @@ export class TeamRun {
       const isOwner = existingWork.assignee !== undefined && author === existingWork.assignee;
       const isHost = this.hostMember !== undefined && author === this.hostMember;
       if (!isOwner && !isHost) {
-        throw new Error(`Only the work owner (${existingWork.assignee ?? "unassigned"}) or coordinator may report outcome for work item ${existingWork.id}`);
+        const hostSuffix = this.hostMember !== undefined ? ` or ${this.hostMember}` : "";
+        throw new Error(`Only the work owner (${existingWork.assignee ?? "unassigned"})${hostSuffix} may report outcome for work item ${existingWork.id}`);
       }
       if (report === "completed" && (detail === undefined || !detail.trim())) {
         throw new Error("Completed work report requires a non-blank detail");

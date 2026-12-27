@@ -49,12 +49,20 @@ test("runtime config store persists updates and preserves invalid files", async 
     const path = join(root, "gear", "runtime.json");
     const store = new FileModelSettingsStore(path);
     await store.load();
-    await store.set("worker", valid.subagents.worker);
+    await store.set("gear:worker", valid.subagents.worker);
 
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
       version: 2,
       subagents: { "gear:worker": valid.subagents.worker },
     });
+
+    // Unprefixed v2 agent IDs remain independent from gear:* built-ins.
+    await store.set("worker", { mode: "inherit" });
+    assert.deepEqual(store.get("worker"), { mode: "inherit" });
+    assert.deepEqual(store.get("gear:worker"), valid.subagents.worker);
+    await store.set("worker", undefined);
+    assert.equal(store.get("worker"), undefined);
+    assert.deepEqual(store.get("gear:worker"), valid.subagents.worker);
 
     const invalidPath = join(root, "invalid.json");
     await writeFile(invalidPath, "not json");

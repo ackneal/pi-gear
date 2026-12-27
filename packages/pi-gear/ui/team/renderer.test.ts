@@ -779,3 +779,28 @@ test("BoardAssignResultComponent resolves custom member role via swarm.resolveMe
     component.dispose();
   }
 });
+
+test("renderBoardPostResult expanded passive post shows workItemId and report metadata", () => {
+  const run = new TeamRun({
+    goal: "Track work",
+    members: ["coordinator", "worker-1"],
+    hostMember: "coordinator",
+  });
+  const tracked = run.post("coordinator", { summary: "Task", assign: ["worker-1"], track: true });
+  const reportPost = run.post("coordinator", {
+    workItemId: tracked.workItemId!,
+    report: "blocked",
+    summary: "Waiting on token",
+    detail: "Missing secret",
+  });
+
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: reportPost },
+    { expanded: true, isPartial: false },
+    plainTheme,
+    { args: { summary: reportPost.summary, detail: "Missing secret" } },
+  );
+  const rendered = component.render(120).join("\n");
+  assert.match(rendered, new RegExp(`work ${tracked.workItemId!.slice(0, 8)}`));
+  assert.match(rendered, /report blocked/);
+});

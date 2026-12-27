@@ -120,8 +120,11 @@ export function validateTeamDefinition(
     if (!spec.role.trim()) {
       throw new Error(`Team "${team.id}" member "${alias}" must specify a non-empty role.`);
     }
-    if (spec.role === HOST_MEMBER_ID) {
+    if (spec.role.trim() === HOST_MEMBER_ID) {
       throw new Error(`Team "${team.id}" member "${alias}" cannot use reserved role "${HOST_MEMBER_ID}".`);
+    }
+    if (!MEMBER_ID_PATTERN.test(spec.role)) {
+      throw new Error(`Team "${team.id}" member "${alias}" has invalid role "${spec.role}".`);
     }
     // Validate agent existence and inheritance chain via runtime resolver.
     resolveAgent(spec.agent);

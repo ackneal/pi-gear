@@ -31,11 +31,17 @@ test("doctor reports active subagents and their resolved model settings", () => 
 
   const withTeamTool = formatDoctor(
     sandboxStatus,
-    [{ id: "gear:researcher", mode: "inherit", source: "main", modelSelection: { model: "main/model-a", thinkingLevel: "low" }, available: true }],
+    [
+      { id: "gear:researcher", mode: "inherit", source: "main", modelSelection: { model: "main/model-a", thinkingLevel: "low" }, available: true, teamStatus: "active", agentExists: true },
+      { id: "custom:audit", mode: "override", source: "definition", modelSelection: { model: "provider/model-b", thinkingLevel: "low" }, available: true, teamStatus: "inactive", agentExists: false },
+      { id: "custom:extra", mode: "inherit", source: "main", modelSelection: { model: "main/model-a", thinkingLevel: "low" }, available: true, teamStatus: "unassigned", agentExists: true },
+    ],
     ["team"],
     "darwin",
   );
   assert.match(withTeamTool, /- gear:researcher: enabled · main inherit · \(main\) model-a • low/);
+  assert.match(withTeamTool, /- custom:audit: inactive · definition override · \(provider\) model-b • low · missing agent/);
+  assert.match(withTeamTool, /- custom:extra: disabled · main inherit · \(main\) model-a • low/);
 });
 
 test("doctor formats configured LSP server statuses", () => {

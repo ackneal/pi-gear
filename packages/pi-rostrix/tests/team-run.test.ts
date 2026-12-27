@@ -207,3 +207,62 @@ test("TeamRun rolls back lazily resolved members if MemberTurnQueue enqueue fail
   releaseBlocker();
   run.close();
 });
+
+test("retireMember atomically blocks owned pending/active work in one snapshot without overwriting completed/blocked items", () => {
+  const run = new TeamRun({
+    goal: "Retire work atomicity",
+    members: ["lead", "worker-1", "worker-2"],
+    hostMember: "lead",
+  });
+  const pendingPost = run.post("lead", { summary: "Pending task", assign: ["worker-1"], track: true });
+  const activePost = run.post("lead", { summary: "Active task", assign: ["worker-1"], track: true });
+  run.updateWork(activePost.workItemId!, { status: "active" });
+  const completedPost = run.post("lead", { summary: "Done task", assign: ["worker-1"], track: true });
+  run.post("worker-1", {
+    workItemId: completedPost.workItemId!,
+    report: "completed",
+    summary: "Finished",
+    detail: "All checks passed",
+  });
+  const blockedPost = run.post("lead", { summary: "Blocked task", assign: ["worker-1"], track: true });
+  run.post("worker-1", {
+    workItemId: blockedPost.workItemId!,
+    report: "blocked",
+    summary: "Waiting",
+    detail: "Upstream dep",
+  });
+  const otherPost = run.post("lead", { summary: "Other owner", assign: ["worker-2"], track: true });
+
+  const snapshots: Array<ReturnType<TeamRun["snapshot"]>> = [];
+  run.subscribe((snapshot) => snapshots.push(snapshot));
+
+  run.retireMember("worker-1");
+
+  assert.equal(snapshots.length, 1);
+  const snap = snapshots[0]!;
+  assert.equal(snap.memberStates["worker-1"], "retired");
+  const byId = new Map(snap.work.map((item) => [item.id, item]));
+  assert.equal(byId.get(pendingPost.workItemId!)?.status, "blocked");
+  assert.equal(byId.get(activePost.workItemId!)?.status, "blocked");
+  assert.equal(byId.get(completedPost.workItemId!)?.status, "completed");
+  assert.equal(byId.get(blockedPost.workItemId!)?.status, "blocked");
+  const preBlocked = byId.get(blockedPost.workItemId!);
+  assert.equal(preBlocked?.status === "blocked" ? preBlocked.reason : "", "Upstream dep");
+  assert.equal(byId.get(otherPost.workItemId!)?.status, "pending");
+
+  // Dynamic hostMember error message (non-coordinator host and no host)
+  assert.throws(
+    () => run.post("worker-2", { workItemId: pendingPost.workItemId!, report: "active", summary: "Steal" }),
+    /Only the work owner \(worker-1\) or lead may report outcome/,
+  );
+
+  const noHostRun = new TeamRun({ goal: "No host", members: ["a", "b"] });
+  const noHostItem = noHostRun.post("a", { summary: "Work", assign: ["a"], track: true });
+  assert.throws(
+    () => noHostRun.post("b", { workItemId: noHostItem.workItemId!, report: "active", summary: "Steal" }),
+    /Only the work owner \(a\) may report outcome/,
+  );
+
+  noHostRun.close();
+  run.close();
+});

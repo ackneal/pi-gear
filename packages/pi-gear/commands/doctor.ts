@@ -111,11 +111,21 @@ export function formatDoctor(
 
   lines.push("", "Subagents:");
   if (settingsError) lines.push(`Runtime config: invalid · ${settingsError}`);
+  const teamActive = activeTools.includes("team");
   for (const summary of subagents) {
-    const availability = activeTools.includes(summary.id) || activeTools.includes("team") ? "enabled" : "disabled";
+    const availability = activeTools.includes(summary.id)
+      ? "enabled"
+      : !teamActive
+        ? "disabled"
+        : summary.teamStatus === "active" || summary.teamStatus === undefined
+          ? "enabled"
+          : summary.teamStatus === "inactive"
+            ? "inactive"
+            : "disabled";
     const modelSelection = formatModelSelection(summary.modelSelection) ?? "unresolved";
+    const agentStatus = summary.agentExists === false ? " · missing agent" : "";
     const modelStatus = summary.available ? "" : " · model unavailable";
-    lines.push(`- ${summary.id}: ${availability} · ${summary.source} ${summary.mode} · ${modelSelection}${modelStatus}`);
+    lines.push(`- ${summary.id}: ${availability} · ${summary.source} ${summary.mode} · ${modelSelection}${agentStatus}${modelStatus}`);
   }
 
   if (lspServers.length > 0) {

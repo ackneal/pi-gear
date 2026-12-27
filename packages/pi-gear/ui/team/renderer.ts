@@ -544,6 +544,8 @@ export function renderBoardPostResult(
   const detail = typeof context.args?.detail === "string" ? context.args.detail.trim() : "";
   if (detail) lines.push(indentBlock(detail, theme, "toolOutput"));
   const meta: string[] = [];
+  if (post?.workItemId) meta.push(`work ${shortRef(post.workItemId)}`);
+  if (post?.report) meta.push(`report ${post.report}`);
   if (post?.replyTo !== undefined) meta.push(`replyTo #${post.replyTo}`);
   if (post?.detailRef) meta.push(`ref ${post.detailRef}`);
   if (post?.refs && post.refs.length > 0) meta.push(`refs: ${post.refs.join(", ")}`);
