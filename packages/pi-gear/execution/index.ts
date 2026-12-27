@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { extractFrozenSandboxModes, type ExtensionConfig, type FrozenSandboxModes } from "../config/index.ts";
 import { setupFilesystemGuard, type FilesystemAccessService } from "./filesystem/guard.ts";
+import { setupOutputProjection } from "./output-projection.ts";
 import { setupRequestCommand } from "./request-command.ts";
 import { normalizeTempAlias } from "./sandbox/config.ts";
 import type { SandboxController } from "./sandbox/controller.ts";
@@ -68,6 +69,7 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
   if (!options.child && effectiveConfig.sandbox.enabled) {
     setupRequestCommand(pi, { confirmationQueue });
   }
+  setupOutputProjection(pi);
   setupFileToolUi(pi);
 
   const cleanupTempDir = (): void => {

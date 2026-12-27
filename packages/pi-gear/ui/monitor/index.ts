@@ -6,9 +6,10 @@ import { createMonitorFooterComponent } from "./footer.ts";
 import { readWorkspaceGitSnapshot } from "./git-status.ts";
 import {
   createMonitorState,
+  modelSupportsCache,
+  readSessionEntries,
   summarizeSessionUsage,
   type MonitorSnapshot,
-  type SessionEntryLike,
   type SessionUsageSnapshot,
   type TeamStatusSnapshot,
 } from "./state.ts";
@@ -53,11 +54,12 @@ export function setupWorkspaceMonitor(
     cachedActiveAgentId = services.runtime.getActiveAgent()?.id ?? "default";
     if (!ctx) return;
 
-    const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+    const entries = readSessionEntries(ctx.sessionManager);
     cachedSessionUsage = summarizeSessionUsage(
       entries,
       ctx.getContextUsage(),
       ctx.model?.contextWindow ?? 0,
+      { cacheSupported: modelSupportsCache(ctx.model) },
     );
   };
 
@@ -207,9 +209,7 @@ export function setupWorkspaceMonitor(
       };
     });
 
-    state.toolTracker.resetFromEntries(
-      ctx.sessionManager.getEntries() as readonly SessionEntryLike[],
-    );
+    state.toolTracker.resetFromEntries(readSessionEntries(ctx.sessionManager));
     refreshSessionCache(ctx);
     tasksUnsubscribe = services.runtime.tasks.subscribe("*", () => {
       syncTicker();
@@ -229,9 +229,7 @@ export function setupWorkspaceMonitor(
 
   pi.on("session_tree", (_event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.resetFromEntries(
-      ctx.sessionManager.getEntries() as readonly SessionEntryLike[],
-    );
+    state.toolTracker.resetFromEntries(readSessionEntries(ctx.sessionManager));
     refreshSessionCache(ctx);
     void refreshGit();
     requestRender();
@@ -245,19 +243,25 @@ export function setupWorkspaceMonitor(
 
   pi.on("tool_execution_start", (event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.recordStart(event.toolCallId, event.toolName);
+    state.toolTracker.recordStart(event.toolCallId, event.toolName, event.parentToolCallId);
     syncTicker();
     requestRender();
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.recordEnd(event.toolCallId, event.toolName, event.isError);
+    state.toolTracker.recordEnd(event.toolCallId, event.toolName, event.isError, event.parentToolCallId);
     syncTicker();
     requestRender();
     if (MUTATING_TOOLS.has(event.toolName)) {
       void refreshGit();
     }
+  });
+
+  pi.on("agent_end", (_event, ctx) => {
+    currentCtx = ctx;
+    state.toolTracker.clearActive();
+    requestRender();
   });
 
   pi.on("turn_end", (_event, ctx) => {

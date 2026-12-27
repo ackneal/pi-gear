@@ -316,6 +316,7 @@ export function setupSubagents(
   pi.registerTool({
     name: "team",
     label: "Manage session team",
+    exposure: "model-only",
     executionMode: "sequential",
     description:
       `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<role>" | "<role>-<slug>"] }) for roles ${TEAMMATE_ROLES.join(", ")}. ` +

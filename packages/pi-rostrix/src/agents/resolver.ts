@@ -30,6 +30,8 @@ export interface ResolvedAgentDefinition {
   } | undefined;
   /** One allow-list; additional lists are conjunctive, not alternative patterns. */
   readonly allowedTools?: readonly string[] | undefined;
+  /** Agent-declared allow-list preserved before parent active-tool intersection. */
+  readonly agentAllowedTools?: readonly string[] | undefined;
   readonly toolAllowConstraints?: readonly (readonly string[])[] | undefined;
   /** Concrete parent tool identities, never glob patterns. */
   readonly parentActiveTools?: readonly string[] | undefined;
@@ -109,6 +111,17 @@ function isAllowedByConstraints(
 export function isAgentToolAllowed(name: string, agent: ResolvedAgentDefinition): boolean {
   return isAllowedByConstraints(name, agent.allowedTools, agent.toolAllowConstraints, agent.deniedTools)
     && (agent.parentActiveTools === undefined || agent.parentActiveTools.includes(name));
+}
+
+/** Whether the agent explicitly opted into a concrete tool name (not via wildcard or denylist-only inheritance). */
+export function isAgentToolExplicitlyAllowed(toolName: string, agent: ResolvedAgentDefinition): boolean {
+  if (toolName.includes("*") || !isAgentToolAllowed(toolName, agent)) {
+    return false;
+  }
+  const explicitAllowlist =
+    agent.agentAllowedTools ??
+    (agent.parentActiveTools === undefined ? agent.allowedTools : undefined);
+  return explicitAllowlist?.includes(toolName) === true;
 }
 
 /** Complete skill policy: every allow-list in the inheritance chain must match, denies always win. */
@@ -369,6 +382,8 @@ export class AgentResolver {
         }
       : undefined;
 
+    const frozenAllowedTools = allowedTools !== undefined ? Object.freeze(allowedTools) : undefined;
+
     return {
       id: target.id,
       label: target.label,
@@ -383,7 +398,9 @@ export class AgentResolver {
         paths: Object.freeze(contextPaths),
         exclude: Object.freeze(contextExclude),
       }),
-      ...(allowedTools !== undefined ? { allowedTools: Object.freeze(allowedTools) } : {}),
+      ...(frozenAllowedTools !== undefined
+        ? { allowedTools: frozenAllowedTools, agentAllowedTools: frozenAllowedTools }
+        : {}),
       toolAllowConstraints: Object.freeze(toolAllowConstraints),
       deniedTools: Object.freeze(deniedTools),
       mcpServers: Object.freeze(mcpServers),

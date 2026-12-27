@@ -329,21 +329,28 @@ test("runner isolates discovered resources but retains explicit factories", asyn
       const loader = options!.resourceLoader!;
       const extensions = loader.getExtensions();
       assert.deepEqual(extensions.errors, []);
-      assert.equal(extensions.extensions.length, 5, "Only explicitly supplied factories load");
+      assert.equal(extensions.extensions.length, 3, "Only explicitly supplied and authorized factories load");
       const hostPolicy = extensions.extensions[0]!.handlers.get("tool_call")![0]!;
       const denied: ToolCallEvent = { type: "tool_call", toolCallId: "outside", toolName: "read", input: { path: "/denied" } };
       assert.deepEqual(await hostPolicy(denied), { block: true, reason: "Filesystem policy" });
       const toolNames = extensions.extensions.flatMap((extension) => [...extension.tools.keys()]);
-      assert.ok(toolNames.includes("codemode"));
-      assert.ok(toolNames.includes("tool_search"));
-      assert.deepEqual(extensions.runtime.mcpServers.get("test")?.config, { url: "https://invalid.example/mcp" });
-      const policy = extensions.extensions.at(-1)!.handlers.get("tool_call")![0]!;
+      assert.ok(!toolNames.includes("codemode"));
+      assert.ok(!toolNames.includes("tool_search"));
+      assert.deepEqual(extensions.runtime.mcpServers.get("test")?.config, {
+        url: "https://invalid.example/mcp",
+        exposure: "hidden",
+        toolExposure: { search: "direct" },
+      });
+      const policy = extensions.extensions[1]!.handlers.get("tool_call")![0]!;
       for (const [toolName, blocked] of [["read", false], ["mcp__test__search", false], ["mcp__test__write", true], ["bash", true], ["mcp__other__search", true], ["mcp__test__outside", true], ["mcp__test__othersearch", true]] as const) {
         const event: ToolCallEvent = { type: "tool_call", toolCallId: "parent/1", parentToolCallId: "parent", toolName, input: {} };
         const response = await policy(event);
         if (blocked) assert.deepEqual(response, { block: true, reason: `Tool ${toolName} is not allowed for agent test:worker` });
         else assert.equal(response, undefined);
       }
+      assert.ok(options.excludeTools?.includes("mcp__test__write"), "denied tools should be forwarded as excludeTools");
+      assert.ok(options.excludeTools?.includes("bash"), "disallowed built-ins should be forwarded as excludeTools");
+      assert.ok(options.excludeTools?.includes("read_mcp_resource"), "disallowed MCP resource tools should be forwarded as excludeTools");
       assert.deepEqual(loader.getSkills().skills, []);
       assert.deepEqual(loader.getPrompts().prompts, []);
       assert.deepEqual(loader.getThemes().themes, []);

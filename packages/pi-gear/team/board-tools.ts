@@ -52,6 +52,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
     post: {
       name: "team_board_post",
       label: "Post to team board",
+      exposure: "model-only",
       description: "Publish a team board post. Params: summary (required, short title), detail? (" + postDetailGuidance + "), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for an assigned worker), replyTo? (post sequence), refs? (string[]).",
       parameters: postParameters,
       async execute(_toolCallId, input) {
