@@ -310,6 +310,24 @@ test("real FFF workspace find preserves recursive Pi glob semantics", async (t) 
   }
 });
 
+test("find and grep report missing interactive UI separately from user denial on external ask", async () => {
+  const { tools } = await setup({
+    authorize: async (path) => ({ path, canonicalPath: path, withinWorkspace: false, decision: "ask" }),
+    request: async (path) => ({ path, canonicalPath: path, withinWorkspace: false, decision: "ask" }),
+  });
+
+  for (const name of ["find", "grep"] as const) {
+    await assert.rejects(
+      tools.get(name)!.execute("id-headless", { pattern: "needle", path: "/outside" }, undefined, undefined, { cwd: process.cwd(), hasUI: false } as never),
+      /Outside-workspace access requires interactive UI confirmation\./,
+    );
+    await assert.rejects(
+      tools.get(name)!.execute("id-denied", { pattern: "needle", path: "/outside" }, undefined, undefined, { cwd: process.cwd(), hasUI: true } as never),
+      /Outside-workspace access was denied\./,
+    );
+  }
+});
+
 test("find and grep keep their public contracts without pagination or ls exposure", async () => {
   const { tools, activeTools } = await setup();
   const findKeys = Object.keys((tools.get("find")!.parameters as any).properties).sort();

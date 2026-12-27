@@ -3,7 +3,11 @@ import { stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import { Type } from "typebox";
 import type { GrepCursor, GrepMatch, GrepOptions } from "@ff-labs/fff-bun";
-import type { FilesystemAccess, FilesystemAuthorization } from "../execution/filesystem/access.ts";
+import {
+  formatUnapprovedAskReason,
+  type FilesystemAccess,
+  type FilesystemAuthorization,
+} from "../execution/filesystem/access.ts";
 import { isPathWithin, nativeGrep } from "./native.ts";
 import type { WorkspaceSearch } from "./service.ts";
 import { workspaceToolRenderers } from "../ui/tools/index.ts";
@@ -101,11 +105,7 @@ async function authorizeRoot(
   );
   if (authorization.decision === "deny") throw new Error("Access is not permitted.");
   if (authorization.decision === "ask") {
-    throw new Error(
-      nested
-        ? "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first."
-        : "Outside-workspace access was denied.",
-    );
+    throw new Error(formatUnapprovedAskReason({ nested, hasUI: ctx.hasUI }));
   }
   return { authorization, approvedAsk: true };
 }

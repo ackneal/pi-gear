@@ -7,7 +7,11 @@ import {
 import type { FilesystemOperation } from "../policy/filesystem.ts";
 import type { FilesystemRule } from "../../config/index.ts";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
-import { FilesystemAccess, type FilesystemAccessOptions } from "./access.ts";
+import {
+  FilesystemAccess,
+  formatUnapprovedAskReason,
+  type FilesystemAccessOptions,
+} from "./access.ts";
 
 type GuardedTool = "read" | "edit" | "write";
 
@@ -83,9 +87,7 @@ export function setupFilesystemGuard(
         return block(
           guarded.toolName,
           authorization.path,
-          nested
-            ? "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first."
-            : "Outside-workspace access was denied.",
+          formatUnapprovedAskReason({ nested, hasUI: ctx.hasUI }),
           ctx,
         );
       }

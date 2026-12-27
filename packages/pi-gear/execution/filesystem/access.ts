@@ -39,6 +39,19 @@ export interface SessionFilesystemApproval {
   readonly access: FilesystemRuleAccess;
 }
 
+export const formatUnapprovedAskReason = (options: {
+  readonly nested: boolean;
+  readonly hasUI: boolean;
+}): string => {
+  if (options.nested) {
+    return "Nested tool calls cannot prompt for outside-workspace access; use a direct tool call or approve the resource first.";
+  }
+  if (!options.hasUI) {
+    return "Outside-workspace access requires interactive UI confirmation.";
+  }
+  return "Outside-workspace access was denied.";
+};
+
 const GLOB_METACHAR_PATTERN = /[*?[\]{}]/;
 
 export interface FilesystemAccessOptions {
