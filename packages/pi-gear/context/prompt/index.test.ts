@@ -178,11 +178,16 @@ test("team guidance defines coordinator role, teammate permissions, user skills,
   assert.match(section, /worker \(read-write implementation and shell commands\)/);
   assert.match(section, /reviewer \(read-only code inspection and verification\)/);
   assert.match(section, /All teammates inherit user skills/);
-  assert.match(section, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?/);
-  assert.match(section, /one worker per post with non-overlapping targetFiles/);
+  assert.match(section, /team\(action: "status"\) to see the active team's configured aliases, roles, and agent IDs/);
+  assert.match(section, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?, track\?/);
+  assert.match(section, /one managed member per post with non-overlapping targetFiles/);
+  assert.match(section, /overlapping declared scopes for different members/);
   assert.match(section, /does not restrict file access/);
+  assert.match(section, /track: true to create a single-owner Work Item atomically/);
+  assert.match(section, /report: "active" \| "blocked" \| "completed"/);
   assert.match(section, /start_workflow/);
   assert.match(section, /implement-review, fix-verify, research-synthesis/);
+  assert.match(section, /switching named teams \(reset with team\)/);
   assert.match(section, /end your turn/);
   assert.match(section, /assigning coordinator/);
   assert.match(section, /notifies you if a teammate turn fails or ends without a handoff/);

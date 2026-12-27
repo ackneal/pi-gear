@@ -15,7 +15,7 @@ import {
   listConfiguredAgentIds,
   validateTeamDefinition,
 } from "./composition.ts";
-import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
+import { BUILTIN_WORKFLOW_IDS } from "./workflows.ts";
 import { formatSwarmBoardReport } from "../ui/team/report.ts";
 import {
   emptyRenderCall,
@@ -131,7 +131,7 @@ export function setupSubagents(
     getAgentIds: () => listConfiguredAgentIds(teams),
     getPreferredModel: (agentId) => {
       try {
-        return runtime.getAgent(agentId)?.model?.preferred;
+        return runtime.resolveAgent(agentId).model?.preferred;
       } catch {
         return undefined;
       }
@@ -163,7 +163,11 @@ export function setupSubagents(
       const ctx = sessionContext;
       const cwd = ctx?.cwd ?? process.cwd();
       const resolved = runtime.resolveAgent(agentId ?? `gear:${role}`);
-      const modelSelection = ctx ? settings.resolve(resolved.id, ctx, resolved.model?.preferred) : undefined;
+      const resolvedModel = ctx ? settings.resolveWithSource(resolved.id, ctx, resolved.model?.preferred) : undefined;
+      if (resolvedModel && resolvedModel.source === "runtime" && resolvedModel.mode === "inherit" && !resolvedModel.selection.model) {
+        return Promise.reject(new Error(`Cannot inherit main model for "${resolved.id}": no active main model is selected.`));
+      }
+      const modelSelection = resolvedModel?.selection;
       // Pi 1.0.2 exposes the registry, but types its runtime field as private.
       const modelRuntime = ctx?.modelRegistry?.["runtime"];
 
@@ -336,10 +340,17 @@ export function setupSubagents(
     label: "Manage session team",
     exposure: "model-only",
     executionMode: "sequential",
-    description:
-      `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<alias>" | "<alias>-<slug>"], track? }) ` +
-      `for configured teams (${Object.keys(teams).join(", ")}; default roles ${TEAMMATE_ROLES.join(", ")}). ` +
-      `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?, team?).`,
+    description: (() => {
+      const teamSummaries = Object.values(teams).map((team) => {
+        const members = Object.entries(team.members)
+          .map(([alias, spec]) => spec.role === alias ? `${alias} (${spec.agent})` : `${alias} (${spec.role}, ${spec.agent})`)
+          .join(", ");
+        return `${team.id}: ${members}`;
+      }).join("; ");
+      return `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<alias>" | "<alias>-<slug>"], track? }). ` +
+        `Configured teams — ${teamSummaries}. ` +
+        `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?, team?).`;
+    })(),
     parameters: teamParameters,
     renderShell: "self",
     renderCall: emptyRenderCall,

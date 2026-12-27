@@ -424,7 +424,13 @@ const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
       const memberObj = object(rawMember, memberName);
       exactKeys(memberObj, memberName, ["agent"], ["role"]);
       const agent = string(memberObj.agent, `${memberName}.agent`);
+      if (!agent.trim()) {
+        throw new Error(`${memberName}.agent must not be blank`);
+      }
       const role = memberObj.role === undefined ? undefined : string(memberObj.role, `${memberName}.role`);
+      if (role !== undefined && !role.trim()) {
+        throw new Error(`${memberName}.role must not be blank`);
+      }
       if (role === "coordinator") {
         throw new Error(`${memberName}.role cannot use reserved role "coordinator"`);
       }

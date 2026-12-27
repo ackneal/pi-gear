@@ -12,10 +12,6 @@ export function parseTeammateRole(memberId: string): SwarmRole | undefined {
   return match ? (match[1] as TeammateRole) : undefined;
 }
 
-export function isTeammateId(memberId: string): boolean {
-  return TEAMMATE_ID_PATTERN.test(memberId);
-}
-
 export const BUILTIN_WORKFLOWS: Readonly<Record<string, WorkflowSpec>> = Object.freeze({
   "implement-review": {
     id: "implement-review",

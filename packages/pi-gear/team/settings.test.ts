@@ -165,3 +165,28 @@ test("Use definition default clears saved override so preferredModel applies aga
     thinkingLevel: "low",
   });
 });
+
+test("bare preferred model IDs are reported unavailable and explicit inherit retains runtime source when main model is unset", async () => {
+  const current = harness({
+    "gear:worker": { mode: "inherit" },
+  });
+  const ctx = current.context({
+    model: undefined,
+    modelRegistry: { getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }] },
+  });
+  await current.handlers.session_start?.({}, ctx);
+
+  const resolved = current.settings.resolveWithSource("gear:worker", ctx, "anthropic/claude-sonnet-4");
+  assert.equal(resolved.source, "runtime");
+  assert.equal(resolved.mode, "inherit");
+  assert.equal(resolved.selection.model, undefined);
+
+  const bareSettings = setupSubagentSettings(
+    { on() {} } as unknown as ExtensionAPI,
+    { load: async () => {}, error: () => undefined, get: () => undefined, set: async () => {} },
+    { getPreferredModel: (id) => id === "gear:reviewer" ? "claude-sonnet-4" : undefined },
+  );
+  const summary = bareSettings.summaries(ctx).find((item) => item.id === "gear:reviewer");
+  assert.equal(summary?.source, "definition");
+  assert.equal(summary?.available, false);
+});

@@ -14,7 +14,7 @@ export const LEGACY_SUBAGENT_IDS: Readonly<Record<string, string>> = Object.free
 });
 
 export function canonicalSubagentId(id: string): string {
-  return LEGACY_SUBAGENT_IDS[id] ?? id;
+  return Object.hasOwn(LEGACY_SUBAGENT_IDS, id) ? LEGACY_SUBAGENT_IDS[id]! : id;
 }
 
 const ThinkingLevelSchema = Type.Union([
@@ -108,7 +108,10 @@ export class FileModelSettingsStore {
   }
 
   get(id: SubagentId): SubagentModelSetting | undefined {
-    return this.config.subagents?.[canonicalSubagentId(id)];
+    const canonical = canonicalSubagentId(id);
+    return this.config.subagents && Object.hasOwn(this.config.subagents, canonical)
+      ? this.config.subagents[canonical]
+      : undefined;
   }
 
   async set(id: SubagentId, setting: SubagentModelSetting | undefined): Promise<void> {

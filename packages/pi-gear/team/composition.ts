@@ -1,4 +1,4 @@
-import type { ResolvedAgentDefinition, Runtime } from "pi-rostrix";
+import type { ResolvedAgentDefinition } from "pi-rostrix";
 
 export const DEFAULT_TEAM_ID = "default";
 export const HOST_MEMBER_ID = "coordinator";
@@ -64,7 +64,7 @@ export function resolveTeamMember(team: TeamDefinition, memberId: string): Resol
     return undefined;
   }
 
-  const exact = team.members[memberId];
+  const exact = Object.hasOwn(team.members, memberId) ? team.members[memberId] : undefined;
   if (exact) {
     return {
       memberId,
@@ -140,13 +140,4 @@ export function listConfiguredAgentIds(teams: Readonly<Record<string, TeamDefini
     }
   }
   return Object.freeze([...ids]);
-}
-
-export function validateRuntimeTeams(
-  teams: Readonly<Record<string, TeamDefinition>>,
-  runtime: Pick<Runtime, "resolveAgent">,
-): void {
-  for (const team of Object.values(teams)) {
-    validateTeamDefinition(team, (agentId) => runtime.resolveAgent(agentId));
-  }
 }

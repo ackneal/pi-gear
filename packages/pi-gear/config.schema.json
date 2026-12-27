@@ -278,8 +278,8 @@
             "additionalProperties": false,
             "required": ["agent"],
             "properties": {
-              "agent": { "type": "string", "minLength": 1 },
-              "role": { "type": "string", "minLength": 1, "not": { "const": "coordinator" } }
+              "agent": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "role": { "type": "string", "minLength": 1, "pattern": "\\S", "not": { "const": "coordinator" } }
             }
           }
         }

@@ -69,6 +69,8 @@ test("runtime config store persists updates and preserves invalid files", async 
     await writeFile(join(root, "blocker"), "not a directory");
     await assert.rejects(() => blocked.set("worker", valid.subagents.worker));
     assert.equal(blocked.get("worker"), undefined);
+    assert.equal(store.get("constructor"), undefined);
+    assert.equal(store.get("toString"), undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

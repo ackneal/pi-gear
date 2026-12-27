@@ -488,3 +488,114 @@ test("SessionSwarm transitions blocked tracked work back to active on explicit r
     await swarm.dispose();
   }
 });
+
+test("prototype keys, whitespace agent/role, and invalid teams.default are rejected", () => {
+  assert.equal(resolveTeamMember(DEFAULT_TEAM_DEFINITION, "constructor"), undefined);
+  assert.equal(resolveTeamMember(DEFAULT_TEAM_DEFINITION, "toString"), undefined);
+
+  const base = { version: 1, filesystem: { rules: [] } };
+  assert.throws(
+    () => parseExtensionConfig({ ...base, teams: { bad: { members: { a: { agent: "   " } } } } }),
+    /must not be blank/,
+  );
+  assert.throws(
+    () => parseExtensionConfig({ ...base, teams: { bad: { members: { a: { agent: "gear:worker", role: "   " } } } } }),
+    /must not be blank/,
+  );
+
+  const overriddenDefault = buildTeamDefinitions({
+    default: { members: { bad: { agent: "custom:missing", role: "reviewer" } } },
+  });
+  assert.throws(
+    () => new SessionSwarm({
+      teams: overriddenDefault,
+      validateTeam: (team) => {
+        if (team.members.bad?.agent === "custom:missing") throw new Error("Unknown agent: custom:missing");
+      },
+      async openMember() {
+        return { async prompt() {}, async abort() {}, async close() {} };
+      },
+    }),
+    /Unknown agent: custom:missing/,
+  );
+});
+
+test("SessionSwarm rejects prototype team IDs, preserves report: blocked on turn start, omits report prompt for non-owners, and exposes roster", async () => {
+  const prompts = new Map<string, string>();
+  const statusesSeen: string[] = [];
+  let onWorkerTurn!: () => void;
+  let onHelperTurn!: () => void;
+  const workerDone = new Promise<void>((resolve) => { onWorkerTurn = resolve; });
+  const helperDone = new Promise<void>((resolve) => { onHelperTurn = resolve; });
+
+  const teams = buildTeamDefinitions({
+    audit: {
+      members: {
+        owner: { agent: "gear:worker", role: "worker" },
+        helper: { agent: "gear:reviewer", role: "reviewer" },
+      },
+    },
+  });
+  const swarm = new SessionSwarm({
+    teams,
+    defaultTeamId: "audit",
+    async openMember(member, _role, run) {
+      return {
+        async prompt(text: string) {
+          prompts.set(member, text);
+          const match = /"workItemId":"([^"]+)"/.exec(text);
+          if (member === "owner" && match?.[1]) {
+            const item = run.getWork(match[1]);
+            if (item) statusesSeen.push(item.status);
+            onWorkerTurn();
+          } else if (member === "helper") {
+            onHelperTurn();
+          }
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  try {
+    await assert.rejects(() => swarm.reset("Bad", "constructor"), /Unknown team/);
+    assert.deepEqual(swarm.status().roster, [
+      { alias: "owner", role: "worker", agentId: "gear:worker" },
+      { alias: "helper", role: "reviewer", agentId: "gear:reviewer" },
+    ]);
+
+    const tracked = swarm.currentRun().post("coordinator", {
+      summary: "Tracked task",
+      assign: ["owner"],
+      track: true,
+    });
+    const workItemId = tracked.workItemId!;
+    await workerDone;
+
+    // A delivery that explicitly carries report: "blocked" must not be flipped back to "active".
+    statusesSeen.length = 0;
+    swarm.currentRun().post("coordinator", {
+      workItemId,
+      report: "blocked",
+      summary: "Wait for secret",
+      detail: "Missing credential",
+      assign: ["owner"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(swarm.currentRun().getWork(workItemId)?.status, "blocked");
+    assert.deepEqual(statusesSeen, ["blocked"]);
+
+    // Non-owner helper receives workItemId context without being told to call report.
+    swarm.currentRun().post("coordinator", {
+      workItemId,
+      summary: "Please advise",
+      assign: ["helper"],
+    });
+    await helperDone;
+    assert.doesNotMatch(prompts.get("helper") ?? "", /report: "completed"/);
+    assert.match(prompts.get("owner") ?? "", /report: "completed"/);
+  } finally {
+    await swarm.dispose();
+  }
+});

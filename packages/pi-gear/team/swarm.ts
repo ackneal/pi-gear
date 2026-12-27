@@ -43,10 +43,17 @@ export interface SwarmMemberInfo {
   readonly usage?: TaskSnapshot["usage"];
 }
 
+export interface SwarmRosterEntry {
+  readonly alias: string;
+  readonly role: string;
+  readonly agentId: string;
+}
+
 export interface SwarmStatusSnapshot {
   readonly runId: string;
   readonly teamId: string;
   readonly availableTeams?: readonly string[];
+  readonly roster?: readonly SwarmRosterEntry[];
   readonly goal: string;
   readonly members: readonly SwarmMemberInfo[];
   readonly work?: readonly TeamWorkItem[];
@@ -148,12 +155,15 @@ export class SessionSwarm {
 
     const initialTeamId = options.defaultTeamId ?? DEFAULT_TEAM_ID;
     const initialTeam = this.lookupTeam(initialTeamId);
-    if (options.defaultTeamId !== undefined) {
+    const overridesDefault = options.teams !== undefined
+      && Object.hasOwn(options.teams, DEFAULT_TEAM_ID)
+      && options.teams[DEFAULT_TEAM_ID] !== DEFAULT_TEAM_DEFINITION;
+    if (options.defaultTeamId !== undefined || overridesDefault) {
       this.validateTeam?.(initialTeam);
     }
     if (options.teams && this.validateTeam) {
       for (const [id, team] of Object.entries(options.teams)) {
-        if (id !== DEFAULT_TEAM_ID) {
+        if (id !== initialTeamId) {
           this.validateTeam(team);
         }
       }
@@ -212,10 +222,16 @@ export class SessionSwarm {
     });
 
     const availableTeams = Object.keys(this.teams);
+    const roster: SwarmRosterEntry[] = Object.entries(this.activeTeam.members).map(([alias, spec]) => ({
+      alias,
+      role: spec.role,
+      agentId: spec.agent,
+    }));
     return {
       runId: team.id,
       teamId: this.activeTeam.id,
       ...(availableTeams.length > 1 || availableTeams[0] !== DEFAULT_TEAM_ID ? { availableTeams } : {}),
+      roster,
       goal: team.goal,
       members,
       ...(team.work.length > 0 ? { work: team.work } : {}),
@@ -381,7 +397,7 @@ export class SessionSwarm {
   }
 
   private lookupTeam(teamId: string): TeamDefinition {
-    const team = this.teams[teamId];
+    const team = Object.hasOwn(this.teams, teamId) ? this.teams[teamId] : undefined;
     if (!team) {
       throw new Error(`Unknown team "${teamId}". Available teams: ${Object.keys(this.teams).join(", ")}`);
     }
@@ -587,7 +603,8 @@ export class SessionSwarm {
     const primaryWorkItemId = ownedWorkIds[0];
     for (const id of ownedWorkIds) {
       const status = run.getWork(id)?.status;
-      if ((status === "pending" || status === "blocked") && run.snapshot().status === "open") {
+      const shouldActivate = deliveries.some((delivery) => delivery.post.workItemId === id && delivery.post.report !== "blocked");
+      if (shouldActivate && (status === "pending" || status === "blocked") && run.snapshot().status === "open") {
         try { run.updateWork(id, { status: "active" }); } catch {}
       }
     }
@@ -686,7 +703,7 @@ export class SessionSwarm {
       const session = await opening;
       turnSignal.throwIfAborted();
 
-      await promptForTurn(session, this.buildMemberPrompt(member, role, deliveries), turnSignal);
+      await promptForTurn(session, this.buildMemberPrompt(member, role, deliveries, ownedWorkIds), turnSignal);
       turnSignal.throwIfAborted();
 
       const turnPosts = collectMemberTurnPosts(run, member, startSeq);
@@ -747,12 +764,16 @@ export class SessionSwarm {
     }
   }
 
-  private buildMemberPrompt(member: string, role: string, deliveries: readonly BoardDelivery[]): string {
-    const hasTrackedWork = deliveries.some((delivery) => delivery.post.workItemId !== undefined);
+  private buildMemberPrompt(
+    member: string,
+    role: string,
+    deliveries: readonly BoardDelivery[],
+    ownedWorkIds: readonly string[],
+  ): string {
     const lines = [
       `You are teammate "${member}" (role: ${role}) on the shared team board.`,
-      hasTrackedWork
-        ? "Respond by calling team_board_post({ summary, detail, workItemId, report: \"completed\" | \"blocked\", assign: [\"<next-member>\" | \"coordinator\"] }) when ready. A completed report requires non-blank detail."
+      ownedWorkIds.length > 0
+        ? `Respond by calling team_board_post({ summary, detail, workItemId, report: "completed" | "blocked", assign: ["<next-member>" | "coordinator"] }) when ready for owned work item(s): ${ownedWorkIds.join(", ")}. A completed report requires non-blank detail.`
         : "Respond by calling team_board_post({ summary, detail, assign: [\"<next-member>\" | \"coordinator\"] }) when ready.",
     ];
 

@@ -8,8 +8,13 @@ import {
 } from "./model-settings.ts";
 import type { ModelSelection } from "./types.ts";
 
-export const SUBAGENTS = ["researcher", "worker", "reviewer"] as const;
 export const DEFAULT_AGENT_IDS = ["gear:researcher", "gear:worker", "gear:reviewer"] as const;
+
+export interface ModelResolutionResult {
+  readonly selection: ModelSelection;
+  readonly mode: "inherit" | "override";
+  readonly source: "main" | "runtime" | "definition";
+}
 
 export interface SubagentSummary {
   id: SubagentId;
@@ -33,6 +38,7 @@ export interface SubagentSettingsOptions {
 
 export interface SubagentSettings {
   resolve(id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection;
+  resolveWithSource(id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelResolutionResult;
   summaries(ctx: ExtensionContext): SubagentSummary[];
   settingsError(): string | undefined;
   configure(args: string, ctx: ExtensionCommandContext): Promise<void>;
@@ -62,8 +68,8 @@ function mainModelSelection(ctx: ExtensionContext): ModelSelection {
 function isModelAvailable(selection: ModelSelection, availableModels: readonly { provider: string; id: string }[], ctx: ExtensionContext): boolean {
   if (!selection.model) return ctx.model !== undefined;
   const slash = selection.model.indexOf("/");
-  if (slash === -1) {
-    return availableModels.some((model) => model.id === selection.model);
+  if (slash <= 0 || slash === selection.model.length - 1) {
+    return false;
   }
   const provider = selection.model.slice(0, slash);
   const modelId = selection.model.slice(slash + 1);
@@ -74,7 +80,7 @@ function resolveModelSelection(
   setting: SubagentModelSetting | undefined,
   preferredModel: string | undefined,
   ctx: ExtensionContext,
-): { readonly selection: ModelSelection; readonly mode: "inherit" | "override"; readonly source: "main" | "runtime" | "definition" } {
+): ModelResolutionResult {
   if (setting?.mode === "override") {
     return {
       selection: { model: `${setting.provider}/${setting.model}`, thinkingLevel: setting.thinkingLevel },
@@ -136,14 +142,18 @@ export function setupSubagentSettings(
     return [...ids];
   };
 
-  const resolve = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection => {
+  const resolveWithSource = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelResolutionResult => {
     const canonicalId = canonicalSubagentId(id);
     const effectivePreferred = preferredModel ?? options.getPreferredModel?.(canonicalId);
-    return resolveModelSelection(settingsStore.get(canonicalId), effectivePreferred, ctx).selection;
+    return resolveModelSelection(settingsStore.get(canonicalId), effectivePreferred, ctx);
   };
+
+  const resolve = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection =>
+    resolveWithSource(id, ctx, preferredModel).selection;
 
   return {
     resolve,
+    resolveWithSource,
     summaries(ctx) {
       const availableModels = ctx.modelRegistry.getAvailable();
 
