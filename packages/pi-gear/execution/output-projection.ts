@@ -12,11 +12,11 @@ const MAX_PREAMBLE_LINES = 12;
 
 const TAP_HEADER_RE = /^TAP version (13|14)\s*$/;
 const PLAN_RE = /^(\s*)1\.\.(\d+)\s*(?:#.*)?$/;
-const OK_RE = /^(\s*)ok(?:\s+\d+)?(?:\s+-\s+.*)?$/;
-const NOT_OK_RE = /^(\s*)not ok(?:\s+\d+)?(?:\s+-\s+.*)?$/;
+const OK_RE = /^(\s*)ok(?:\s+\d+)?(?:\s+.*)?$/;
+const NOT_OK_RE = /^(\s*)not ok(?:\s+\d+)?(?:\s+.*)?$/;
 const SUBTEST_RE = /^(\s*)# Subtest:\s+.*$/;
 const SUMMARY_RE = /^# (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b.*$/;
-const BAIL_OUT_RE = /^\s*Bail out!\b.*$/;
+const BAIL_OUT_RE = /^(\s*)Bail out!\b.*$/;
 const WARNING_RE = /\b(?:warning|deprecation|experimentalwarning)\b/i;
 const DIRECTIVE_SKIP_RE = /#\s*SKIP\b/i;
 const DIRECTIVE_TODO_RE = /#\s*TODO\b/i;
@@ -49,7 +49,19 @@ interface ParsedYamlBlock {
   readonly benignOnly: boolean;
 }
 
-function readYamlBlock(lines: readonly string[], startIndex: number, baseIndent: number): ParsedYamlBlock | undefined {
+interface SubtestStackEntry {
+  readonly indent: number;
+  readonly line: string;
+  emitted: boolean;
+}
+
+function readYamlBlock(
+  lines: readonly string[],
+  startIndex: number,
+  baseIndent: number,
+  endLimit: number,
+): ParsedYamlBlock | undefined {
+  if (startIndex >= endLimit) return undefined;
   const first = lines[startIndex];
   if (first === undefined) return undefined;
   const trimmedFirst = first.trim();
@@ -60,7 +72,7 @@ function readYamlBlock(lines: readonly string[], startIndex: number, baseIndent:
   const collected: string[] = [first];
   let benignOnly = true;
 
-  for (let i = startIndex + 1; i < lines.length; i++) {
+  for (let i = startIndex + 1; i < endLimit; i++) {
     const line = lines[i]!;
     collected.push(line);
     const trimmed = line.trim();
@@ -115,33 +127,71 @@ export function projectTapOutput(
   }
   if (headerIndex === -1) return undefined;
 
-  const preambleLines = lines.slice(0, headerIndex).filter((l) => l.trim().length > 0);
-  const keptLines: string[] = [];
-  const summaryLines: string[] = [];
-  const trailingNonTapLines: string[] = [];
+  let detectedExitCode = options.exitCode;
+  let effectiveEnd = lines.length;
+  while (effectiveEnd > headerIndex + 1 && lines[effectiveEnd - 1]!.trim().length === 0) {
+    effectiveEnd -= 1;
+  }
+  if (effectiveEnd > headerIndex + 1) {
+    const trailingExitMatch = EXIT_STATUS_RE.exec(lines[effectiveEnd - 1]!);
+    if (trailingExitMatch) {
+      detectedExitCode ??= Number(trailingExitMatch[1]);
+      effectiveEnd -= 1;
+    }
+  }
 
+  const outputLines: string[] = [];
+  for (let i = 0; i < headerIndex; i++) {
+    const line = lines[i]!;
+    if (line.trim().length > 0) {
+      outputLines.push(line);
+    }
+  }
+  outputLines.push(lines[headerIndex]!);
+
+  const subtestStack: SubtestStackEntry[] = [];
   let foldedPassedCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
   let todoCount = 0;
   let sawTopLevelPlan = false;
-  let detectedExitCode = options.exitCode;
-  let pendingSubtestLine: string | undefined;
+  let summaryLineCount = 0;
+  let sawBailOut = false;
 
-  const flushSubtestForFailure = (): void => {
-    if (pendingSubtestLine !== undefined) {
-      keptLines.push(pendingSubtestLine);
-      pendingSubtestLine = undefined;
+  let inSandboxViolations = false;
+  let inTapStream = true;
+  let streamSawTopLevelTest = false;
+  let streamClosedByTrailingPlan = false;
+  let streamSawSummary = false;
+
+  const popSubtestsAtOrDeeper = (indent: number): void => {
+    while (subtestStack.length > 0 && subtestStack[subtestStack.length - 1]!.indent >= indent) {
+      subtestStack.pop();
     }
   };
 
-  let inSandboxViolations = false;
+  const emitPendingSubtests = (): void => {
+    for (const entry of subtestStack) {
+      if (!entry.emitted) {
+        outputLines.push(entry.line);
+        entry.emitted = true;
+      }
+    }
+  };
 
-  for (let i = headerIndex + 1; i < lines.length; i++) {
+  const resetStreamState = (): void => {
+    subtestStack.length = 0;
+    inTapStream = true;
+    streamSawTopLevelTest = false;
+    streamClosedByTrailingPlan = false;
+    streamSawSummary = false;
+  };
+
+  for (let i = headerIndex + 1; i < effectiveEnd; i++) {
     const line = lines[i]!;
 
     if (inSandboxViolations) {
-      trailingNonTapLines.push(line);
+      outputLines.push(line);
       if (line.includes("</sandbox_violations>")) {
         inSandboxViolations = false;
       }
@@ -149,47 +199,72 @@ export function projectTapOutput(
     }
 
     if (line.includes("<sandbox_violations>") || line.startsWith("Sandbox violation:")) {
-      trailingNonTapLines.push(line);
+      outputLines.push(line);
       if (line.includes("<sandbox_violations>") && !line.includes("</sandbox_violations>")) {
         inSandboxViolations = true;
       }
       continue;
     }
 
-    const exitMatch = EXIT_STATUS_RE.exec(line);
-    if (exitMatch) {
-      detectedExitCode ??= Number(exitMatch[1]);
+    if (line.trim().length === 0) continue;
+
+    if (TAP_HEADER_RE.test(line)) {
+      resetStreamState();
+      outputLines.push(line);
       continue;
     }
 
-    if (line.trim().length === 0) continue;
-
-    if (BAIL_OUT_RE.test(line)) {
-      flushSubtestForFailure();
-      keptLines.push(line);
+    if (!inTapStream) {
+      outputLines.push(line);
       continue;
     }
 
     if (SUMMARY_RE.test(line)) {
-      pendingSubtestLine = undefined;
-      summaryLines.push(line);
+      subtestStack.length = 0;
+      streamSawSummary = true;
+      summaryLineCount += 1;
+      outputLines.push(line);
       continue;
     }
 
-    if (SUBTEST_RE.test(line)) {
-      pendingSubtestLine = line;
+    if (streamClosedByTrailingPlan || streamSawSummary) {
+      // Non-summary output after a completed TAP stream closes the active TAP segment
+      // so subsequent shell/compiler output stays in-place and is never folded as TAP.
+      subtestStack.length = 0;
+      inTapStream = false;
+      outputLines.push(line);
+      continue;
+    }
+
+    const bailOutMatch = BAIL_OUT_RE.exec(line);
+    if (bailOutMatch) {
+      sawBailOut = true;
+      const baseIndent = bailOutMatch[1]!.length;
+      emitPendingSubtests();
+      popSubtestsAtOrDeeper(baseIndent);
+      outputLines.push(line);
+      continue;
+    }
+
+    const subtestMatch = SUBTEST_RE.exec(line);
+    if (subtestMatch) {
+      const indent = subtestMatch[1]!.length;
+      popSubtestsAtOrDeeper(indent);
+      subtestStack.push({ indent, line, emitted: false });
       continue;
     }
 
     const notOkMatch = NOT_OK_RE.exec(line);
     if (notOkMatch) {
-      failedCount += 1;
-      flushSubtestForFailure();
-      keptLines.push(line);
       const baseIndent = notOkMatch[1]!.length;
-      const yaml = readYamlBlock(lines, i + 1, baseIndent);
+      if (baseIndent === 0) streamSawTopLevelTest = true;
+      failedCount += 1;
+      emitPendingSubtests();
+      popSubtestsAtOrDeeper(baseIndent);
+      outputLines.push(line);
+      const yaml = readYamlBlock(lines, i + 1, baseIndent, effectiveEnd);
       if (yaml) {
-        keptLines.push(...yaml.lines);
+        outputLines.push(...yaml.lines);
         i = yaml.endIndex;
       }
       continue;
@@ -198,7 +273,8 @@ export function projectTapOutput(
     const okMatch = OK_RE.exec(line);
     if (okMatch) {
       const baseIndent = okMatch[1]!.length;
-      const yaml = readYamlBlock(lines, i + 1, baseIndent);
+      if (baseIndent === 0) streamSawTopLevelTest = true;
+      const yaml = readYamlBlock(lines, i + 1, baseIndent, effectiveEnd);
       const hasSkip = DIRECTIVE_SKIP_RE.test(line);
       const hasTodo = DIRECTIVE_TODO_RE.test(line);
       if (hasSkip) skippedCount += 1;
@@ -208,15 +284,16 @@ export function projectTapOutput(
       const hasWarningText = WARNING_RE.test(line);
 
       if (hasSkip || hasTodo || hasActionableYaml || hasWarningText) {
-        flushSubtestForFailure();
-        keptLines.push(line);
+        emitPendingSubtests();
+        popSubtestsAtOrDeeper(baseIndent);
+        outputLines.push(line);
         if (yaml) {
-          keptLines.push(...yaml.lines);
+          outputLines.push(...yaml.lines);
           i = yaml.endIndex;
         }
       } else {
         foldedPassedCount += 1;
-        pendingSubtestLine = undefined;
+        popSubtestsAtOrDeeper(baseIndent);
         if (yaml) {
           i = yaml.endIndex;
         }
@@ -226,39 +303,25 @@ export function projectTapOutput(
 
     const planMatch = PLAN_RE.exec(line);
     if (planMatch) {
-      if (planMatch[1]!.length === 0) {
+      const baseIndent = planMatch[1]!.length;
+      if (baseIndent === 0) {
         sawTopLevelPlan = true;
+        const planCount = Number(planMatch[2]);
+        if (streamSawTopLevelTest || planCount === 0) {
+          streamClosedByTrailingPlan = true;
+        }
       }
-      pendingSubtestLine = undefined;
+      popSubtestsAtOrDeeper(baseIndent);
       continue;
     }
 
-    // Preserve warnings and any unexpected non-TAP lines verbatim.
-    if (WARNING_RE.test(line) || line.startsWith("#")) {
-      keptLines.push(line);
-    } else {
-      trailingNonTapLines.push(line);
-    }
+    // Preserve warnings, diagnostics, and unexpected non-TAP lines in-place.
+    emitPendingSubtests();
+    outputLines.push(line);
   }
 
   if (foldedPassedCount < minFoldedPasses) return undefined;
-  if (!sawTopLevelPlan && summaryLines.length === 0 && failedCount === 0) return undefined;
-
-  const outputSections: string[] = [];
-  if (preambleLines.length > 0) {
-    outputSections.push(preambleLines.join("\n"));
-  }
-  outputSections.push(lines[headerIndex]!);
-
-  if (keptLines.length > 0) {
-    outputSections.push(keptLines.join("\n"));
-  }
-  if (summaryLines.length > 0) {
-    outputSections.push(summaryLines.join("\n"));
-  }
-  if (trailingNonTapLines.length > 0) {
-    outputSections.push(trailingNonTapLines.join("\n"));
-  }
+  if (!sawTopLevelPlan && summaryLineCount === 0 && failedCount === 0 && !sawBailOut) return undefined;
 
   const checkExists = options.verifyPathExists ?? existsSync;
   const fullOutputNote = (() => {
@@ -278,7 +341,7 @@ export function projectTapOutput(
     ...(todoCount > 0 ? [`${todoCount} todo preserved`] : []),
   ].join(", ");
 
-  const bodyBeforeFooter = outputSections.join("\n");
+  const bodyBeforeFooter = outputLines.join("\n");
   const buildWithFooter = (sizeNote: string): string => {
     const parts = [bodyBeforeFooter, `[TAP summary: ${detailsSummary} (${sizeNote}).${fullOutputNote}]`];
     if (detectedExitCode !== undefined && detectedExitCode !== 0) {

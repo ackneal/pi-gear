@@ -75,16 +75,211 @@ export interface NestedToolCallsLike {
   readonly complete?: boolean | undefined;
 }
 
+export interface ContentPartLike {
+  readonly type?: string | undefined;
+  readonly text?: string | undefined;
+  readonly data?: string | undefined;
+}
+
 export interface SessionEntryLike {
   readonly type: string;
   readonly usage?: UsageLike | undefined;
   readonly message?: {
     readonly role?: string | undefined;
     readonly usage?: UsageLike | undefined;
+    readonly stopReason?: string | undefined;
     readonly toolName?: string | undefined;
     readonly isError?: boolean | undefined;
+    readonly durationMs?: number | undefined;
+    readonly content?: string | readonly ContentPartLike[] | undefined;
     readonly nestedCalls?: NestedToolCallsLike | undefined;
   } | undefined;
+}
+
+export interface SessionManagerLike {
+  readonly getBranch?: (() => readonly unknown[]) | undefined;
+  readonly getEntries: () => readonly unknown[];
+}
+
+export function readSessionEntries(sessionManager: SessionManagerLike): readonly SessionEntryLike[] {
+  const entries = sessionManager.getBranch ? sessionManager.getBranch() : sessionManager.getEntries();
+  return entries as readonly SessionEntryLike[];
+}
+
+export function modelSupportsCache(
+  model?: {
+    readonly cost?: {
+      readonly cacheRead?: number | undefined;
+      readonly cacheWrite?: number | undefined;
+    } | undefined;
+  } | undefined,
+): boolean {
+  return Boolean(model && ((model.cost?.cacheRead ?? 0) > 0 || (model.cost?.cacheWrite ?? 0) > 0));
+}
+
+export function pruneDescendantToolCalls<
+  T extends { readonly parentToolCallId?: string | undefined },
+>(
+  active: Map<string, T>,
+  rootToolCallId: string,
+  onDelete?: (toolCallId: string) => void,
+): void {
+  const queue: string[] = [rootToolCallId];
+  for (let i = 0; i < queue.length; i += 1) {
+    const parentId = queue[i]!;
+    for (const [id, entry] of active.entries()) {
+      if (entry.parentToolCallId === parentId) {
+        active.delete(id);
+        onDelete?.(id);
+        queue.push(id);
+      }
+    }
+  }
+}
+
+export function replayNestedToolCalls(
+  nested: NestedToolCallsLike | undefined,
+  callbacks: {
+    readonly onPartial: () => void;
+    readonly onCompleted: (call: NestedToolCallRecordLike) => void;
+  },
+): void {
+  if (!nested) return;
+  if (nested.complete === false) callbacks.onPartial();
+  for (const call of nested.calls ?? []) {
+    if (call.status === "unfinished") {
+      callbacks.onPartial();
+      continue;
+    }
+    callbacks.onCompleted(call);
+  }
+}
+
+export interface UsageAccumulatorSnapshot {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly cost: number;
+  readonly cacheHitRate?: number | undefined;
+  readonly latestCacheHitRate?: number | undefined;
+  readonly cacheReportedPromptTokens: number;
+  readonly cacheReportedReadTokens: number;
+}
+
+export interface UsageAccumulator {
+  add(usage: UsageLike | undefined, isAssistantTurn: boolean): void;
+  setCacheSupported(supported: boolean): void;
+  reset(cacheSupported?: boolean): void;
+  snapshot(): UsageAccumulatorSnapshot;
+}
+
+/**
+ * Accumulates session usage and cache hit rates across Pi 1.11.0 Usage records.
+ *
+ * Pi 1.11.0 initializes `cacheRead` and `cacheWrite` to `0` for all providers,
+ * including non-caching local endpoints. Zero-cache assistant turns are held
+ * pending until either `cacheSupported` is true or a turn reports non-zero
+ * `cacheRead`/`cacheWrite`, at which point pending prompt tokens are folded
+ * retroactively into the weighted denominator.
+ */
+export function createUsageAccumulator(
+  options: { readonly cacheSupported?: boolean | undefined } = {},
+): UsageAccumulator {
+  let cacheSupported = options.cacheSupported ?? false;
+  let observedCacheActivity = false;
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let cost = 0;
+  let confirmedPromptTokens = 0;
+  let confirmedReadTokens = 0;
+  let pendingZeroCachePromptTokens = 0;
+  let pendingLatestZeroCacheTurn = false;
+  let latestCacheHitRate: number | undefined;
+
+  const flushPending = () => {
+    if (pendingZeroCachePromptTokens > 0) {
+      confirmedPromptTokens += pendingZeroCachePromptTokens;
+      pendingZeroCachePromptTokens = 0;
+    }
+    if (pendingLatestZeroCacheTurn) {
+      latestCacheHitRate = 0;
+      pendingLatestZeroCacheTurn = false;
+    }
+  };
+
+  return {
+    add(usage, isAssistantTurn) {
+      if (!usage) return;
+      input += usage.input ?? 0;
+      output += usage.output ?? 0;
+      cacheRead += usage.cacheRead ?? 0;
+      cacheWrite += usage.cacheWrite ?? 0;
+      cost += usage.cost?.total ?? 0;
+
+      if (!isAssistantTurn) return;
+      const hasCacheFields = usage.cacheRead !== undefined || usage.cacheWrite !== undefined;
+      if (!hasCacheFields) return;
+
+      const read = usage.cacheRead ?? 0;
+      const write = usage.cacheWrite ?? 0;
+      const promptTokens = (usage.input ?? 0) + read + write;
+      if (promptTokens <= 0) return;
+
+      if (read > 0 || write > 0) {
+        observedCacheActivity = true;
+      }
+
+      if (cacheSupported || observedCacheActivity) {
+        flushPending();
+        confirmedPromptTokens += promptTokens;
+        confirmedReadTokens += read;
+        latestCacheHitRate = (read / promptTokens) * 100;
+        pendingLatestZeroCacheTurn = false;
+      } else {
+        pendingZeroCachePromptTokens += promptTokens;
+        pendingLatestZeroCacheTurn = true;
+      }
+    },
+    setCacheSupported(supported) {
+      cacheSupported = supported;
+      if (supported) {
+        flushPending();
+      }
+    },
+    reset(nextCacheSupported = cacheSupported) {
+      cacheSupported = nextCacheSupported;
+      observedCacheActivity = false;
+      input = 0;
+      output = 0;
+      cacheRead = 0;
+      cacheWrite = 0;
+      cost = 0;
+      confirmedPromptTokens = 0;
+      confirmedReadTokens = 0;
+      pendingZeroCachePromptTokens = 0;
+      pendingLatestZeroCacheTurn = false;
+      latestCacheHitRate = undefined;
+    },
+    snapshot() {
+      const cacheHitRate = confirmedPromptTokens > 0
+        ? (confirmedReadTokens / confirmedPromptTokens) * 100
+        : undefined;
+      return {
+        input,
+        output,
+        cacheRead,
+        cacheWrite,
+        cost,
+        cacheHitRate,
+        latestCacheHitRate,
+        cacheReportedPromptTokens: confirmedPromptTokens,
+        cacheReportedReadTokens: confirmedReadTokens,
+      };
+    },
+  };
 }
 
 export interface UsageLike {
@@ -145,16 +340,9 @@ export function createToolStatsTracker(): ToolStatsTracker {
     if (isError) nestedErrors += 1;
   };
 
-  const pruneOrphanedNested = (parentToolCallId: string) => {
-    for (const [id, entry] of activeNested.entries()) {
-      if (entry.parentToolCallId === parentToolCallId) {
-        activeNested.delete(id);
-      }
-    }
-  };
-
   return {
     recordStart(toolCallId, toolName, parentToolCallId) {
+      if (completedIds.has(toolCallId)) return;
       if (parentToolCallId !== undefined) {
         activeNested.set(toolCallId, { toolName, parentToolCallId });
       } else {
@@ -162,13 +350,15 @@ export function createToolStatsTracker(): ToolStatsTracker {
       }
     },
     recordEnd(toolCallId, _toolName, isError, parentToolCallId) {
-      if (parentToolCallId !== undefined) {
+      const resolvedParentId = parentToolCallId ?? activeNested.get(toolCallId)?.parentToolCallId;
+      if (resolvedParentId !== undefined) {
         activeNested.delete(toolCallId);
+        pruneDescendantToolCalls(activeNested, toolCallId);
         if (!rememberCompleted(toolCallId)) return;
         recordNestedResult(isError);
       } else {
         activeOuter.delete(toolCallId);
-        pruneOrphanedNested(toolCallId);
+        pruneDescendantToolCalls(activeNested, toolCallId);
         if (!rememberCompleted(toolCallId)) return;
         recordOuterResult(isError);
       }
@@ -192,17 +382,14 @@ export function createToolStatsTracker(): ToolStatsTracker {
         if (!entry.message.toolName) continue;
         recordOuterResult(Boolean(entry.message.isError));
 
-        const nested = entry.message.nestedCalls;
-        if (nested) {
-          if (nested.complete === false) nestedPartial = true;
-          for (const call of nested.calls ?? []) {
-            if (call.status === "unfinished") {
-              nestedPartial = true;
-              continue;
-            }
+        replayNestedToolCalls(entry.message.nestedCalls, {
+          onPartial: () => {
+            nestedPartial = true;
+          },
+          onCompleted: (call) => {
             recordNestedResult(call.status === "error");
-          }
-        }
+          },
+        });
       }
     },
     snapshot() {
@@ -227,63 +414,34 @@ export function summarizeSessionUsage(
   entries: readonly SessionEntryLike[],
   contextUsage?: { readonly tokens: number | null; readonly contextWindow: number; readonly percent: number | null } | undefined,
   fallbackContextWindow = 0,
+  options?: { readonly cacheSupported?: boolean | undefined } | undefined,
 ): SessionUsageSnapshot {
   let turns = 0;
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
-  let cost = 0;
-  let cacheReportedPromptTokens = 0;
-  let cacheReportedReadTokens = 0;
-  let hasCacheData = false;
-
-  const add = (usage: UsageLike | undefined) => {
-    if (!usage) return;
-    input += usage.input ?? 0;
-    output += usage.output ?? 0;
-    cacheRead += usage.cacheRead ?? 0;
-    cacheWrite += usage.cacheWrite ?? 0;
-    cost += usage.cost?.total ?? 0;
-  };
+  const usage = createUsageAccumulator({ cacheSupported: options?.cacheSupported });
 
   for (const entry of entries) {
     if (entry.type === "usage") {
-      add(entry.usage);
+      usage.add(entry.usage, false);
     } else if (entry.type === "message" && entry.message?.role === "assistant") {
       turns += 1;
-      if (entry.message.usage) {
-        const u = entry.message.usage;
-        add(u);
-        const reportsCache = u.cacheRead !== undefined || u.cacheWrite !== undefined;
-        if (reportsCache) {
-          const promptTokens = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-          if (promptTokens > 0) {
-            hasCacheData = true;
-            cacheReportedPromptTokens += promptTokens;
-            cacheReportedReadTokens += u.cacheRead ?? 0;
-          }
-        }
-      }
+      usage.add(entry.message.usage, true);
     } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
-      add(entry.message.usage);
+      usage.add(entry.message.usage, false);
     } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-      add(entry.usage);
+      usage.add(entry.usage, false);
     }
   }
 
-  const cacheHitRate = hasCacheData && cacheReportedPromptTokens > 0
-    ? (cacheReportedReadTokens / cacheReportedPromptTokens) * 100
-    : undefined;
+  const totals = usage.snapshot();
 
   return {
     turns,
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    cost,
-    cacheHitRate,
+    input: totals.input,
+    output: totals.output,
+    cacheRead: totals.cacheRead,
+    cacheWrite: totals.cacheWrite,
+    cost: totals.cost,
+    cacheHitRate: totals.cacheHitRate,
     contextTokens: contextUsage?.tokens ?? null,
     contextWindow: contextUsage?.contextWindow ?? fallbackContextWindow,
     contextPercent: contextUsage?.percent ?? null,

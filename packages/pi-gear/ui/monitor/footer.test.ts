@@ -220,7 +220,7 @@ test("renderFooterLine1 displays nested tool activity when nested calls are pres
   });
 
   const line1 = renderFooterLine1(snapshot, mockTheme, 160, 70_000);
-  assert.ok(line1.endsWith("↻ step 2 · ⚙ activity 2 (100%) · ↳ 5++1/1!"), line1);
+  assert.ok(line1.endsWith("↻ step 2 · ⚙ activity 2 (100%) · ↳ 5+ (+1)/1!"), line1);
 });
 
 test("monitor footer renders active team status and toggles on mouse click inside its hit range", () => {

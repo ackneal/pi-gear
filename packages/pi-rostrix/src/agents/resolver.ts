@@ -113,6 +113,17 @@ export function isAgentToolAllowed(name: string, agent: ResolvedAgentDefinition)
     && (agent.parentActiveTools === undefined || agent.parentActiveTools.includes(name));
 }
 
+/** Whether the agent explicitly opted into a concrete tool name (not via wildcard or denylist-only inheritance). */
+export function isAgentToolExplicitlyAllowed(toolName: string, agent: ResolvedAgentDefinition): boolean {
+  if (toolName.includes("*") || !isAgentToolAllowed(toolName, agent)) {
+    return false;
+  }
+  const explicitAllowlist =
+    agent.agentAllowedTools ??
+    (agent.parentActiveTools === undefined ? agent.allowedTools : undefined);
+  return explicitAllowlist?.includes(toolName) === true;
+}
+
 /** Complete skill policy: every allow-list in the inheritance chain must match, denies always win. */
 export function isAgentSkillAllowed(name: string, agent: ResolvedAgentDefinition): boolean {
   return isAllowedByConstraints(name, agent.allowedSkills, agent.skillAllowConstraints, agent.deniedSkills);

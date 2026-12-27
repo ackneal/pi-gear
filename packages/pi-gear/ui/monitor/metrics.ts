@@ -1,11 +1,21 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { SessionEntryLike, UsageLike } from "./state.ts";
+import {
+  createUsageAccumulator,
+  modelSupportsCache,
+  pruneDescendantToolCalls,
+  readSessionEntries,
+  replayNestedToolCalls,
+  type ContentPartLike,
+  type SessionEntryLike,
+  type UsageAccumulator,
+  type UsageLike,
+} from "./state.ts";
 
 const MAX_TOOL_RECORDS = 500;
 const MAX_TURN_RECORDS = 200;
 const MAX_SEEN_IDS = 2048;
 const MAX_INTERVALS = 1000;
-const DEFAULT_MAX_RETAINED_CHILDREN = 64;
+const MAX_BY_TOOL_ENTRIES = 256;
 
 export interface SessionMetricsIdentity {
   readonly sessionId?: string | undefined;
@@ -17,6 +27,7 @@ export interface SessionMetricsIdentity {
 }
 
 export type ToolOutcome = "success" | "error" | "blocked";
+export type UsageSource = "assistant" | "toolResult" | "other";
 
 export interface TimeInterval {
   readonly start: number;
@@ -30,7 +41,7 @@ export interface ToolMetricRecord {
   readonly outcome: ToolOutcome;
   /** Authoritative execute() duration from Pi tool_execution_end.durationMs; absent when tool never ran. */
   readonly durationMs?: number | undefined;
-  /** UTF-8 bytes of tool result content measured at tool_result hook boundary. */
+  /** UTF-8 bytes of tool result content measured at tool_result hook boundary or pre-execution result. */
   readonly resultBytes?: number | undefined;
   readonly startedAtMs: number;
   readonly finishedAtMs: number;
@@ -65,7 +76,7 @@ export interface UsageMetricsSnapshot {
   readonly cacheHitRate?: number | undefined;
   /** Most recent cache-reporting assistant turn hit rate; undefined when unavailable. */
   readonly latestCacheHitRate?: number | undefined;
-  /** Internal denominator preserved for exact weighted aggregation across Main + children. */
+  /** Internal denominator preserved for exact weighted aggregation across benchmark trials. */
   readonly cacheReportedPromptTokens: number;
   readonly cacheReportedReadTokens: number;
 }
@@ -96,33 +107,13 @@ export interface SessionMetricsSnapshot {
     readonly resultBytesTotal: number;
     readonly nestedResultBytesTotal: number;
     readonly byTool: Readonly<Record<string, ToolBreakdownMetrics>>;
+    readonly byNestedTool: Readonly<Record<string, ToolBreakdownMetrics>>;
   };
   readonly usage: UsageMetricsSnapshot;
   readonly compactions: number;
   readonly truncated: boolean;
   readonly recentTurns: readonly TurnMetricRecord[];
   readonly recentTools: readonly ToolMetricRecord[];
-}
-
-export interface AggregatedMetricsSnapshot {
-  readonly main?: SessionMetricsSnapshot | undefined;
-  readonly children: Readonly<Record<string, SessionMetricsSnapshot>>;
-  readonly totals: {
-    readonly wallTimeMs: number;
-    readonly turns: number;
-    readonly abortedTurns: number;
-    readonly outerTools: number;
-    readonly outerToolErrors: number;
-    readonly nestedTools: number;
-    readonly nestedToolErrors: number;
-    readonly nestedPartial: boolean;
-    readonly cumulativeToolDurationMs: number;
-    readonly nestedCumulativeToolDurationMs: number;
-    readonly resultBytesTotal: number;
-    readonly nestedResultBytesTotal: number;
-    readonly compactions: number;
-    readonly usage: UsageMetricsSnapshot;
-  };
 }
 
 interface ActiveToolState {
@@ -140,8 +131,15 @@ interface ActiveTurnState {
   nestedToolCount: number;
 }
 
+interface MutableToolBreakdown {
+  calls: number;
+  errors: number;
+  durationMs: number;
+  resultBytes: number;
+}
+
 export function measureContentBytes(
-  content: readonly { readonly type?: string; readonly text?: string; readonly data?: string }[] | undefined,
+  content: readonly ContentPartLike[] | undefined,
 ): number {
   if (!content || content.length === 0) return 0;
   let total = 0;
@@ -155,7 +153,52 @@ export function measureContentBytes(
   return total;
 }
 
-export function mergeTimeIntervals(intervals: readonly TimeInterval[]): TimeInterval[] {
+function extractResultContent(result: unknown): readonly ContentPartLike[] | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const content = (result as { content?: unknown }).content;
+  return Array.isArray(content) ? (content as readonly ContentPartLike[]) : undefined;
+}
+
+function extractFirstText(content: readonly ContentPartLike[] | undefined): string | undefined {
+  if (!content) return undefined;
+  for (const part of content) {
+    if (part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
+      return part.text;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Classifies a completed tool call consistently across live `tool_execution_end` and transcript replay.
+ *
+ * Pi 1.11.0 leaves `durationMs` undefined whenever `execute()` never ran (pre-execution abort,
+ * schema validation failure, missing tool, or `beforeToolCall` policy block). Known Pi pre-execution
+ * abort/validation/missing-tool messages are classified as `"error"` rather than `"blocked"`.
+ */
+function classifyToolOutcome(
+  isError: boolean,
+  durationMs: number | undefined,
+  content: readonly ContentPartLike[] | undefined,
+): ToolOutcome {
+  if (!isError) return "success";
+  if (durationMs !== undefined) return "error";
+
+  const text = extractFirstText(content)?.trim();
+  if (
+    text !== undefined
+    && (
+      text === "Operation aborted"
+      || /^Validation failed for tool\b/.test(text)
+      || /^Tool\s+(?:"[^"]+"|\S+)\s+not found\b/.test(text)
+    )
+  ) {
+    return "error";
+  }
+  return "blocked";
+}
+
+function mergeTimeIntervals(intervals: readonly TimeInterval[]): TimeInterval[] {
   if (intervals.length === 0) return [];
   const sorted = [...intervals]
     .filter((iv) => iv.end >= iv.start)
@@ -196,10 +239,23 @@ function median(values: readonly number[]): number | undefined {
   return (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function snapshotBreakdownMap(
+  source: ReadonlyMap<string, MutableToolBreakdown>,
+): Record<string, ToolBreakdownMetrics> {
+  const out: Record<string, ToolBreakdownMetrics> = {};
+  for (const [name, stats] of source.entries()) {
+    out[name] = { ...stats };
+  }
+  return out;
+}
+
 export class SessionMetricsObserver {
-  private identity: SessionMetricsIdentity;
+  private readonly identity: SessionMetricsIdentity;
   private readonly now: () => number;
   private readonly includeToolResultUsage: boolean;
+  private readonly explicitCacheSupported: boolean | undefined;
+  private modelCacheSupported = false;
+  private readonly usage: UsageAccumulator;
 
   private agentStartedAtMs: number | undefined;
   private wallTimeMs = 0;
@@ -221,7 +277,8 @@ export class SessionMetricsObserver {
   private completedCriticalPathMs = 0;
   private readonly recentTools: ToolMetricRecord[] = [];
   private readonly recentTurns: TurnMetricRecord[] = [];
-  private readonly byTool = new Map<string, { calls: number; errors: number; durationMs: number; resultBytes: number }>();
+  private readonly byTool = new Map<string, MutableToolBreakdown>();
+  private readonly byNestedTool = new Map<string, MutableToolBreakdown>();
 
   private outerTotal = 0;
   private outerErrors = 0;
@@ -235,34 +292,33 @@ export class SessionMetricsObserver {
   private resultBytesTotal = 0;
   private nestedResultBytesTotal = 0;
 
-  private input = 0;
-  private output = 0;
-  private cacheRead = 0;
-  private cacheWrite = 0;
-  private cost = 0;
-  private cacheReportedPromptTokens = 0;
-  private cacheReportedReadTokens = 0;
-  private latestCacheHitRate: number | undefined;
-
   private compactions = 0;
   private truncated = false;
 
   constructor(options: {
     readonly identity?: SessionMetricsIdentity | undefined;
     readonly now?: (() => number) | undefined;
-    /**
-     * Include usage reported on toolResult messages. Set to false on Main when child sessions
-     * are aggregated separately via SessionMetricsAggregator to avoid double-counting delegated usage.
-     */
+    /** Include usage reported on toolResult messages (default: true). */
     readonly includeToolResultUsage?: boolean | undefined;
+    /** Explicit hint that the active provider/model supports prompt caching. */
+    readonly cacheSupported?: boolean | undefined;
   } = {}) {
     this.identity = { ...options.identity };
     this.now = options.now ?? (() => performance.now());
     this.includeToolResultUsage = options.includeToolResultUsage ?? true;
+    this.explicitCacheSupported = options.cacheSupported;
+    this.usage = createUsageAccumulator({ cacheSupported: this.effectiveCacheSupported() });
   }
 
-  setIdentity(patch: Partial<SessionMetricsIdentity>): void {
-    this.identity = { ...this.identity, ...patch };
+  private effectiveCacheSupported(): boolean {
+    return this.explicitCacheSupported ?? this.modelCacheSupported;
+  }
+
+  setModelCacheSupported(supported: boolean): void {
+    this.modelCacheSupported = supported;
+    if (this.explicitCacheSupported === undefined) {
+      this.usage.setCacheSupported(supported);
+    }
   }
 
   onAgentStart(now = this.now()): void {
@@ -272,10 +328,17 @@ export class SessionMetricsObserver {
   }
 
   onAgentEnd(now = this.now()): void {
+    if (this.activeTurn) {
+      this.onTurnEnd(true, now);
+    } else if (this.toolIntervals.length > 0) {
+      this.completedCriticalPathMs += computeCriticalPathMs(this.toolIntervals);
+      this.toolIntervals.length = 0;
+    }
+
     if (this.agentStartedAtMs !== undefined) {
       const end = Math.max(this.agentStartedAtMs, now);
       this.wallTimeMs += end - this.agentStartedAtMs;
-      this.pushBounded(this.agentSpans, { start: this.agentStartedAtMs, end }, MAX_TURN_RECORDS);
+      this.recordAgentSpan({ start: this.agentStartedAtMs, end });
       this.agentStartedAtMs = undefined;
     }
     this.clearActive();
@@ -343,24 +406,11 @@ export class SessionMetricsObserver {
     this.pushBounded(this.firstDeltas, deltaMs, MAX_TURN_RECORDS);
   }
 
-  onUsage(usage: UsageLike | undefined, isAssistantTurn: boolean): void {
+  onUsage(usage: UsageLike | undefined, source: boolean | UsageSource): void {
     if (!usage) return;
-    this.input += usage.input ?? 0;
-    this.output += usage.output ?? 0;
-    this.cacheRead += usage.cacheRead ?? 0;
-    this.cacheWrite += usage.cacheWrite ?? 0;
-    this.cost += usage.cost?.total ?? 0;
-
-    if (!isAssistantTurn) return;
-    const reportsCache = usage.cacheRead !== undefined || usage.cacheWrite !== undefined;
-    if (!reportsCache) return;
-
-    const promptTokens = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-    if (promptTokens <= 0) return;
-
-    this.cacheReportedPromptTokens += promptTokens;
-    this.cacheReportedReadTokens += usage.cacheRead ?? 0;
-    this.latestCacheHitRate = ((usage.cacheRead ?? 0) / promptTokens) * 100;
+    if (source === "toolResult" && !this.includeToolResultUsage) return;
+    const isAssistantTurn = source === true || source === "assistant";
+    this.usage.add(usage, isAssistantTurn);
   }
 
   onToolExecutionStart(
@@ -384,7 +434,7 @@ export class SessionMetricsObserver {
     readonly toolCallId: string;
     readonly toolName: string;
     readonly parentToolCallId?: string | undefined;
-    readonly content?: readonly { readonly type?: string; readonly text?: string; readonly data?: string }[] | undefined;
+    readonly content?: readonly ContentPartLike[] | undefined;
   }): void {
     const bytes = measureContentBytes(event.content);
     this.pendingResultBytes.set(event.toolCallId, bytes);
@@ -401,6 +451,7 @@ export class SessionMetricsObserver {
       readonly isError: boolean;
       readonly durationMs?: number | undefined;
       readonly parentToolCallId?: string | undefined;
+      readonly result?: unknown;
     },
     now = this.now(),
   ): void {
@@ -408,24 +459,24 @@ export class SessionMetricsObserver {
     this.activeTools.delete(event.toolCallId);
     const parentToolCallId = event.parentToolCallId ?? active?.parentToolCallId;
 
-    if (parentToolCallId === undefined) {
-      this.pruneOrphanedNested(event.toolCallId);
-    }
+    pruneDescendantToolCalls(this.activeTools, event.toolCallId, (id) => {
+      this.pendingResultBytes.delete(id);
+    });
 
     if (!this.rememberCompletedId(event.toolCallId)) return;
 
     const startedAtMs = active?.startedAtMs ?? now;
     const finishedAtMs = now;
     const durationMs = event.durationMs;
-    const resultBytes = this.pendingResultBytes.get(event.toolCallId);
+    const fallbackContent = extractResultContent(event.result);
+    let resultBytes = this.pendingResultBytes.get(event.toolCallId);
     this.pendingResultBytes.delete(event.toolCallId);
+    if (resultBytes === undefined && fallbackContent !== undefined) {
+      resultBytes = measureContentBytes(fallbackContent);
+    }
 
-    const isBlocked = event.isError && durationMs === undefined;
-    const outcome: ToolOutcome = isBlocked
-      ? "blocked"
-      : event.isError
-        ? "error"
-        : "success";
+    const outcome = classifyToolOutcome(event.isError, durationMs, fallbackContent);
+    const isBlocked = outcome === "blocked";
 
     if (parentToolCallId !== undefined) {
       this.nestedTotal += 1;
@@ -436,6 +487,13 @@ export class SessionMetricsObserver {
       }
       if (resultBytes !== undefined) this.nestedResultBytesTotal += resultBytes;
       if (this.activeTurn) this.activeTurn.nestedToolCount += 1;
+      this.addToolBreakdown(
+        this.byNestedTool,
+        event.toolName,
+        outcome !== "success",
+        durationMs ?? 0,
+        resultBytes ?? 0,
+      );
     } else {
       this.outerTotal += 1;
       if (event.isError) this.outerErrors += 1;
@@ -443,19 +501,23 @@ export class SessionMetricsObserver {
       if (durationMs !== undefined && durationMs >= 0) {
         this.cumulativeDurationMs += durationMs;
       }
-      if (active !== undefined) {
-        this.pushBounded(this.toolIntervals, { start: startedAtMs, end: finishedAtMs }, MAX_INTERVALS);
+      if (active !== undefined && durationMs !== undefined) {
+        if (this.toolIntervals.length >= MAX_INTERVALS) {
+          this.completedCriticalPathMs += computeCriticalPathMs(this.toolIntervals);
+          this.toolIntervals.length = 0;
+        }
+        this.toolIntervals.push({ start: startedAtMs, end: finishedAtMs });
       }
       if (resultBytes !== undefined) this.resultBytesTotal += resultBytes;
       if (this.activeTurn) this.activeTurn.toolCount += 1;
+      this.addToolBreakdown(
+        this.byTool,
+        event.toolName,
+        outcome !== "success",
+        durationMs ?? 0,
+        resultBytes ?? 0,
+      );
     }
-
-    this.addToolBreakdown(
-      event.toolName,
-      outcome !== "success",
-      durationMs ?? 0,
-      resultBytes ?? 0,
-    );
 
     this.pushBounded(
       this.recentTools,
@@ -473,11 +535,17 @@ export class SessionMetricsObserver {
     );
   }
 
-  onCompaction(): void {
+  onCompaction(usage?: UsageLike): void {
     this.compactions += 1;
+    if (usage) {
+      this.onUsage(usage, "other");
+    }
   }
 
-  resetFromEntries(entries: readonly SessionEntryLike[]): void {
+  resetFromEntries(
+    entries: readonly SessionEntryLike[],
+    options?: { readonly cacheSupported?: boolean | undefined },
+  ): void {
     this.agentStartedAtMs = undefined;
     this.wallTimeMs = 0;
     this.agentSpans.length = 0;
@@ -493,6 +561,7 @@ export class SessionMetricsObserver {
     this.recentTools.length = 0;
     this.recentTurns.length = 0;
     this.byTool.clear();
+    this.byNestedTool.clear();
     this.firstDeltas.length = 0;
 
     this.turns = 0;
@@ -510,57 +579,66 @@ export class SessionMetricsObserver {
     this.cumulativeDurationMs = 0;
     this.resultBytesTotal = 0;
     this.nestedResultBytesTotal = 0;
-    this.input = 0;
-    this.output = 0;
-    this.cacheRead = 0;
-    this.cacheWrite = 0;
-    this.cost = 0;
-    this.cacheReportedPromptTokens = 0;
-    this.cacheReportedReadTokens = 0;
-    this.latestCacheHitRate = undefined;
+    this.usage.reset(options?.cacheSupported ?? this.effectiveCacheSupported());
     this.compactions = 0;
     this.truncated = false;
 
     for (const entry of entries) {
       if (entry.type === "usage") {
-        this.onUsage(entry.usage, false);
+        this.onUsage(entry.usage, "other");
       } else if (entry.type === "compaction") {
-        this.compactions += 1;
-        this.onUsage(entry.usage, false);
+        this.onCompaction(entry.usage);
       } else if (entry.type === "branch_summary") {
-        this.onUsage(entry.usage, false);
+        this.onUsage(entry.usage, "other");
       } else if (entry.type === "message" && entry.message?.role === "assistant") {
         this.turns += 1;
-        this.onUsage(entry.message.usage, true);
+        if (entry.message.stopReason === "aborted") {
+          this.abortedTurns += 1;
+        }
+        this.onUsage(entry.message.usage, "assistant");
       } else if (entry.type === "message" && entry.message?.role === "toolResult") {
-        if (this.includeToolResultUsage && entry.message.usage) {
-          this.onUsage(entry.message.usage, false);
+        if (entry.message.usage) {
+          this.onUsage(entry.message.usage, "toolResult");
         }
         if (entry.message.toolName) {
           this.outerTotal += 1;
           const isError = Boolean(entry.message.isError);
-          if (isError) this.outerErrors += 1;
-          this.addToolBreakdown(entry.message.toolName, isError, 0, 0);
+          const durationMs =
+            typeof entry.message.durationMs === "number" && entry.message.durationMs >= 0
+              ? entry.message.durationMs
+              : undefined;
+          const content = Array.isArray(entry.message.content) ? entry.message.content : undefined;
+          const resultBytes = content ? measureContentBytes(content) : 0;
+          const outcome = classifyToolOutcome(isError, durationMs, content);
 
-          const nested = entry.message.nestedCalls;
-          if (nested) {
-            if (nested.complete === false) this.nestedPartial = true;
-            for (const call of nested.calls ?? []) {
-              if (call.status === "unfinished") {
-                this.nestedPartial = true;
-                continue;
-              }
+          if (isError) this.outerErrors += 1;
+          if (outcome === "blocked") this.outerBlocked += 1;
+          if (durationMs !== undefined) this.cumulativeDurationMs += durationMs;
+          this.resultBytesTotal += resultBytes;
+          this.addToolBreakdown(
+            this.byTool,
+            entry.message.toolName,
+            isError,
+            durationMs ?? 0,
+            resultBytes,
+          );
+
+          replayNestedToolCalls(entry.message.nestedCalls, {
+            onPartial: () => {
+              this.nestedPartial = true;
+            },
+            onCompleted: (call) => {
               this.nestedTotal += 1;
               const callError = call.status === "error";
               if (callError) this.nestedErrors += 1;
-              if (typeof call.durationMs === "number" && call.durationMs >= 0) {
-                this.nestedCumulativeDurationMs += call.durationMs;
-              }
+              const callDuration =
+                typeof call.durationMs === "number" && call.durationMs >= 0 ? call.durationMs : 0;
+              this.nestedCumulativeDurationMs += callDuration;
               if (call.name) {
-                this.addToolBreakdown(call.name, callError, call.durationMs ?? 0, 0);
+                this.addToolBreakdown(this.byNestedTool, call.name, callError, callDuration, 0);
               }
-            }
-          }
+            },
+          });
         }
       }
     }
@@ -574,14 +652,7 @@ export class SessionMetricsObserver {
     if (this.agentStartedAtMs !== undefined) {
       activeSpans.push({ start: this.agentStartedAtMs, end: Math.max(this.agentStartedAtMs, now) });
     }
-    const cacheHitRate = this.cacheReportedPromptTokens > 0
-      ? (this.cacheReportedReadTokens / this.cacheReportedPromptTokens) * 100
-      : undefined;
-
-    const byToolObj: Record<string, ToolBreakdownMetrics> = {};
-    for (const [name, stats] of this.byTool.entries()) {
-      byToolObj[name] = { ...stats };
-    }
+    const usage = this.usage.snapshot();
 
     return {
       identity: { ...this.identity },
@@ -608,18 +679,21 @@ export class SessionMetricsObserver {
         criticalPathDurationMs: this.completedCriticalPathMs + computeCriticalPathMs(this.toolIntervals),
         resultBytesTotal: this.resultBytesTotal,
         nestedResultBytesTotal: this.nestedResultBytesTotal,
-        byTool: byToolObj,
+        byTool: snapshotBreakdownMap(this.byTool),
+        byNestedTool: snapshotBreakdownMap(this.byNestedTool),
       },
       usage: {
-        input: this.input,
-        output: this.output,
-        cacheRead: this.cacheRead,
-        cacheWrite: this.cacheWrite,
-        cost: this.cost,
-        ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
-        ...(this.latestCacheHitRate !== undefined ? { latestCacheHitRate: this.latestCacheHitRate } : {}),
-        cacheReportedPromptTokens: this.cacheReportedPromptTokens,
-        cacheReportedReadTokens: this.cacheReportedReadTokens,
+        input: usage.input,
+        output: usage.output,
+        cacheRead: usage.cacheRead,
+        cacheWrite: usage.cacheWrite,
+        cost: usage.cost,
+        ...(usage.cacheHitRate !== undefined ? { cacheHitRate: usage.cacheHitRate } : {}),
+        ...(usage.latestCacheHitRate !== undefined
+          ? { latestCacheHitRate: usage.latestCacheHitRate }
+          : {}),
+        cacheReportedPromptTokens: usage.cacheReportedPromptTokens,
+        cacheReportedReadTokens: usage.cacheReportedReadTokens,
       },
       compactions: this.compactions,
       truncated: this.truncated,
@@ -628,17 +702,16 @@ export class SessionMetricsObserver {
     };
   }
 
-  toJsonlLine(now = this.now()): string {
-    return JSON.stringify(this.snapshot(now));
-  }
-
-  private pruneOrphanedNested(parentToolCallId: string): void {
-    for (const [id, entry] of this.activeTools.entries()) {
-      if (entry.parentToolCallId === parentToolCallId) {
-        this.activeTools.delete(id);
-        this.pendingResultBytes.delete(id);
-      }
+  private recordAgentSpan(span: TimeInterval): void {
+    const prev = this.agentSpans[this.agentSpans.length - 1];
+    if (prev && span.start <= prev.end) {
+      this.agentSpans[this.agentSpans.length - 1] = {
+        start: prev.start,
+        end: Math.max(prev.end, span.end),
+      };
+      return;
     }
+    this.pushBounded(this.agentSpans, span, MAX_TURN_RECORDS);
   }
 
   private rememberCompletedId(toolCallId: string): boolean {
@@ -651,21 +724,31 @@ export class SessionMetricsObserver {
     return true;
   }
 
-  private addToolBreakdown(toolName: string, isError: boolean, durationMs: number, resultBytes: number): void {
-    const existing = this.byTool.get(toolName);
+  private addToolBreakdown(
+    target: Map<string, MutableToolBreakdown>,
+    toolName: string,
+    isError: boolean,
+    durationMs: number,
+    resultBytes: number,
+  ): void {
+    const existing = target.get(toolName);
     if (existing) {
       existing.calls += 1;
       if (isError) existing.errors += 1;
       existing.durationMs += Math.max(0, durationMs);
       existing.resultBytes += Math.max(0, resultBytes);
-    } else {
-      this.byTool.set(toolName, {
-        calls: 1,
-        errors: isError ? 1 : 0,
-        durationMs: Math.max(0, durationMs),
-        resultBytes: Math.max(0, resultBytes),
-      });
+      return;
     }
+    if (target.size >= MAX_BY_TOOL_ENTRIES) {
+      this.truncated = true;
+      return;
+    }
+    target.set(toolName, {
+      calls: 1,
+      errors: isError ? 1 : 0,
+      durationMs: Math.max(0, durationMs),
+      resultBytes: Math.max(0, resultBytes),
+    });
   }
 
   private pushBounded<T>(target: T[], item: T, limit: number): void {
@@ -677,257 +760,28 @@ export class SessionMetricsObserver {
   }
 }
 
-interface CompactedChildTotals {
-  wallTimeMsFallbackMax: number;
-  turns: number;
-  abortedTurns: number;
-  outerTools: number;
-  outerToolErrors: number;
-  nestedTools: number;
-  nestedToolErrors: number;
-  nestedPartial: boolean;
-  cumulativeToolDurationMs: number;
-  nestedCumulativeToolDurationMs: number;
-  resultBytesTotal: number;
-  nestedResultBytesTotal: number;
-  compactions: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  cacheReportedPromptTokens: number;
-  cacheReportedReadTokens: number;
-}
-
-/**
- * Aggregates Main and child session metrics into combined totals.
- *
- * When aggregating Main alongside child sessions, attach Main's observer with
- * `includeToolResultUsage: false` so delegated `toolResult.usage` is not double-counted
- * with the child sessions' own assistant usage.
- */
-export class SessionMetricsAggregator {
-  private mainSnapshot: SessionMetricsSnapshot | undefined;
-  private readonly childSnapshots = new Map<string, SessionMetricsSnapshot>();
-  private readonly strippedChildren = new Map<string, SessionMetricsSnapshot>();
-  private readonly maxRetainedChildren: number;
-  private compactedSpans: TimeInterval[] = [];
-  private readonly compacted: CompactedChildTotals = {
-    wallTimeMsFallbackMax: 0,
-    turns: 0,
-    abortedTurns: 0,
-    outerTools: 0,
-    outerToolErrors: 0,
-    nestedTools: 0,
-    nestedToolErrors: 0,
-    nestedPartial: false,
-    cumulativeToolDurationMs: 0,
-    nestedCumulativeToolDurationMs: 0,
-    resultBytesTotal: 0,
-    nestedResultBytesTotal: 0,
-    compactions: 0,
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cost: 0,
-    cacheReportedPromptTokens: 0,
-    cacheReportedReadTokens: 0,
-  };
-
-  constructor(options: { readonly maxRetainedChildren?: number | undefined } = {}) {
-    const requested = options.maxRetainedChildren ?? DEFAULT_MAX_RETAINED_CHILDREN;
-    this.maxRetainedChildren = Math.max(1, Math.floor(requested));
-  }
-
-  setMain(snapshot: SessionMetricsSnapshot): void {
-    this.mainSnapshot = snapshot;
-  }
-
-  setChild(childKey: string, snapshot: SessionMetricsSnapshot): void {
-    this.childSnapshots.delete(childKey);
-    this.strippedChildren.delete(childKey);
-    this.childSnapshots.set(childKey, snapshot);
-
-    while (this.childSnapshots.size > this.maxRetainedChildren) {
-      const oldestKey = this.childSnapshots.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = this.childSnapshots.get(oldestKey);
-      this.childSnapshots.delete(oldestKey);
-      if (oldest) {
-        // Retain a detail-stripped scalar snapshot by key instead of folding an active
-        // child into compacted totals, so later cumulative updates for the same childKey
-        // replace rather than double-count.
-        this.strippedChildren.set(oldestKey, {
-          ...oldest,
-          truncated: true,
-          recentTurns: [],
-          recentTools: [],
-        });
-      }
-    }
-  }
-
-  /** Fold an explicitly finished child into scalar compacted totals and release its key. */
-  compactChild(childKey: string): void {
-    const snapshot = this.childSnapshots.get(childKey) ?? this.strippedChildren.get(childKey);
-    if (!snapshot) return;
-    this.childSnapshots.delete(childKey);
-    this.strippedChildren.delete(childKey);
-    this.foldIntoCompacted(snapshot);
-  }
-
-  removeChild(childKey: string): void {
-    this.childSnapshots.delete(childKey);
-    this.strippedChildren.delete(childKey);
-  }
-
-  snapshot(): AggregatedMetricsSnapshot {
-    const all: SessionMetricsSnapshot[] = [];
-    if (this.mainSnapshot) all.push(this.mainSnapshot);
-    const children: Record<string, SessionMetricsSnapshot> = {};
-    for (const [key, value] of this.childSnapshots.entries()) {
-      children[key] = value;
-      all.push(value);
-    }
-    for (const value of this.strippedChildren.values()) {
-      all.push(value);
-    }
-
-    const spans: TimeInterval[] = [...this.compactedSpans];
-    let fallbackMaxWallMs = this.compacted.wallTimeMsFallbackMax;
-    let turns = this.compacted.turns;
-    let abortedTurns = this.compacted.abortedTurns;
-    let outerTools = this.compacted.outerTools;
-    let outerToolErrors = this.compacted.outerToolErrors;
-    let nestedTools = this.compacted.nestedTools;
-    let nestedToolErrors = this.compacted.nestedToolErrors;
-    let nestedPartial = this.compacted.nestedPartial;
-    let cumulativeToolDurationMs = this.compacted.cumulativeToolDurationMs;
-    let nestedCumulativeToolDurationMs = this.compacted.nestedCumulativeToolDurationMs;
-    let resultBytesTotal = this.compacted.resultBytesTotal;
-    let nestedResultBytesTotal = this.compacted.nestedResultBytesTotal;
-    let compactions = this.compacted.compactions;
-    let input = this.compacted.input;
-    let output = this.compacted.output;
-    let cacheRead = this.compacted.cacheRead;
-    let cacheWrite = this.compacted.cacheWrite;
-    let cost = this.compacted.cost;
-    let cacheReportedPromptTokens = this.compacted.cacheReportedPromptTokens;
-    let cacheReportedReadTokens = this.compacted.cacheReportedReadTokens;
-
-    for (const item of all) {
-      if (item.activeSpans && item.activeSpans.length > 0) {
-        spans.push(...item.activeSpans);
-      }
-      fallbackMaxWallMs = Math.max(fallbackMaxWallMs, item.wallTimeMs);
-      turns += item.turns;
-      abortedTurns += item.abortedTurns;
-      outerTools += item.tools.outerTotal;
-      outerToolErrors += item.tools.outerErrors;
-      nestedTools += item.tools.nestedTotal;
-      nestedToolErrors += item.tools.nestedErrors;
-      if (item.tools.nestedPartial) nestedPartial = true;
-      cumulativeToolDurationMs += item.tools.cumulativeDurationMs;
-      nestedCumulativeToolDurationMs += item.tools.nestedCumulativeDurationMs;
-      resultBytesTotal += item.tools.resultBytesTotal;
-      nestedResultBytesTotal += item.tools.nestedResultBytesTotal;
-      compactions += item.compactions;
-      input += item.usage.input;
-      output += item.usage.output;
-      cacheRead += item.usage.cacheRead;
-      cacheWrite += item.usage.cacheWrite;
-      cost += item.usage.cost;
-      cacheReportedPromptTokens += item.usage.cacheReportedPromptTokens;
-      cacheReportedReadTokens += item.usage.cacheReportedReadTokens;
-    }
-
-    const wallTimeMs = spans.length > 0
-      ? computeCriticalPathMs(spans)
-      : this.mainSnapshot
-        ? this.mainSnapshot.wallTimeMs
-        : fallbackMaxWallMs;
-
-    const cacheHitRate = cacheReportedPromptTokens > 0
-      ? (cacheReportedReadTokens / cacheReportedPromptTokens) * 100
-      : undefined;
-
-    return {
-      ...(this.mainSnapshot ? { main: this.mainSnapshot } : {}),
-      children,
-      totals: {
-        wallTimeMs,
-        turns,
-        abortedTurns,
-        outerTools,
-        outerToolErrors,
-        nestedTools,
-        nestedToolErrors,
-        nestedPartial,
-        cumulativeToolDurationMs,
-        nestedCumulativeToolDurationMs,
-        resultBytesTotal,
-        nestedResultBytesTotal,
-        compactions,
-        usage: {
-          input,
-          output,
-          cacheRead,
-          cacheWrite,
-          cost,
-          ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
-          cacheReportedPromptTokens,
-          cacheReportedReadTokens,
-        },
-      },
-    };
-  }
-
-  private foldIntoCompacted(item: SessionMetricsSnapshot): void {
-    if (item.activeSpans && item.activeSpans.length > 0) {
-      this.compactedSpans = mergeTimeIntervals([...this.compactedSpans, ...item.activeSpans]);
-    }
-    this.compacted.wallTimeMsFallbackMax = Math.max(this.compacted.wallTimeMsFallbackMax, item.wallTimeMs);
-    this.compacted.turns += item.turns;
-    this.compacted.abortedTurns += item.abortedTurns;
-    this.compacted.outerTools += item.tools.outerTotal;
-    this.compacted.outerToolErrors += item.tools.outerErrors;
-    this.compacted.nestedTools += item.tools.nestedTotal;
-    this.compacted.nestedToolErrors += item.tools.nestedErrors;
-    if (item.tools.nestedPartial) this.compacted.nestedPartial = true;
-    this.compacted.cumulativeToolDurationMs += item.tools.cumulativeDurationMs;
-    this.compacted.nestedCumulativeToolDurationMs += item.tools.nestedCumulativeDurationMs;
-    this.compacted.resultBytesTotal += item.tools.resultBytesTotal;
-    this.compacted.nestedResultBytesTotal += item.tools.nestedResultBytesTotal;
-    this.compacted.compactions += item.compactions;
-    this.compacted.input += item.usage.input;
-    this.compacted.output += item.usage.output;
-    this.compacted.cacheRead += item.usage.cacheRead;
-    this.compacted.cacheWrite += item.usage.cacheWrite;
-    this.compacted.cost += item.usage.cost;
-    this.compacted.cacheReportedPromptTokens += item.usage.cacheReportedPromptTokens;
-    this.compacted.cacheReportedReadTokens += item.usage.cacheReportedReadTokens;
-  }
-}
-
-export interface AttachSessionMetricsOptions {
-  /**
-   * Include usage reported on toolResult messages (default: true).
-   * Set to false on Main when child sessions are aggregated separately via SessionMetricsAggregator.
-   */
-  readonly includeToolResultUsage?: boolean | undefined;
-}
-
 export function attachSessionMetrics(
   pi: ExtensionAPI,
   observer: SessionMetricsObserver,
-  options: AttachSessionMetricsOptions = {},
 ): void {
-  const includeToolResultUsage = options.includeToolResultUsage ?? true;
+  const syncModelCacheSupport = (
+    ctx?: {
+      readonly model?: {
+        readonly cost?: {
+          readonly cacheRead?: number | undefined;
+          readonly cacheWrite?: number | undefined;
+        } | undefined;
+      } | undefined;
+    },
+  ) => {
+    if (ctx?.model !== undefined) {
+      observer.setModelCacheSupported(modelSupportsCache(ctx.model));
+    }
+  };
 
   pi.on("session_start", (_event, ctx) => {
-    observer.resetFromEntries(ctx.sessionManager.getEntries() as readonly SessionEntryLike[]);
+    syncModelCacheSupport(ctx);
+    observer.resetFromEntries(readSessionEntries(ctx.sessionManager));
   });
 
   pi.on("agent_start", () => {
@@ -951,12 +805,13 @@ export function attachSessionMetrics(
     observer.onMessageUpdate(event);
   });
 
-  pi.on("message_end", (event) => {
+  pi.on("message_end", (event, ctx) => {
+    syncModelCacheSupport(ctx);
     const message = event.message as { role?: string; usage?: UsageLike } | undefined;
     if (message?.role === "assistant") {
-      observer.onUsage(message.usage, true);
-    } else if (includeToolResultUsage && message?.role === "toolResult" && message.usage) {
-      observer.onUsage(message.usage, false);
+      observer.onUsage(message.usage, "assistant");
+    } else if (message?.role === "toolResult" && message.usage) {
+      observer.onUsage(message.usage, "toolResult");
     }
   });
 
@@ -972,11 +827,12 @@ export function attachSessionMetrics(
     observer.onToolExecutionEnd(event);
   });
 
-  pi.on("session_compact", () => {
-    observer.onCompaction();
+  pi.on("session_compact", (event) => {
+    observer.onCompaction(event?.compactionEntry?.usage);
   });
 
   pi.on("session_tree", (_event, ctx) => {
-    observer.resetFromEntries(ctx.sessionManager.getEntries() as readonly SessionEntryLike[]);
+    syncModelCacheSupport(ctx);
+    observer.resetFromEntries(readSessionEntries(ctx.sessionManager));
   });
 }

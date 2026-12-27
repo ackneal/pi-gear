@@ -128,13 +128,25 @@ export function sanitizeBenchmarkError(raw: string, maxLength = MAX_ERROR_MESSAG
     .trim();
 
   const redacted = collapsed
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, "$1 [redacted]")
-    .replace(/\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
-    .replace(/\b(token|api[_-]?key|secret|password|authorization)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
-    .replace(/(?:~\/|\/(?:Users|home|tmp|var|etc|private|opt)\/|(?<![A-Za-z0-9])[A-Za-z]:\\)[^\s"'`,;)\]}]+/g, "[path]");
+    .replace(/(https?:\/\/)[^/\s@?#]+@/gi, "$1[redacted]@")
+    .replace(/\bauthorization\s*[:=]\s*(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s,;]+/gi, "Authorization=[redacted]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
+    .replace(
+      /\b(?:(?:sk|pk|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AIza)[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{10,})/g,
+      "[redacted]",
+    )
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, "[redacted]")
+    .replace(/\b(token|api[_-]?key|secret|password)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
+    .replace(
+      /(?<![A-Za-z0-9])(?:~\/|\/(?:Users|home|tmp|var|etc|private|opt|Volumes|root|mnt|srv)\/|[A-Za-z]:\\)[^\s"'`,;)\]}]+/g,
+      "[path]",
+    );
 
-  if (redacted.length <= maxLength) return redacted;
-  return `${redacted.slice(0, Math.max(0, maxLength - 3))}...`;
+  const limit = Math.max(0, maxLength);
+  if (redacted.length <= limit) return redacted;
+  if (limit <= 3) return redacted.slice(0, limit);
+  return `${redacted.slice(0, limit - 3)}...`;
 }
 
 function normalizeActiveTools(tools: readonly string[]): readonly string[] {
@@ -157,7 +169,12 @@ export async function runBenchmarkTrial(
   try {
     metrics = await execute(fixture);
   } catch (error) {
-    const partialMetrics = getPartialMetrics?.();
+    let partialMetrics: SessionMetricsSnapshot | undefined;
+    try {
+      partialMetrics = getPartialMetrics?.();
+    } catch {
+      partialMetrics = undefined;
+    }
     return {
       taskId: fixture.id,
       category: fixture.category,
@@ -165,7 +182,7 @@ export async function runBenchmarkTrial(
       environment: normalizedEnvironment,
       passed: false,
       ...(partialMetrics !== undefined ? { metrics: partialMetrics } : {}),
-      error: error instanceof Error ? error.message : String(error),
+      error: sanitizeBenchmarkError(error instanceof Error ? error.message : String(error)),
     };
   }
 
@@ -187,7 +204,7 @@ export async function runBenchmarkTrial(
       environment: normalizedEnvironment,
       passed: false,
       metrics,
-      error: `verify failed: ${error instanceof Error ? error.message : String(error)}`,
+      error: sanitizeBenchmarkError(`verify failed: ${error instanceof Error ? error.message : String(error)}`),
     };
   }
 }
@@ -225,6 +242,7 @@ export function summarizeBenchmarkTrials(
         t.metrics !== undefined,
     );
     const measuredSampleSize = measured.length;
+    const measuredPassedCount = measured.filter((t) => t.passed).length;
     const unmeasuredErrorCount = sampleSize - measuredSampleSize;
     const wallTimes = measured.map((t) => t.metrics.wallTimeMs);
     const totalWallTimeMs = wallTimes.reduce((acc, v) => acc + v, 0);
@@ -249,9 +267,9 @@ export function summarizeBenchmarkTrials(
       wallTimeMedianMs: wallTimes.length > 0 ? percentile(wallTimes, 50) : null,
       wallTimeP95Ms: wallTimes.length > 0 ? percentile(wallTimes, 95) : null,
       wallTimeMaxMs: wallTimes.length > 0 ? Math.max(...wallTimes) : null,
-      wallTimePerSuccessMs: passedCount > 0 && measuredSampleSize > 0 ? totalWallTimeMs / passedCount : null,
+      wallTimePerSuccessMs: measuredPassedCount > 0 ? totalWallTimeMs / measuredPassedCount : null,
       totalCost,
-      costPerSuccess: passedCount > 0 && measuredSampleSize > 0 ? totalCost / passedCount : null,
+      costPerSuccess: measuredPassedCount > 0 ? totalCost / measuredPassedCount : null,
       totalTurns: measured.reduce((acc, t) => acc + t.metrics.turns, 0),
       totalOuterTools: measured.reduce((acc, t) => acc + t.metrics.tools.outerTotal, 0),
       totalNestedTools: measured.reduce((acc, t) => acc + t.metrics.tools.nestedTotal, 0),

@@ -4,12 +4,12 @@ import type { Runtime } from "pi-rostrix";
 import type { TeamWidgetController } from "../../team/index.ts";
 import { createMonitorFooterComponent } from "./footer.ts";
 import { readWorkspaceGitSnapshot } from "./git-status.ts";
-import { attachSessionMetrics, SessionMetricsObserver } from "./metrics.ts";
 import {
   createMonitorState,
+  modelSupportsCache,
+  readSessionEntries,
   summarizeSessionUsage,
   type MonitorSnapshot,
-  type SessionEntryLike,
   type SessionUsageSnapshot,
   type TeamStatusSnapshot,
 } from "./state.ts";
@@ -19,19 +19,13 @@ export interface WorkspaceMonitorServices {
   readonly team?: TeamWidgetController | undefined;
 }
 
-export interface WorkspaceMonitorHandle {
-  readonly metrics: SessionMetricsObserver;
-}
-
 const MUTATING_TOOLS = new Set(["write", "edit", "bash"]);
 
 export function setupWorkspaceMonitor(
   pi: ExtensionAPI,
   services: WorkspaceMonitorServices,
-): WorkspaceMonitorHandle {
+): void {
   const state = createMonitorState();
-  const metrics = new SessionMetricsObserver({ identity: { role: "main" } });
-  attachSessionMetrics(pi, metrics);
   let currentCtx: ExtensionContext | undefined;
   let currentTui: TUI | undefined;
   let branchUnsubscribe: (() => void) | undefined;
@@ -60,11 +54,12 @@ export function setupWorkspaceMonitor(
     cachedActiveAgentId = services.runtime.getActiveAgent()?.id ?? "default";
     if (!ctx) return;
 
-    const entries = ctx.sessionManager.getEntries() as readonly SessionEntryLike[];
+    const entries = readSessionEntries(ctx.sessionManager);
     cachedSessionUsage = summarizeSessionUsage(
       entries,
       ctx.getContextUsage(),
       ctx.model?.contextWindow ?? 0,
+      { cacheSupported: modelSupportsCache(ctx.model) },
     );
   };
 
@@ -214,9 +209,7 @@ export function setupWorkspaceMonitor(
       };
     });
 
-    state.toolTracker.resetFromEntries(
-      ctx.sessionManager.getEntries() as readonly SessionEntryLike[],
-    );
+    state.toolTracker.resetFromEntries(readSessionEntries(ctx.sessionManager));
     refreshSessionCache(ctx);
     tasksUnsubscribe = services.runtime.tasks.subscribe("*", () => {
       syncTicker();
@@ -236,9 +229,7 @@ export function setupWorkspaceMonitor(
 
   pi.on("session_tree", (_event, ctx) => {
     currentCtx = ctx;
-    state.toolTracker.resetFromEntries(
-      ctx.sessionManager.getEntries() as readonly SessionEntryLike[],
-    );
+    state.toolTracker.resetFromEntries(readSessionEntries(ctx.sessionManager));
     refreshSessionCache(ctx);
     void refreshGit();
     requestRender();
@@ -285,6 +276,4 @@ export function setupWorkspaceMonitor(
     disposeUi(true);
     currentCtx = undefined;
   });
-
-  return { metrics };
 }

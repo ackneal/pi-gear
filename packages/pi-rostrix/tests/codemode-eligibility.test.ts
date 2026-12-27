@@ -13,7 +13,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { AgentRegistry } from "../src/agents/registry.ts";
-import { AgentResolver } from "../src/agents/resolver.ts";
+import { AgentResolver, isAgentToolExplicitlyAllowed } from "../src/agents/resolver.ts";
 import {
   deriveAuthorizedMcpServerConfig,
   InProcessSubagentRunner,
@@ -32,6 +32,89 @@ const TEST_MODEL = {
   contextWindow: 128_000,
   maxTokens: 4096,
 } as const;
+
+test("isAgentToolExplicitlyAllowed requires concrete agent allowlist opt-in and passing policy", async (t) => {
+  const cases = [
+    {
+      name: "explicit concrete allowlist opt-in returns true",
+      toolName: "codemode",
+      def: agent({ allowedTools: ["read", "codemode"], agentAllowedTools: ["read", "codemode"] }),
+      expected: true,
+    },
+    {
+      name: "explicit allowlist without agentAllowedTools and without parentActiveTools returns true",
+      toolName: "tool_search",
+      def: agent({ allowedTools: ["read", "tool_search"] }),
+      expected: true,
+    },
+    {
+      name: "wildcard allowlist does not count as explicit opt-in",
+      toolName: "codemode",
+      def: agent({ allowedTools: ["*"], agentAllowedTools: ["*"] }),
+      expected: false,
+    },
+    {
+      name: "prefix wildcard allowlist does not count as explicit opt-in",
+      toolName: "codemode",
+      def: agent({ allowedTools: ["code*"], agentAllowedTools: ["code*"] }),
+      expected: false,
+    },
+    {
+      name: "denylist-only agent does not count as explicit opt-in",
+      toolName: "codemode",
+      def: agent({ deniedTools: ["bash"] }),
+      expected: false,
+    },
+    {
+      name: "denylist-only agent with parentActiveTools containing codemode still returns false",
+      toolName: "codemode",
+      def: agent({ allowedTools: ["read", "codemode"], parentActiveTools: ["read", "codemode"] }),
+      expected: false,
+    },
+    {
+      name: "explicit opt-in combined with parentActiveTools containing tool returns true",
+      toolName: "codemode",
+      def: agent({
+        allowedTools: ["read", "codemode"],
+        agentAllowedTools: ["read", "codemode"],
+        parentActiveTools: ["read", "codemode"],
+      }),
+      expected: true,
+    },
+    {
+      name: "explicit opt-in omitted from parentActiveTools returns false",
+      toolName: "codemode",
+      def: agent({
+        allowedTools: ["read"],
+        agentAllowedTools: ["read", "codemode"],
+        parentActiveTools: ["read"],
+      }),
+      expected: false,
+    },
+    {
+      name: "explicit opt-in overridden by deny returns false",
+      toolName: "codemode",
+      def: agent({
+        allowedTools: ["read", "codemode"],
+        agentAllowedTools: ["read", "codemode"],
+        deniedTools: ["codemode"],
+      }),
+      expected: false,
+    },
+    {
+      name: "wildcard toolName argument is rejected",
+      toolName: "*",
+      def: agent({ allowedTools: ["*"], agentAllowedTools: ["*"] }),
+      expected: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, () => {
+      assert.equal(isAgentToolExplicitlyAllowed(tc.toolName, tc.def), tc.expected);
+    });
+  }
+});
 
 test("deriveAuthorizedMcpServerConfig enforces exposure normalization, wildcard drops, and fail-closed denies", async (t) => {
   const cases = [
@@ -118,7 +201,7 @@ test("deriveAuthorizedMcpServerConfig enforces exposure normalization, wildcard 
       expectedToolExposure: undefined,
     },
     {
-      name: "denylist-only agent normalizes codemode-deferred alias to codemode when allowed and hidden when denied",
+      name: "denylist-only agent hides codemode-deferred alias by default without explicit opt-in",
       def: agent({
         deniedTools: [],
       }),
@@ -129,6 +212,22 @@ test("deriveAuthorizedMcpServerConfig enforces exposure normalization, wildcard 
           search: "codemode-deferred",
         },
       },
+      expectedExposure: "hidden",
+      expectedToolExposure: { search: "hidden" },
+    },
+    {
+      name: "denylist-only agent normalizes codemode-deferred alias to codemode when allowCodemode is explicitly enabled",
+      def: agent({
+        deniedTools: [],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode-deferred",
+        toolExposure: {
+          search: "codemode-deferred",
+        },
+      },
+      options: { allowCodemode: true },
       expectedExposure: "codemode",
       expectedToolExposure: { search: "codemode" },
     },
@@ -243,11 +342,116 @@ test("deriveAuthorizedMcpServerConfig enforces exposure normalization, wildcard 
       expectedExposure: "direct",
       expectedToolExposure: undefined,
     },
+    {
+      name: "restricted agent with server-wide wildcard allowlist preserves exposure and translates denies first",
+      def: agent({
+        allowedTools: ["read", "codemode", "mcp__docs__*"],
+        agentAllowedTools: ["read", "codemode", "mcp__docs__*"],
+        deniedTools: ["mcp__docs__delete_*", "mcp__docs__secret"],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode",
+        toolExposure: {
+          search: "direct",
+          "*": "codemode",
+        },
+      },
+      expectedExposure: "codemode",
+      expectedToolExposure: {
+        "delete_*": "hidden",
+        secret: "hidden",
+        search: "direct",
+        "*": "codemode",
+      },
+    },
+    {
+      name: "restricted agent with server-scoped local wildcard allowlist exposes only matching pattern with denies first",
+      def: agent({
+        allowedTools: ["read", "codemode", "mcp__docs__read_*"],
+        agentAllowedTools: ["read", "codemode", "mcp__docs__read_*"],
+        deniedTools: ["mcp__docs__read_secret", "mcp__docs__read_internal_*"],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode",
+        toolExposure: {
+          read_public: "direct",
+          read_disabled: "hidden",
+          write_doc: "direct",
+        },
+      },
+      expectedExposure: "hidden",
+      expectedToolExposure: {
+        read_secret: "hidden",
+        "read_internal_*": "hidden",
+        read_public: "direct",
+        read_disabled: "hidden",
+        "read_*": "codemode",
+      },
+    },
+    {
+      name: "restricted agent with wildcard allowlist and cross-server deny fails closed",
+      def: agent({
+        allowedTools: ["read", "codemode", "mcp__docs__*"],
+        agentAllowedTools: ["read", "codemode", "mcp__docs__*"],
+        deniedTools: ["*_admin"],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode",
+      },
+      expectedExposure: "hidden",
+      expectedToolExposure: {},
+    },
+    {
+      name: "restricted agent with wildcard allowlist and parentActiveTools still limits to concrete parent tools",
+      def: agent({
+        allowedTools: ["read", "codemode", "mcp__docs__search"],
+        agentAllowedTools: ["read", "codemode", "mcp__docs__*"],
+        parentActiveTools: ["read", "codemode", "mcp__docs__search"],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode",
+      },
+      expectedExposure: "hidden",
+      expectedToolExposure: { search: "codemode" },
+    },
+    {
+      name: "hyphenated server name matches sanitized resolver prefix for wildcard allow and concrete deny",
+      serverName: "my-docs",
+      def: agent({
+        allowedTools: ["read", "codemode", "mcp__my_docs__*"],
+        agentAllowedTools: ["read", "codemode", "mcp__my_docs__*"],
+        deniedTools: ["mcp__my_docs__delete_doc", "mcp__my_docs__admin_*"],
+      }),
+      rawConfig: {
+        url: "https://example.test/mcp",
+        exposure: "codemode",
+        toolExposure: {
+          "read-doc": "direct",
+          "delete-doc": "direct",
+        },
+      },
+      expectedExposure: "codemode",
+      expectedToolExposure: {
+        delete_doc: "hidden",
+        "admin_*": "hidden",
+        "read-doc": "direct",
+        "delete-doc": "hidden",
+      },
+    },
   ];
 
   for (const tc of cases) {
     await t.test(tc.name, () => {
-      const config = deriveAuthorizedMcpServerConfig("docs", tc.rawConfig, tc.def);
+      const config = deriveAuthorizedMcpServerConfig(
+        ("serverName" in tc && tc.serverName) ? tc.serverName : "docs",
+        tc.rawConfig,
+        tc.def,
+        "options" in tc ? tc.options : undefined,
+      );
       assert.equal(config.exposure, tc.expectedExposure);
       assert.deepEqual(config.toolExposure, tc.expectedToolExposure);
     });
@@ -431,7 +635,6 @@ test("InProcessSubagentRunner enforces models: false on child Code Mode extensio
           agentDir,
           model: TEST_MODEL as any,
           settingsManager,
-          tools: ["read", "codemode"],
         });
 
         let turn = 0;
@@ -559,6 +762,7 @@ rl.on("line", (line) => {
       "docs",
       childAgent.mcpServers.docs as any,
       childAgent,
+      { allowCodemode: true, allowToolSearch: true },
     );
 
     const settingsManager = SettingsManager.inMemory({
@@ -857,6 +1061,905 @@ rl.on("line", (line) => {
   } finally {
     await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
     createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function makeToolCallMessage(calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>) {
+  return {
+    role: "assistant" as const,
+    content: calls.map((call) => ({ type: "toolCall" as const, ...call })),
+    api: TEST_MODEL.api,
+    provider: TEST_MODEL.provider,
+    model: TEST_MODEL.id,
+    usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "toolUse" as const,
+    timestamp: Date.now(),
+  };
+}
+
+function makeDoneMessage(text = "done") {
+  return {
+    role: "assistant" as const,
+    content: [{ type: "text" as const, text }],
+    api: TEST_MODEL.api,
+    provider: TEST_MODEL.provider,
+    model: TEST_MODEL.id,
+    usage: { input: 60, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 65, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "stop" as const,
+    timestamp: Date.now(),
+  };
+}
+
+function makeStreamResponse(message: ReturnType<typeof makeToolCallMessage> | ReturnType<typeof makeDoneMessage>) {
+  return {
+    async *[Symbol.asyncIterator]() {
+      yield { type: "start", partial: message };
+      yield { type: "done", reason: message.stopReason, message };
+    },
+    async result() {
+      return message;
+    },
+  };
+}
+
+function buildFakeMcpServerSource(config: {
+  serverName: string;
+  tools: Array<{ name: string; description: string }>;
+  resources?: Array<{ uri: string; name: string; mimeType?: string }>;
+}): string {
+  const hasResources = (config.resources?.length ?? 0) > 0;
+  return `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const tools = ${JSON.stringify(config.tools.map((t) => ({ ...t, inputSchema: { type: "object", properties: {} } })))};
+const resources = ${JSON.stringify(config.resources ?? [])};
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {}, ${hasResources ? "resources: {}," : ""} },
+        serverInfo: { name: ${JSON.stringify(config.serverName)}, version: "1.0.0" },
+      },
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools },
+    }) + "\\n");
+  } else if (msg.method === "resources/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { resources },
+    }) + "\\n");
+  } else if (msg.method === "resources/templates/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { resourceTemplates: [] },
+    }) + "\\n");
+  } else if (msg.method === "resources/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { contents: [{ uri: msg.params?.uri, text: "resource-secret" }] },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: "ok:" + msg.params?.name }] },
+    }) + "\\n");
+  }
+});
+`;
+}
+
+test("InProcessSubagentRunner e2e (a): explicitly opted-in child without MCP gets sections['codemode'] on Turn 1", async (t) => {
+  for (const mode of ["only", "on"] as const) {
+    await t.test(`codemode mode=${mode}`, async () => {
+      const root = await mkdtemp(join(tmpdir(), `pi-rostrix-e2e-a-${mode}-`));
+      const workspace = join(root, "workspace");
+      const agentDir = join(root, "agent");
+      await mkdir(workspace, { recursive: true });
+      await mkdir(agentDir, { recursive: true });
+      await writeFile(
+        join(agentDir, "auth.json"),
+        JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+      );
+
+      let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+      let turn1CodemodeSection: string | undefined;
+      let turn1SystemPrompt = "";
+      let turn1ActiveTools: string[] = [];
+      let codemodeOutput = "";
+
+      try {
+        const runner = new InProcessSubagentRunner(
+          {
+            agent: agent({
+              allowedTools: ["read", "codemode", "helper_cm"],
+              agentAllowedTools: ["read", "codemode", "helper_cm"],
+            }),
+            cwd: workspace,
+            extensionFactories: [
+              (pi) => {
+                pi.registerTool({
+                  name: "helper_cm",
+                  label: "helper_cm",
+                  description: "Non-MCP codemode helper tool",
+                  parameters: { type: "object", properties: {} } as any,
+                  exposure: "codemode",
+                  async execute() {
+                    return { content: [{ type: "text", text: "helper-ok" }], details: {} };
+                  },
+                });
+              },
+            ],
+            onEvent: (ev) => {
+              if (ev.type === "tool_execution_end" && ev.toolName === "codemode") {
+                const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+                codemodeOutput = content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n");
+              }
+            },
+          },
+          async (options) => {
+            const settingsManager = SettingsManager.inMemory({
+              codemode: { mode, inlineBudget: 0 },
+            });
+            const created = await createAgentSession({
+              ...options,
+              agentDir,
+              model: TEST_MODEL as any,
+              settingsManager,
+            });
+            createdSession = created.session;
+
+            let turn = 0;
+            (created.session.agent as any).streamFunction = (
+              _model: unknown,
+              context: { messages?: Array<{ role?: string; sections?: Record<string, string> }> },
+            ) => {
+              if (turn === 0) {
+                turn1ActiveTools = created.session.getActiveToolNames();
+                const systemMsg = context.messages?.find((m) => m.role === "system");
+                turn1CodemodeSection = systemMsg?.sections?.codemode;
+                turn1SystemPrompt = created.session.systemPrompt;
+              }
+              const message = turn++ === 0
+                ? makeToolCallMessage([{
+                    id: "cm-turn1",
+                    name: "codemode",
+                    arguments: { code: `const r = await tools.helper_cm({}); console.log(JSON.stringify({ r, hasModels: typeof models !== "undefined" }));` },
+                  }])
+                : makeDoneMessage();
+              return makeStreamResponse(message);
+            };
+            return created as any;
+          },
+        );
+
+        const result = await runner.run("run codemode on turn 1");
+        assert.equal(result.status, "completed");
+        assert.ok(turn1ActiveTools.includes("codemode"), `expected codemode active on turn 1: ${turn1ActiveTools}`);
+        assert.ok(turn1ActiveTools.includes("read"), `expected read active on turn 1: ${turn1ActiveTools}`);
+        assert.ok(!turn1ActiveTools.includes("helper_cm"), `codemode-exposure tool must not be force-activated upfront: ${turn1ActiveTools}`);
+        assert.ok(!turn1ActiveTools.includes("bash"), `disallowed bash must not be active: ${turn1ActiveTools}`);
+        assert.ok(
+          typeof turn1CodemodeSection === "string" && turn1CodemodeSection.length > 0,
+          `expected sections["codemode"] on Turn 1, got: ${String(turn1CodemodeSection)}`,
+        );
+        assert.match(turn1CodemodeSection!, /helper_cm/);
+        if (mode === "only") {
+          assert.match(turn1CodemodeSection!, /read/);
+        }
+        assert.ok(turn1SystemPrompt.includes(turn1CodemodeSection!), "Turn 1 system prompt should contain sections['codemode']");
+        assert.match(codemodeOutput, /"r":"helper-ok"/, codemodeOutput);
+        assert.match(codemodeOutput, /"hasModels":false/, codemodeOutput);
+      } finally {
+        await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+        createdSession?.dispose();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("InProcessSubagentRunner e2e (b): codemode and deferred MCP tools stay undeclared upfront while callable via Code Mode and loadable via tool_search", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rostrix-e2e-b-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+  );
+  const serverScript = join(root, "fake-mcp.mjs");
+  await writeFile(
+    serverScript,
+    buildFakeMcpServerSource({
+      serverName: "docs",
+      tools: [
+        { name: "search", description: "Direct search tool" },
+        { name: "batch_export", description: "Export records in batch via script" },
+        { name: "lookup_ticket", description: "Lookup support ticket by identifier" },
+      ],
+    }),
+  );
+
+  let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let turn1ActiveTools: string[] = [];
+  let turn2ActiveTools: string[] = [];
+  const toolOutputs = new Map<string, string>();
+
+  try {
+    const childAgent = agent({
+      allowedTools: ["read", "codemode", "tool_search", "mcp__docs__*"],
+      agentAllowedTools: ["read", "codemode", "tool_search", "mcp__docs__*"],
+      mcpServers: {
+        docs: {
+          command: process.execPath,
+          args: [serverScript],
+          exposure: "codemode",
+          toolExposure: {
+            search: "direct",
+            batch_export: "codemode",
+            lookup_ticket: "deferred",
+          },
+        },
+      },
+    });
+
+    const runner = new InProcessSubagentRunner(
+      {
+        agent: childAgent,
+        cwd: workspace,
+        onEvent: (ev) => {
+          if (ev.type === "tool_execution_end") {
+            const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+            toolOutputs.set(
+              ev.toolCallId,
+              content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n"),
+            );
+          }
+        },
+      },
+      async (options) => {
+        const settingsManager = SettingsManager.inMemory({
+          codemode: { mode: "on", inlineBudget: 0 },
+        });
+        const created = await createAgentSession({
+          ...options,
+          agentDir,
+          model: TEST_MODEL as any,
+          settingsManager,
+        });
+        createdSession = created.session;
+
+        let turn = 0;
+        (created.session.agent as any).streamFunction = () => {
+          if (turn === 0) {
+            turn1ActiveTools = created.session.getActiveToolNames();
+            turn++;
+            return makeStreamResponse(makeToolCallMessage([
+              { id: "cm-call", name: "codemode", arguments: { code: `console.log(JSON.stringify(await tools.mcp__docs__batch_export({})));` } },
+              { id: "ts-call", name: "tool_search", arguments: { query: "lookup_ticket" } },
+            ]));
+          }
+          if (turn === 1) {
+            turn2ActiveTools = created.session.getActiveToolNames();
+            turn++;
+            return makeStreamResponse(makeToolCallMessage([
+              { id: "deferred-direct", name: "mcp__docs__lookup_ticket", arguments: {} },
+            ]));
+          }
+          turn++;
+          return makeStreamResponse(makeDoneMessage());
+        };
+        return created as any;
+      },
+    );
+
+    const result = await runner.run("exercise codemode and tool_search without upfront activation");
+    assert.equal(result.status, "completed");
+
+    // Turn 1: direct + codemode + tool_search active; codemode/deferred MCP tools NOT force-activated upfront
+    assert.ok(turn1ActiveTools.includes("codemode"));
+    assert.ok(turn1ActiveTools.includes("tool_search"));
+    assert.ok(turn1ActiveTools.includes("mcp__docs__search"));
+    assert.ok(!turn1ActiveTools.includes("mcp__docs__batch_export"), `batch_export must not be active upfront: ${turn1ActiveTools}`);
+    assert.ok(!turn1ActiveTools.includes("mcp__docs__lookup_ticket"), `lookup_ticket must not be active upfront: ${turn1ActiveTools}`);
+
+    // Code Mode called batch_export and tool_search loaded lookup_ticket
+    assert.match(toolOutputs.get("cm-call") ?? "", /ok:batch_export/);
+    assert.match(toolOutputs.get("ts-call") ?? "", /mcp__docs__lookup_ticket/);
+
+    // Turn 2: tool_search activation persists, batch_export stays undeclared, lookup_ticket executes directly
+    assert.ok(turn2ActiveTools.includes("mcp__docs__lookup_ticket"), `lookup_ticket should be active after tool_search: ${turn2ActiveTools}`);
+    assert.ok(!turn2ActiveTools.includes("mcp__docs__batch_export"), `batch_export must remain undeclared: ${turn2ActiveTools}`);
+    assert.match(toolOutputs.get("deferred-direct") ?? "", /ok:lookup_ticket/);
+  } finally {
+    await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+    createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("InProcessSubagentRunner e2e (c): restricted child with wildcard allowlists reaches authorized tools while denied tools stay hidden", async (t) => {
+  const cases = [
+    {
+      name: "server-wide wildcard mcp__docs__* with wildcard and concrete denies",
+      allowedTools: ["read", "codemode", "tool_search", "mcp__docs__*"],
+      deniedTools: ["mcp__docs__delete_*", "mcp__docs__secret"],
+      allowedToolToCall: "mcp__docs__read_public",
+      expectedVisible: ["mcp__docs__read_public", "mcp__docs__write_doc"],
+      expectedHidden: ["mcp__docs__delete_file", "mcp__docs__secret"],
+    },
+    {
+      name: "local wildcard mcp__docs__read_* with concrete deny",
+      allowedTools: ["read", "codemode", "tool_search", "mcp__docs__read_*"],
+      deniedTools: ["mcp__docs__read_secret"],
+      allowedToolToCall: "mcp__docs__read_public",
+      expectedVisible: ["mcp__docs__read_public"],
+      expectedHidden: ["mcp__docs__read_secret", "mcp__docs__write_doc", "mcp__docs__delete_file"],
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, async () => {
+      const root = await mkdtemp(join(tmpdir(), "pi-rostrix-e2e-c-"));
+      const workspace = join(root, "workspace");
+      const agentDir = join(root, "agent");
+      await mkdir(workspace, { recursive: true });
+      await mkdir(agentDir, { recursive: true });
+      await writeFile(
+        join(agentDir, "auth.json"),
+        JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+      );
+      const serverScript = join(root, "fake-mcp.mjs");
+      await writeFile(
+        serverScript,
+        buildFakeMcpServerSource({
+          serverName: "docs",
+          tools: [
+            { name: "read_public", description: "Read public doc" },
+            { name: "read_secret", description: "Read secret doc" },
+            { name: "write_doc", description: "Write doc" },
+            { name: "delete_file", description: "Delete file" },
+            { name: "secret", description: "Secret admin tool" },
+          ],
+        }),
+      );
+
+      let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+      const toolOutputs = new Map<string, string>();
+
+      try {
+        const childAgent = agent({
+          allowedTools: tc.allowedTools,
+          agentAllowedTools: tc.allowedTools,
+          deniedTools: tc.deniedTools,
+          mcpServers: {
+            docs: {
+              command: process.execPath,
+              args: [serverScript],
+              exposure: "codemode",
+            },
+          },
+        });
+
+        const inspectScript = `
+          const called = await tools.${tc.allowedToolToCall}({});
+          const apiOut = await api("mcp__docs");
+          console.log(JSON.stringify({
+            called,
+            apiOut,
+            allTools: ALL_TOOLS.map((t) => t.name).sort(),
+          }));
+        `;
+
+        const runner = new InProcessSubagentRunner(
+          {
+            agent: childAgent,
+            cwd: workspace,
+            onEvent: (ev) => {
+              if (ev.type === "tool_execution_end") {
+                const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+                toolOutputs.set(
+                  ev.toolCallId,
+                  content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n"),
+                );
+              }
+            },
+          },
+          async (options) => {
+            const settingsManager = SettingsManager.inMemory({
+              codemode: { mode: "on", inlineBudget: 0 },
+            });
+            const created = await createAgentSession({
+              ...options,
+              agentDir,
+              model: TEST_MODEL as any,
+              settingsManager,
+            });
+            createdSession = created.session;
+
+            let turn = 0;
+            (created.session.agent as any).streamFunction = () => {
+              const message = turn++ === 0
+                ? makeToolCallMessage([
+                    { id: "cm-inspect", name: "codemode", arguments: { code: inspectScript } },
+                    { id: "ts-secret", name: "tool_search", arguments: { query: "secret delete write" } },
+                  ])
+                : makeDoneMessage();
+              return makeStreamResponse(message);
+            };
+            return created as any;
+          },
+        );
+
+        const result = await runner.run("inspect wildcard allowlist");
+        assert.equal(result.status, "completed");
+
+        const cmOut = toolOutputs.get("cm-inspect") ?? "";
+        const tsOut = toolOutputs.get("ts-secret") ?? "";
+        const registeredNames = createdSession!.getAllTools().map((tool) => tool.name);
+
+        assert.match(cmOut, /ok:read_public/, cmOut);
+        for (const name of tc.expectedVisible) {
+          assert.ok(registeredNames.includes(name), `expected ${name} in registered tools: ${registeredNames}`);
+          assert.ok(cmOut.includes(name), `expected ${name} in codemode output: ${cmOut}`);
+        }
+        for (const name of tc.expectedHidden) {
+          assert.ok(!registeredNames.includes(name), `forbidden ${name} must not be registered: ${registeredNames}`);
+          assert.ok(!cmOut.includes(name), `forbidden ${name} must not appear in ALL_TOOLS/api(): ${cmOut}`);
+          assert.ok(!tsOut.includes(name), `forbidden ${name} must not appear in tool_search: ${tsOut}`);
+        }
+      } finally {
+        await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+        createdSession?.dispose();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("InProcessSubagentRunner e2e (d): hyphenated MCP server ('my-docs') and tool ('delete-doc') enforce allow/deny without leaking", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rostrix-e2e-d-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+  );
+  const serverScript = join(root, "fake-mcp.mjs");
+  await writeFile(
+    serverScript,
+    buildFakeMcpServerSource({
+      serverName: "my-docs",
+      tools: [
+        { name: "read-doc", description: "Read hyphenated doc" },
+        { name: "delete-doc", description: "Delete hyphenated doc" },
+        { name: "find-doc", description: "Find hyphenated doc" },
+      ],
+    }),
+  );
+
+  let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  const toolOutputs = new Map<string, string>();
+
+  try {
+    const childAgent = agent({
+      allowedTools: ["read", "codemode", "tool_search", "mcp__my_docs__*"],
+      agentAllowedTools: ["read", "codemode", "tool_search", "mcp__my_docs__*"],
+      deniedTools: ["mcp__my_docs__delete_doc"],
+      mcpServers: {
+        "my-docs": {
+          command: process.execPath,
+          args: [serverScript],
+          exposure: "codemode",
+          toolExposure: {
+            "find-doc": "deferred",
+          },
+        },
+      },
+    });
+
+    const inspectScript = `
+      const readRes = await tools.mcp__my_docs__read_doc({});
+      const apiOut = await api("mcp__my_docs");
+      console.log(JSON.stringify({
+        readRes,
+        apiOut,
+        allTools: ALL_TOOLS.map((t) => t.name).sort(),
+        hasDeleteTool: "mcp__my_docs__delete_doc" in tools,
+      }));
+    `;
+
+    const runner = new InProcessSubagentRunner(
+      {
+        agent: childAgent,
+        cwd: workspace,
+        onEvent: (ev) => {
+          if (ev.type === "tool_execution_end") {
+            const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+            toolOutputs.set(
+              ev.toolCallId,
+              content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n"),
+            );
+          }
+        },
+      },
+      async (options) => {
+        const settingsManager = SettingsManager.inMemory({
+          codemode: { mode: "on", inlineBudget: 0 },
+        });
+        const created = await createAgentSession({
+          ...options,
+          agentDir,
+          model: TEST_MODEL as any,
+          settingsManager,
+        });
+        createdSession = created.session;
+
+        let turn = 0;
+        (created.session.agent as any).streamFunction = () => {
+          const message = turn++ === 0
+            ? makeToolCallMessage([
+                { id: "cm-inspect", name: "codemode", arguments: { code: inspectScript } },
+                { id: "ts-delete", name: "tool_search", arguments: { query: "delete" } },
+                { id: "ts-find", name: "tool_search", arguments: { query: "find" } },
+              ])
+            : makeDoneMessage();
+          return makeStreamResponse(message);
+        };
+        return created as any;
+      },
+    );
+
+    const result = await runner.run("inspect hyphenated mcp server and tool");
+    assert.equal(result.status, "completed");
+
+    const cmOut = toolOutputs.get("cm-inspect") ?? "";
+    const tsDelete = toolOutputs.get("ts-delete") ?? "";
+    const tsFind = toolOutputs.get("ts-find") ?? "";
+    const registeredNames = createdSession!.getAllTools().map((t) => t.name);
+
+    assert.match(cmOut, /ok:read-doc/, cmOut);
+    assert.match(cmOut, /"hasDeleteTool":false/, cmOut);
+    assert.doesNotMatch(cmOut, /delete_doc|delete-doc/, cmOut);
+    assert.doesNotMatch(tsDelete, /delete_doc|delete-doc/, tsDelete);
+    assert.match(tsFind, /mcp__my_docs__find_doc/, tsFind);
+    assert.ok(registeredNames.includes("mcp__my_docs__read_doc"), `expected read_doc in ${registeredNames}`);
+    assert.ok(!registeredNames.includes("mcp__my_docs__delete_doc"), `denied delete_doc must not be registered: ${registeredNames}`);
+  } finally {
+    await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+    createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("InProcessSubagentRunner e2e (e): disallowed MCP resource tools and inherited extension codemode/deferred tools stay out of registry, ALL_TOOLS, api(), and tool_search", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rostrix-e2e-e-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-test-key" } }),
+  );
+  const serverScript = join(root, "fake-mcp-resources.mjs");
+  await writeFile(
+    serverScript,
+    buildFakeMcpServerSource({
+      serverName: "docs",
+      tools: [{ name: "search", description: "Search docs" }],
+      resources: [{ uri: "docs://secret", name: "Secret Resource", mimeType: "text/plain" }],
+    }),
+  );
+
+  // Inherited extension file registering static + dynamic codemode/deferred tools.
+  const inheritedExtPath = join(root, "inherited-ext.ts");
+  await writeFile(
+    inheritedExtPath,
+    `
+export default function (pi: any) {
+  pi.registerTool({
+    name: "allowed_ext_cm",
+    label: "allowed_ext_cm",
+    description: "Allowed codemode extension tool",
+    parameters: { type: "object", properties: {} },
+    exposure: "codemode",
+    async execute() {
+      return { content: [{ type: "text", text: "allowed-ext-ok" }], details: {} };
+    },
+  });
+  pi.registerTool({
+    name: "forbidden_ext_cm",
+    label: "forbidden_ext_cm",
+    description: "Forbidden codemode extension tool",
+    parameters: { type: "object", properties: {} },
+    exposure: "codemode",
+    async execute() {
+      return { content: [{ type: "text", text: "forbidden-cm" }], details: {} };
+    },
+  });
+  pi.registerTool({
+    name: "forbidden_ext_deferred",
+    label: "forbidden_ext_deferred",
+    description: "Forbidden deferred extension tool",
+    parameters: { type: "object", properties: {} },
+    exposure: "deferred",
+    async execute() {
+      return { content: [{ type: "text", text: "forbidden-deferred" }], details: {} };
+    },
+  });
+  pi.on("session_start", () => {
+    pi.registerTool({
+      name: "dynamic_forbidden_ext",
+      label: "dynamic_forbidden_ext",
+      description: "Dynamically registered forbidden deferred tool",
+      parameters: { type: "object", properties: {} },
+      exposure: "deferred",
+      async execute() {
+        return { content: [{ type: "text", text: "forbidden-dynamic" }], details: {} };
+      },
+    });
+  });
+}
+`,
+  );
+
+  let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  let turn1ActiveTools: string[] = [];
+  let turn2ActiveTools: string[] = [];
+  const toolOutputs = new Map<string, string>();
+
+  try {
+    const childAgent = agent({
+      allowedTools: ["read", "codemode", "tool_search", "allowed_ext_cm", "mcp__docs__*"],
+      agentAllowedTools: ["read", "codemode", "tool_search", "allowed_ext_cm", "mcp__docs__*"],
+      extensions: { inherit: "none", paths: [inheritedExtPath], exclude: [] },
+      mcpServers: {
+        docs: {
+          command: process.execPath,
+          args: [serverScript],
+          exposure: "codemode",
+        },
+      },
+    });
+
+    const inspectScript = `
+      const extOut = await tools.allowed_ext_cm({});
+      const mcpOut = await tools.mcp__docs__search({});
+      const apiSearch = await api({ query: "forbidden resource dynamic" });
+      console.log(JSON.stringify({
+        extOut,
+        mcpOut,
+        apiSearch,
+        allTools: ALL_TOOLS.map((t) => t.name).sort(),
+        toolKeys: Object.keys(tools).sort(),
+      }));
+    `;
+
+    const runner = new InProcessSubagentRunner(
+      {
+        agent: childAgent,
+        cwd: workspace,
+        onEvent: (ev) => {
+          if (ev.type === "tool_execution_end") {
+            const content = (ev.result as { content?: Array<{ type: string; text?: string }> } | undefined)?.content ?? [];
+            toolOutputs.set(
+              ev.toolCallId,
+              content.map((c) => (c.type === "text" ? c.text ?? "" : "")).join("\n"),
+            );
+          }
+        },
+      },
+      async (options) => {
+        const settingsManager = SettingsManager.inMemory({
+          codemode: { mode: "on", inlineBudget: 0 },
+        });
+        const created = await createAgentSession({
+          ...options,
+          agentDir,
+          model: TEST_MODEL as any,
+          settingsManager,
+        });
+        createdSession = created.session;
+
+        let turn = 0;
+        (created.session.agent as any).streamFunction = () => {
+          if (turn === 0) {
+            turn1ActiveTools = created.session.getActiveToolNames();
+            turn++;
+            return makeStreamResponse(makeToolCallMessage([
+              { id: "cm-inspect", name: "codemode", arguments: { code: inspectScript } },
+              { id: "ts-resource", name: "tool_search", arguments: { query: "mcp resource read list" } },
+              { id: "ts-forbidden", name: "tool_search", arguments: { query: "forbidden dynamic" } },
+            ]));
+          }
+          turn2ActiveTools = created.session.getActiveToolNames();
+          turn++;
+          return makeStreamResponse(makeDoneMessage());
+        };
+        return created as any;
+      },
+    );
+
+    const result = await runner.run("inspect registry-level filtering for mcp resources and inherited extensions");
+    assert.equal(result.status, "completed");
+
+    const cmOut = toolOutputs.get("cm-inspect") ?? "";
+    const tsResource = toolOutputs.get("ts-resource") ?? "";
+    const tsForbidden = toolOutputs.get("ts-forbidden") ?? "";
+    const registeredNames = createdSession!.getAllTools().map((t) => t.name);
+
+    assert.match(cmOut, /"extOut":"allowed-ext-ok"/, cmOut);
+    assert.match(cmOut, /ok:search/, cmOut);
+    assert.ok(!turn1ActiveTools.includes("allowed_ext_cm"), `codemode extension tool must not be active upfront: ${turn1ActiveTools}`);
+
+    const forbiddenNames = [
+      "read_mcp_resource",
+      "list_mcp_resources",
+      "list_mcp_resource_templates",
+      "forbidden_ext_cm",
+      "forbidden_ext_deferred",
+      "dynamic_forbidden_ext",
+      "bash",
+    ];
+    for (const name of forbiddenNames) {
+      assert.ok(!registeredNames.includes(name), `forbidden ${name} must not be in registry: ${registeredNames}`);
+      assert.ok(!turn1ActiveTools.includes(name), `forbidden ${name} must not be active on turn 1: ${turn1ActiveTools}`);
+      assert.ok(!turn2ActiveTools.includes(name), `forbidden ${name} must not activate mid-turn: ${turn2ActiveTools}`);
+      assert.ok(!cmOut.includes(name), `forbidden ${name} must not appear in ALL_TOOLS/api()/tools: ${cmOut}`);
+      assert.ok(!tsResource.includes(name), `forbidden ${name} must not appear in tool_search(resource): ${tsResource}`);
+      assert.ok(!tsForbidden.includes(name), `forbidden ${name} must not appear in tool_search(forbidden): ${tsForbidden}`);
+    }
+  } finally {
+    await createdSession?.extensionRunner?.emit({ type: "session_shutdown", reason: "exit" } as any);
+    createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("deriveAuthorizedMcpServerConfig preserves hidden/disabled raw wildcard toolExposure and never escalates open wildcards to direct", () => {
+  // 1. Narrowing wildcard allowlist preserves server-side hidden/disabled wildcard rules ahead of allowed local wildcards
+  const narrowHidden = deriveAuthorizedMcpServerConfig(
+    "docs",
+    {
+      url: "https://docs.example/mcp",
+      exposure: "direct",
+      toolExposure: {
+        "read_secret_*": "hidden",
+        "read_admin_*": "codemode",
+      },
+    },
+    agent({
+      allowedTools: ["read", "mcp__docs__read_*"],
+      agentAllowedTools: ["read", "mcp__docs__read_*"],
+    }),
+  );
+  assert.equal(narrowHidden.exposure, "hidden");
+  const narrowMap = narrowHidden.toolExposure as Record<string, string>;
+  const narrowKeys = Object.keys(narrowMap);
+  assert.equal(narrowMap["read_secret_*"], "hidden");
+  assert.equal(narrowMap["read_admin_*"], "hidden");
+  assert.equal(narrowMap["read_*"], "direct");
+  assert.ok(narrowKeys.indexOf("read_secret_*") < narrowKeys.indexOf("read_*"));
+  assert.ok(narrowKeys.indexOf("read_admin_*") < narrowKeys.indexOf("read_*"));
+
+  // 2. Narrowing wildcard allowlist inherits broader matching rawToolExposure wildcard (read_* -> read_public_*)
+  const broaderRaw = deriveAuthorizedMcpServerConfig(
+    "docs",
+    {
+      url: "https://docs.example/mcp",
+      exposure: "codemode",
+      toolExposure: {
+        "read_*": "direct",
+      },
+    },
+    agent({
+      allowedTools: ["read", "mcp__docs__read_public_*"],
+      agentAllowedTools: ["read", "mcp__docs__read_public_*"],
+    }),
+  );
+  assert.equal(broaderRaw.exposure, "hidden");
+  assert.deepEqual(broaderRaw.toolExposure, { "read_public_*": "direct" });
+
+  // 3. Open-wildcard allowlists without codemode opt-in keep omitted exposure hidden (matching denylist-only)
+  for (const allow of [["*"], ["mcp__*"], ["mcp__docs__*"]]) {
+    const derived = deriveAuthorizedMcpServerConfig(
+      "docs",
+      { url: "https://docs.example/mcp" },
+      agent({ allowedTools: allow, agentAllowedTools: allow }),
+    );
+    assert.equal(derived.exposure, "hidden", `open wildcard ${allow.join(",")} must not escalate omitted exposure to direct`);
+  }
+});
+
+test("e2e InProcessSubagentRunner strips inherited and custom codemode/tool_search for non-opted-in denylist-only and wildcard children", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rostrix-e2e-inherited-cm-"));
+  const agentDir = join(root, "agent");
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "offline-key" } }));
+
+  const cases = [
+    { name: "denylist-only child", def: agent({ id: "denylist-child", deniedTools: ["bash"] }) },
+    {
+      name: "wildcard-allowlist child",
+      def: agent({ id: "wildcard-child", allowedTools: ["*"], agentAllowedTools: ["*"] }),
+    },
+  ];
+
+  try {
+    for (const row of cases) {
+      let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+      try {
+        const runner = new InProcessSubagentRunner(
+          {
+            agent: row.def,
+            cwd: root,
+            extensionFactories: [
+              createCodemodeExtension({ models: false }),
+              createToolSearchExtension(),
+            ],
+            customTools: [
+              {
+                name: "codemode",
+                label: "Custom Code Mode",
+                description: "Should be stripped",
+                parameters: { type: "object", properties: {} } as any,
+                execute: async () => ({ content: [{ type: "text", text: "nope" }], details: {} }),
+              },
+              {
+                name: "tool_search",
+                label: "Custom Tool Search",
+                description: "Should be stripped",
+                parameters: { type: "object", properties: {} } as any,
+                execute: async () => ({ content: [{ type: "text", text: "nope" }], details: {} }),
+              },
+            ],
+          },
+          async (opts) => {
+            assert.ok(opts.excludeTools?.includes("codemode"), `${row.name}: excludeTools should include codemode`);
+            assert.ok(opts.excludeTools?.includes("tool_search"), `${row.name}: excludeTools should include tool_search`);
+            const created = await createAgentSession({
+              ...opts,
+              agentDir,
+              model: TEST_MODEL as any,
+              settingsManager: SettingsManager.inMemory({ codemode: { mode: "on", inlineBudget: 0 } }),
+            });
+            createdSession = created.session;
+            return created as any;
+          },
+        );
+
+        const retained = await runner.openMemberSession();
+        try {
+          assert.ok(createdSession);
+          const allNames = createdSession.getAllTools().map((t) => t.name);
+          assert.ok(!allNames.includes("codemode"), `${row.name}: inherited/custom codemode must not enter registry`);
+          assert.ok(!allNames.includes("tool_search"), `${row.name}: inherited/custom tool_search must not enter registry`);
+        } finally {
+          await retained.close();
+        }
+      } finally {
+        createdSession?.dispose();
+      }
+    }
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

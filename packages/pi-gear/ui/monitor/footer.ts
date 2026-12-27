@@ -43,7 +43,7 @@ function formatTurnsAndToolsSummary(snapshot: MonitorSnapshot): string | undefin
     const count = nestedTotal ?? 0;
     const partialMark = nestedPartial ? "+" : "";
     const activeNestedMark = activeNestedTools && activeNestedTools.length > 0
-      ? `+${activeNestedTools.length}`
+      ? ` (+${activeNestedTools.length})`
       : "";
     const errorMark = nestedErrors && nestedErrors > 0 ? `/${nestedErrors}!` : "";
     nestedSuffix = ` · ↳ ${count}${partialMark}${activeNestedMark}${errorMark}`;

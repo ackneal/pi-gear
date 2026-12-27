@@ -341,13 +341,16 @@ test("runner isolates discovered resources but retains explicit factories", asyn
         exposure: "hidden",
         toolExposure: { search: "direct" },
       });
-      const policy = extensions.extensions.at(-1)!.handlers.get("tool_call")![0]!;
+      const policy = extensions.extensions[1]!.handlers.get("tool_call")![0]!;
       for (const [toolName, blocked] of [["read", false], ["mcp__test__search", false], ["mcp__test__write", true], ["bash", true], ["mcp__other__search", true], ["mcp__test__outside", true], ["mcp__test__othersearch", true]] as const) {
         const event: ToolCallEvent = { type: "tool_call", toolCallId: "parent/1", parentToolCallId: "parent", toolName, input: {} };
         const response = await policy(event);
         if (blocked) assert.deepEqual(response, { block: true, reason: `Tool ${toolName} is not allowed for agent test:worker` });
         else assert.equal(response, undefined);
       }
+      assert.ok(options.excludeTools?.includes("mcp__test__write"), "denied tools should be forwarded as excludeTools");
+      assert.ok(options.excludeTools?.includes("bash"), "disallowed built-ins should be forwarded as excludeTools");
+      assert.ok(options.excludeTools?.includes("read_mcp_resource"), "disallowed MCP resource tools should be forwarded as excludeTools");
       assert.deepEqual(loader.getSkills().skills, []);
       assert.deepEqual(loader.getPrompts().prompts, []);
       assert.deepEqual(loader.getThemes().themes, []);

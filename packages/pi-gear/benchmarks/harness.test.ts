@@ -8,6 +8,7 @@ import {
   STANDARD_BENCHMARK_TASKS,
   summarizeBenchmarkTrials,
   type BenchmarkEnvironmentSpec,
+  type BenchmarkTrialRecord,
 } from "./harness.ts";
 
 function makeEnv(
@@ -34,6 +35,7 @@ function makeMetrics(
   cacheRead: number,
   input: number,
   nestedText?: string,
+  cacheWrite = 0,
 ) {
   const observer = new SessionMetricsObserver();
   observer.onAgentStart(0);
@@ -58,7 +60,7 @@ function makeMetrics(
     content: [{ type: "text", text: "ok" }],
   });
   observer.onToolExecutionEnd({ toolCallId: "t1", toolName: "codemode", isError: false, durationMs: 20 }, 30);
-  observer.onUsage({ input, output: 100, cacheRead, cacheWrite: 0, cost: { total: cost } }, true);
+  observer.onUsage({ input, output: 100, cacheRead, cacheWrite, cost: { total: cost } }, true);
   observer.onTurnEnd(false, wallTimeMs);
   observer.onAgentEnd(wallTimeMs);
   return observer.snapshot(wallTimeMs);
@@ -71,8 +73,8 @@ test("benchmark harness separates cold and warm trials, includes nestedResultByt
   const fixtureFail = { ...STANDARD_BENCHMARK_TASKS[2]!, verify: () => false };
 
   const trials = [
-    await runBenchmarkTrial(fixturePass, 0, makeEnv("baseline", "cold"), async () => makeMetrics(1000, 0.1, 0, 1000, "nested-1")),
-    await runBenchmarkTrial(fixtureFail, 1, makeEnv("baseline", "cold"), async () => makeMetrics(2000, 0.2, 0, 1000, "nested-2")),
+    await runBenchmarkTrial(fixturePass, 0, makeEnv("baseline", "cold"), async () => makeMetrics(1000, 0.1, 0, 1000, "nested-1", 1000)),
+    await runBenchmarkTrial(fixtureFail, 1, makeEnv("baseline", "cold"), async () => makeMetrics(2000, 0.2, 0, 1000, "nested-2", 1000)),
     await runBenchmarkTrial(fixturePass, 0, makeEnv("baseline", "warm"), async () => makeMetrics(500, 0.04, 800, 200)),
     await runBenchmarkTrial(fixturePass, 1, makeEnv("baseline", "warm"), async () => makeMetrics(700, 0.06, 800, 200)),
   ];
@@ -129,6 +131,11 @@ test("runBenchmarkTrial preserves real metrics when fixture.verify() throws and 
   assert.equal(trial.metrics?.turns, 1);
   assert.equal(trial.metrics?.usage.cost, 0.12);
   assert.ok(trial.error?.includes("verify failed:"));
+  assert.equal(trial.error?.includes("\n"), false);
+  assert.equal(trial.error?.includes("/Users/alice"), false);
+  assert.equal(trial.error?.includes("tok_1234567890"), false);
+  assert.ok(trial.error?.includes("[path]"));
+  assert.ok(trial.error?.includes("Bearer [redacted]"));
 
   const [summary] = summarizeBenchmarkTrials([trial]);
   assert.ok(summary);
@@ -254,4 +261,134 @@ test("sanitizeBenchmarkError truncates long messages and strips tokens, paths, a
   assert.equal(sanitized.includes("/Users/bob"), false);
   assert.equal(sanitized.includes("supersecret123"), false);
   assert.equal(sanitized.includes("sk-abcdefghijklmnop"), false);
+});
+
+test("sanitizeBenchmarkError redacts Base64 Basic auth, multi-token Authorization headers, secrets, URL userinfo, local paths, and enforces small maxLength", () => {
+  const cases: readonly { readonly input: string; readonly expected: string; readonly leaked: readonly string[] }[] = [
+    {
+      input: "401 Basic dXNlcj0=",
+      expected: "401 Basic [redacted]",
+      leaked: ["dXNlcj0="],
+    },
+    {
+      input: "Authorization: Token my_secret_12345, status=401",
+      expected: "Authorization=[redacted], status=401",
+      leaked: ["my_secret_12345"],
+    },
+    {
+      input: "Authorization: ApiKey key_1234567890",
+      expected: "Authorization=[redacted]",
+      leaked: ["key_1234567890"],
+    },
+    {
+      input: "leaked github_pat_11ABCDEFGH0123456789_xyz",
+      expected: "leaked [redacted]",
+      leaked: ["github_pat_11ABCDEFGH0123456789_xyz"],
+    },
+    {
+      input: "aws AKIAIOSFODNN7EXAMPLE and ASIAIOSFODNN7EXAMPLE",
+      expected: "aws [redacted] and [redacted]",
+      leaked: ["AKIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"],
+    },
+    {
+      input: "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abc123def456 expired",
+      expected: "jwt [redacted] expired",
+      leaked: ["eyJhbGciOiJIUzI1NiJ9", "abc123def456"],
+    },
+    {
+      input: "clone https://user:pass@example.com/repo failed",
+      expected: "clone https://[redacted]@example.com/repo failed",
+      leaked: ["user:pass"],
+    },
+    {
+      input: "query https://example.com?email=dev@example.com ok",
+      expected: "query https://example.com?email=dev@example.com ok",
+      leaked: [],
+    },
+    {
+      input: "paths /Volumes/Work/secret.txt /root/.env /mnt/data/a.txt /srv/app/key",
+      expected: "paths [path] [path] [path] [path]",
+      leaked: ["/Volumes/Work", "/root/.env", "/mnt/data", "/srv/app"],
+    },
+  ];
+
+  for (const row of cases) {
+    const out = sanitizeBenchmarkError(row.input);
+    assert.equal(out, row.expected);
+    assert.equal(sanitizeBenchmarkError(out), row.expected);
+    for (const secret of row.leaked) {
+      assert.equal(out.includes(secret), false, `expected ${secret} to be redacted in ${out}`);
+    }
+  }
+
+  assert.equal(sanitizeBenchmarkError("abcdef", 2), "ab");
+  assert.equal(sanitizeBenchmarkError("abcdef", 0), "");
+  assert.equal(sanitizeBenchmarkError("abcdef", -3), "");
+  assert.equal(sanitizeBenchmarkError("abcdef", 3), "abc");
+  assert.equal(sanitizeBenchmarkError("abcdef", 4), "a...");
+});
+
+test("runBenchmarkTrial sanitizes execute() errors immediately and degrades gracefully when getPartialMetrics throws", async () => {
+  const fixture = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => true };
+  const env = makeEnv("baseline", "cold");
+
+  const trial = await runBenchmarkTrial(
+    fixture,
+    0,
+    env,
+    async () => {
+      throw new Error(
+        "failed with Authorization: Token my_secret_12345 at /Volumes/Work/secret.txt\nBasic dXNlcj0=",
+      );
+    },
+    () => {
+      throw new Error("partial metrics snapshot exploded");
+    },
+  );
+
+  assert.equal(trial.passed, false);
+  assert.equal(trial.metrics, undefined);
+  assert.ok(trial.error);
+  assert.equal(trial.error.includes("\n"), false);
+  assert.equal(trial.error.includes("my_secret_12345"), false);
+  assert.equal(trial.error.includes("dXNlcj0="), false);
+  assert.equal(trial.error.includes("/Volumes/Work"), false);
+  assert.ok(trial.error.includes("Authorization=[redacted]"));
+  assert.ok(trial.error.includes("[path]"));
+  assert.ok(trial.error.includes("Basic [redacted]"));
+});
+
+test("summarizeBenchmarkTrials ignores unmeasured passing trials in wallTimePerSuccessMs and costPerSuccess denominators", async () => {
+  const env = makeEnv("baseline", "warm");
+  const fixturePass = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => true };
+  const fixtureFail = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => false };
+
+  const measuredPass = await runBenchmarkTrial(fixturePass, 0, env, async () => makeMetrics(1000, 0.1, 800, 200));
+  const measuredFail = await runBenchmarkTrial(fixtureFail, 1, env, async () => makeMetrics(1000, 0.1, 800, 200));
+  const syntheticUnmeasuredPass: BenchmarkTrialRecord = {
+    taskId: fixturePass.id,
+    category: fixturePass.category,
+    trialIndex: 2,
+    environment: env,
+    passed: true,
+    metrics: undefined,
+  };
+
+  const [withMeasuredPass] = summarizeBenchmarkTrials([measuredPass, syntheticUnmeasuredPass]);
+  assert.ok(withMeasuredPass);
+  assert.equal(withMeasuredPass.sampleSize, 2);
+  assert.equal(withMeasuredPass.measuredSampleSize, 1);
+  assert.equal(withMeasuredPass.unmeasuredErrorCount, 1);
+  assert.equal(withMeasuredPass.passedCount, 2);
+  assert.equal(withMeasuredPass.passRate, 1);
+  assert.equal(withMeasuredPass.wallTimePerSuccessMs, 1000);
+  assert.ok(Math.abs((withMeasuredPass.costPerSuccess ?? 0) - 0.1) < 1e-9);
+
+  const [noMeasuredPass] = summarizeBenchmarkTrials([measuredFail, syntheticUnmeasuredPass]);
+  assert.ok(noMeasuredPass);
+  assert.equal(noMeasuredPass.sampleSize, 2);
+  assert.equal(noMeasuredPass.measuredSampleSize, 1);
+  assert.equal(noMeasuredPass.passedCount, 1);
+  assert.equal(noMeasuredPass.wallTimePerSuccessMs, null);
+  assert.equal(noMeasuredPass.costPerSuccess, null);
 });
