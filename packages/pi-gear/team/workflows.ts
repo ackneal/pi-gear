@@ -52,12 +52,26 @@ export const BUILTIN_WORKFLOW_IDS = Object.freeze(Object.keys(BUILTIN_WORKFLOWS)
 export interface CreateWorkflowOptions {
   readonly goal: string;
   readonly gate?: WorkflowGate;
+  readonly resolveRole?: (member: string) => string;
+  readonly availableRoles?: readonly string[];
 }
 
 export function createGearWorkflow(workflowId: string, options: CreateWorkflowOptions): WorkflowEngine {
   const base = BUILTIN_WORKFLOWS[workflowId];
   if (!base) {
     throw new Error(`Unknown workflow "${workflowId}". Available workflows: ${BUILTIN_WORKFLOW_IDS.join(", ")}`);
+  }
+
+  if (options.availableRoles) {
+    const allowed = new Set([...options.availableRoles, "coordinator"]);
+    for (const stage of base.stages) {
+      if (stage.owners.length > 0 && !stage.owners.some((owner) => allowed.has(owner))) {
+        throw new Error(
+          `Workflow "${workflowId}" stage "${stage.id}" requires one of [${stage.owners.join(", ")}], ` +
+          `but the active team only provides [${options.availableRoles.join(", ")}].`,
+        );
+      }
+    }
   }
 
   let spec: WorkflowSpec = base;
@@ -71,6 +85,6 @@ export function createGearWorkflow(workflowId: string, options: CreateWorkflowOp
 
   return new WorkflowEngine(spec, {
     goal: options.goal,
-    resolveRole: (member) => parseTeammateRole(member) ?? member,
+    resolveRole: options.resolveRole ?? ((member) => parseTeammateRole(member) ?? member),
   });
 }

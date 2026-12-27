@@ -442,6 +442,9 @@ function formatWorkflowChain(workflow: WorkflowSnapshot, theme: Theme): string {
 
 function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme): string {
   const lines: string[] = [];
+  if (snapshot.teamId && snapshot.teamId !== "default") {
+    lines.push(`${theme.fg("muted", "Team")} ${theme.bold(theme.fg("text", snapshot.teamId))}`);
+  }
   if (snapshot.workflow) {
     lines.push(`${theme.fg("muted", "Workflow")} ${theme.bold(theme.fg("text", snapshot.workflow.workflowId))} ${theme.fg("muted", `— ${snapshot.workflow.goal}`)}`);
     lines.push(`  ${formatWorkflowChain(snapshot.workflow, theme)}`);
@@ -453,8 +456,22 @@ function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme)
   for (const member of snapshot.members) {
     const iconColor = member.status === "active" ? "accent" : member.status === "retired" ? "dim" : "muted";
     const usage = formatUsage(member.usage);
+    const agentSuffix = member.agentId && member.agentId !== `gear:${member.role}` ? theme.fg("dim", ` [${member.agentId}]`) : "";
     const usageSuffix = usage ? theme.fg("muted", ` · ${usage}`) : "";
-    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)} ${theme.fg("muted", member.status)}${usageSuffix}`);
+    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)}${agentSuffix} ${theme.fg("muted", member.status)}${usageSuffix}`);
+  }
+
+  if (snapshot.work && snapshot.work.length > 0) {
+    lines.push(theme.fg("muted", "Work"));
+    for (const item of snapshot.work) {
+      const owner = item.assignee ? theme.fg("muted", ` (${item.assignee})`) : "";
+      const outcome = item.status === "completed"
+        ? theme.fg("dim", ` [${shortRef(item.resultRef)}]`)
+        : item.status === "blocked"
+          ? theme.fg("error", ` — ${oneLine(item.reason, 60)}`)
+          : "";
+      lines.push(`  ${theme.fg("dim", `[${item.status}]`)} ${theme.fg("text", oneLine(item.title, 70))}${owner}${outcome}`);
+    }
   }
 
   if (snapshot.recentPosts.length > 0) {

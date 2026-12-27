@@ -12,6 +12,8 @@ import type {
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
+  TeamConfig,
+  TeamMemberConfig,
 } from "./types.ts";
 export type {
   AccessPolicy,
@@ -26,6 +28,8 @@ export type {
   NetworkRule,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
+  TeamConfig,
+  TeamMemberConfig,
 } from "./types.ts";
 
 const object = (value: unknown, name: string): Record<string, unknown> => {
@@ -391,10 +395,50 @@ const externalAccessMode = (value: unknown, name: string): ExternalAccessMode | 
   return value;
 };
 
+const TEAM_ALIAS_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
+  const teams = object(value, "teams");
+  const result: Record<string, TeamConfig> = {};
+  for (const [teamId, rawTeam] of Object.entries(teams)) {
+    const teamName = `teams.${teamId}`;
+    if (!TEAM_ALIAS_PATTERN.test(teamId)) {
+      throw new Error(`${teamName} has invalid team ID "${teamId}"`);
+    }
+    const teamObj = object(rawTeam, teamName);
+    exactKeys(teamObj, teamName, ["members"]);
+    const rawMembers = object(teamObj.members, `${teamName}.members`);
+    const memberEntries = Object.entries(rawMembers);
+    if (memberEntries.length === 0) {
+      throw new Error(`${teamName}.members must contain at least one member`);
+    }
+    const members: Record<string, TeamMemberConfig> = {};
+    for (const [alias, rawMember] of memberEntries) {
+      const memberName = `${teamName}.members.${alias}`;
+      if (alias === "coordinator") {
+        throw new Error(`${memberName} cannot use reserved alias "coordinator"`);
+      }
+      if (!TEAM_ALIAS_PATTERN.test(alias)) {
+        throw new Error(`${memberName} has invalid member alias "${alias}"`);
+      }
+      const memberObj = object(rawMember, memberName);
+      exactKeys(memberObj, memberName, ["agent"], ["role"]);
+      const agent = string(memberObj.agent, `${memberName}.agent`);
+      const role = memberObj.role === undefined ? undefined : string(memberObj.role, `${memberName}.role`);
+      members[alias] = Object.freeze({
+        agent,
+        ...(role === undefined ? {} : { role }),
+      });
+    }
+    result[teamId] = Object.freeze({ members: Object.freeze(members) });
+  }
+  return Object.freeze(result);
+};
+
 export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
   try {
     const root = object(value, "config");
-    exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "firecrawl"]);
+    exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "teams", "firecrawl"]);
     const filesystem = object(root.filesystem, "filesystem");
     exactKeys(filesystem, "filesystem", ["rules"], ["externalRead", "externalWrite"]);
     const externalRead = externalAccessMode(filesystem.externalRead, "filesystem.externalRead");
@@ -417,6 +461,7 @@ export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
       ...policy,
       ...(root.lsp === undefined ? {} : { lsp: lspConfig(root.lsp) }),
       ...(root.subagents === undefined ? {} : { subagents: subagentsConfig(root.subagents) }),
+      ...(root.teams === undefined ? {} : { teams: teamsConfig(root.teams) }),
       ...(root.firecrawl === undefined ? {} : { firecrawl: firecrawlConfig(root.firecrawl) }),
     });
   } catch (error) {

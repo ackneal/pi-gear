@@ -449,6 +449,7 @@ test("board and team tool renderers produce clean single-line collapsed and stru
 
   const snapshot: SwarmStatusSnapshot = {
     runId: "run-1",
+    teamId: "default",
     goal: "Ship feature",
     members: [
       { id: "coordinator", role: "coordinator", status: "waiting" },

@@ -71,6 +71,10 @@ export async function setupExtension(
   // Children share runtime services but cannot spawn another layer of subagents.
   if (child) return;
 
+  if (config.teams && Object.keys(config.teams).length > 0) {
+    await runtime.loadAgentDefinitions();
+  }
+
   const subagents = setupSubagents(
     pi,
     workspace,

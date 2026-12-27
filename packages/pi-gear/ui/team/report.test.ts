@@ -5,6 +5,7 @@ import { formatSwarmBoardReport } from "./report.ts";
 test("formatSwarmBoardReport formats idle and active team boards cleanly", () => {
   const idle = formatSwarmBoardReport({
     runId: "r1",
+    teamId: "default",
     goal: "Session team collaboration",
     members: [{ id: "coordinator", role: "coordinator", status: "waiting" }],
     recentPosts: [],
@@ -15,6 +16,7 @@ test("formatSwarmBoardReport formats idle and active team boards cleanly", () =>
 
   const active = formatSwarmBoardReport({
     runId: "r2",
+    teamId: "default",
     goal: "Fix auth",
     members: [
       { id: "coordinator", role: "coordinator", status: "waiting" },

@@ -13,16 +13,32 @@ const valid = {
   },
 } as const;
 
-test("runtime config parser accepts strict inherit and override settings", () => {
-  assert.deepEqual(parseModelSettings(valid), valid);
+test("runtime config parser migrates v1 to v2 and accepts strict canonical v2 settings", () => {
+  assert.deepEqual(parseModelSettings(valid), {
+    version: 2,
+    subagents: {
+      "gear:researcher": { mode: "inherit" },
+      "gear:worker": { mode: "override", provider: "provider", model: "org/model", thinkingLevel: "low" },
+    },
+  });
+
+  const canonicalV2 = {
+    version: 2,
+    subagents: {
+      "custom:sec-reviewer": { mode: "inherit" },
+    },
+  };
+  assert.deepEqual(parseModelSettings(canonicalV2), canonicalV2);
 
   const invalid = [
     {},
-    { version: 2 },
+    { version: 3 },
     { version: 1, extra: true },
     { version: 1, subagents: { other: { mode: "inherit" } } },
     { version: 1, subagents: { worker: { mode: "inherit", model: "x" } } },
     { version: 1, subagents: { worker: { mode: "override", provider: "p", model: "m" } } },
+    { version: 2, extra: true },
+    { version: 2, subagents: { "": { mode: "inherit" } } },
   ];
   for (const value of invalid) assert.throws(() => parseModelSettings(value));
 });
@@ -36,8 +52,8 @@ test("runtime config store persists updates and preserves invalid files", async 
     await store.set("worker", valid.subagents.worker);
 
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-      version: 1,
-      subagents: { worker: valid.subagents.worker },
+      version: 2,
+      subagents: { "gear:worker": valid.subagents.worker },
     });
 
     const invalidPath = join(root, "invalid.json");

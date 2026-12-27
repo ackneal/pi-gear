@@ -10,6 +10,11 @@ import { setupSubagentSettings, type SubagentSettings } from "./settings.ts";
 import { openTeamMemberSession } from "./member-session.ts";
 import { createTeamBoardTools } from "./board-tools.ts";
 import { SessionSwarm, type MemberTurnSnapshot, type SwarmStatusSnapshot } from "./swarm.ts";
+import {
+  buildTeamDefinitions,
+  listConfiguredAgentIds,
+  validateTeamDefinition,
+} from "./composition.ts";
 import { BUILTIN_WORKFLOW_IDS, TEAMMATE_ROLES } from "./workflows.ts";
 import { formatSwarmBoardReport } from "../ui/team/report.ts";
 import {
@@ -100,6 +105,7 @@ const teamParameters = Type.Object({
     description: `Workflow ID for start_workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}.`,
   })),
   goal: Type.Optional(Type.String({ description: "Goal for start_workflow (required) or reset (optional)." })),
+  team: Type.Optional(Type.String({ description: "Optional named team definition ID to activate when action is reset." })),
   stage: Type.Optional(Type.String({ description: "Optional target stage ID for advance (supports jumping forward or looping back)." })),
   members: Type.Optional(Type.Array(Type.String(), { description: "Teammate IDs to retire when action is retire." })),
 }, { additionalProperties: false });
@@ -120,7 +126,17 @@ export function setupSubagents(
   frozenModes?: FrozenSandboxModes,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
-  const settings = setupSubagentSettings(pi);
+  const teams = buildTeamDefinitions(config?.teams);
+  const settings = setupSubagentSettings(pi, undefined, {
+    getAgentIds: () => listConfiguredAgentIds(teams),
+    getPreferredModel: (agentId) => {
+      try {
+        return runtime.getAgent(agentId)?.model?.preferred;
+      } catch {
+        return undefined;
+      }
+    },
+  });
 
   let sessionContext: ExtensionContext | undefined;
 
@@ -131,9 +147,11 @@ export function setupSubagents(
   const swarm = new SessionSwarm({
     pi,
     cwd: () => sessionContext?.cwd ?? process.cwd(),
+    teams,
+    validateTeam: (team) => validateTeamDefinition(team, (id) => runtime.resolveAgent(id)),
     ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
-    resolveTurnPolicy(role) {
-      const agent = runtime.resolveAgent(`gear:${role}`);
+    resolveTurnPolicy(role, agentId) {
+      const agent = runtime.resolveAgent(agentId ?? `gear:${role}`);
       const { maxDurationSeconds } = agent.supervision;
       return {
         id: agent.id,
@@ -141,11 +159,11 @@ export function setupSubagents(
         ...(maxDurationSeconds !== undefined ? { maxDurationSeconds } : {}),
       };
     },
-    openMember(member, role, run, signal, onEvent) {
+    openMember(member, role, run, signal, onEvent, agentId) {
       const ctx = sessionContext;
       const cwd = ctx?.cwd ?? process.cwd();
-      const modelSelection = ctx ? settings.resolve(role, ctx) : undefined;
-      const resolved = runtime.resolveAgent(`gear:${role}`);
+      const resolved = runtime.resolveAgent(agentId ?? `gear:${role}`);
+      const modelSelection = ctx ? settings.resolve(resolved.id, ctx, resolved.model?.preferred) : undefined;
       // Pi 1.0.2 exposes the registry, but types its runtime field as private.
       const modelRuntime = ctx?.modelRegistry?.["runtime"];
 
@@ -319,8 +337,9 @@ export function setupSubagents(
     exposure: "model-only",
     executionMode: "sequential",
     description:
-      `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<role>" | "<role>-<slug>"] }) for roles ${TEAMMATE_ROLES.join(", ")}. ` +
-      `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?).`,
+      `Manage the session team and optional workflow. Teammates are ready without starting a team: assign them via team_board_post({ summary, detail?, assign: ["<alias>" | "<alias>-<slug>"], track? }) ` +
+      `for configured teams (${Object.keys(teams).join(", ")}; default roles ${TEAMMATE_ROLES.join(", ")}). ` +
+      `Actions: status; start_workflow (workflow: ${BUILTIN_WORKFLOW_IDS.join(" | ")}, goal); advance (stage?); clear_workflow; retire (members: string[]); reset (goal?, team?).`,
     parameters: teamParameters,
     renderShell: "self",
     renderCall: emptyRenderCall,
@@ -356,7 +375,7 @@ export function setupSubagents(
           return { content: [{ type: "text", text: JSON.stringify({ retired, status: snapshot }) }], details: { retired, status: snapshot } };
         }
         case "reset": {
-          const snapshot = await swarm.reset(input.goal);
+          const snapshot = await swarm.reset(input.goal, input.team);
           return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
         }
         default:

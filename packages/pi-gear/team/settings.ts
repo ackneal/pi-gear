@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { selectSubagentModel } from "./model-selector.ts";
 import {
+  canonicalSubagentId,
   FileModelSettingsStore,
   type SubagentId,
   type SubagentModelSetting,
@@ -8,11 +9,12 @@ import {
 import type { ModelSelection } from "./types.ts";
 
 export const SUBAGENTS = ["researcher", "worker", "reviewer"] as const;
+export const DEFAULT_AGENT_IDS = ["gear:researcher", "gear:worker", "gear:reviewer"] as const;
 
 export interface SubagentSummary {
   id: SubagentId;
   mode: "inherit" | "override";
-  source: "main" | "runtime";
+  source: "main" | "runtime" | "definition";
   modelSelection: ModelSelection;
   available: boolean;
 }
@@ -24,8 +26,13 @@ export interface ModelSettingsStore {
   set(id: SubagentId, setting: SubagentModelSetting): Promise<void>;
 }
 
+export interface SubagentSettingsOptions {
+  readonly getAgentIds?: () => readonly string[];
+  readonly getPreferredModel?: (agentId: string) => string | undefined;
+}
+
 export interface SubagentSettings {
-  resolve(id: SubagentId, ctx: ExtensionContext): ModelSelection;
+  resolve(id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection;
   summaries(ctx: ExtensionContext): SubagentSummary[];
   settingsError(): string | undefined;
   configure(args: string, ctx: ExtensionCommandContext): Promise<void>;
@@ -45,14 +52,6 @@ async function selectOption<T extends string>(
   return await ctx.ui.select(title, [...options]) as T | undefined;
 }
 
-async function selectSubagent(args: string, ctx: ExtensionCommandContext): Promise<SubagentId | undefined> {
-  const requested = args.trim();
-  if (SUBAGENTS.includes(requested as SubagentId)) return requested as SubagentId;
-
-  const selected = await selectOption(ctx, "Configure subagent", SUBAGENTS);
-  return SUBAGENTS.includes(selected as SubagentId) ? selected as SubagentId : undefined;
-}
-
 function mainModelSelection(ctx: ExtensionContext): ModelSelection {
   return {
     ...(ctx.model ? { model: `${ctx.model.provider}/${ctx.model.id}` } : {}),
@@ -60,43 +59,113 @@ function mainModelSelection(ctx: ExtensionContext): ModelSelection {
   };
 }
 
-function resolveModelSelection(setting: SubagentModelSetting | undefined, ctx: ExtensionContext): ModelSelection {
-  return setting?.mode === "override"
-    ? { model: `${setting.provider}/${setting.model}`, thinkingLevel: setting.thinkingLevel }
-    : mainModelSelection(ctx);
+function isModelAvailable(selection: ModelSelection, availableModels: readonly { provider: string; id: string }[], ctx: ExtensionContext): boolean {
+  if (!selection.model) return ctx.model !== undefined;
+  const slash = selection.model.indexOf("/");
+  if (slash === -1) {
+    return availableModels.some((model) => model.id === selection.model);
+  }
+  const provider = selection.model.slice(0, slash);
+  const modelId = selection.model.slice(slash + 1);
+  return availableModels.some((model) => model.provider === provider && model.id === modelId);
+}
+
+function resolveModelSelection(
+  setting: SubagentModelSetting | undefined,
+  preferredModel: string | undefined,
+  ctx: ExtensionContext,
+): { readonly selection: ModelSelection; readonly mode: "inherit" | "override"; readonly source: "main" | "runtime" | "definition" } {
+  if (setting?.mode === "override") {
+    return {
+      selection: { model: `${setting.provider}/${setting.model}`, thinkingLevel: setting.thinkingLevel },
+      mode: "override",
+      source: "runtime",
+    };
+  }
+  if (setting?.mode === "inherit") {
+    return {
+      selection: mainModelSelection(ctx),
+      mode: "inherit",
+      source: "runtime",
+    };
+  }
+  if (preferredModel) {
+    return {
+      selection: {
+        model: preferredModel,
+        ...(ctx.thinkingLevel ? { thinkingLevel: ctx.thinkingLevel } : {}),
+      },
+      mode: "override",
+      source: "definition",
+    };
+  }
+  return {
+    selection: mainModelSelection(ctx),
+    mode: "inherit",
+    source: "main",
+  };
+}
+
+async function selectSubagent(
+  args: string,
+  candidates: readonly string[],
+  ctx: ExtensionCommandContext,
+): Promise<SubagentId | undefined> {
+  const requested = args.trim();
+  if (requested) {
+    const canonical = canonicalSubagentId(requested);
+    if (candidates.includes(canonical)) return canonical;
+  }
+
+  const selected = await selectOption(ctx, "Configure subagent", candidates);
+  return selected && candidates.includes(selected) ? selected : undefined;
 }
 
 export function setupSubagentSettings(
   pi: ExtensionAPI,
   settingsStore: ModelSettingsStore = new FileModelSettingsStore(),
+  options: SubagentSettingsOptions = {},
 ): SubagentSettings {
   pi.on("session_start", async () => settingsStore.load());
 
-  const resolve = (id: SubagentId, ctx: ExtensionContext): ModelSelection =>
-    resolveModelSelection(settingsStore.get(id), ctx);
+  const listCandidates = (): readonly string[] => {
+    const ids = new Set<string>(DEFAULT_AGENT_IDS);
+    for (const id of options.getAgentIds?.() ?? []) {
+      ids.add(canonicalSubagentId(id));
+    }
+    return [...ids];
+  };
+
+  const resolve = (id: SubagentId, ctx: ExtensionContext, preferredModel?: string): ModelSelection => {
+    const canonicalId = canonicalSubagentId(id);
+    const effectivePreferred = preferredModel ?? options.getPreferredModel?.(canonicalId);
+    return resolveModelSelection(settingsStore.get(canonicalId), effectivePreferred, ctx).selection;
+  };
 
   return {
     resolve,
     summaries(ctx) {
       const availableModels = ctx.modelRegistry.getAvailable();
 
-      return SUBAGENTS.map((id) => {
+      return listCandidates().map((id) => {
         const setting = settingsStore.get(id);
+        const preferred = options.getPreferredModel?.(id);
+        const resolved = resolveModelSelection(setting, preferred, ctx);
 
         return {
           id,
-          mode: setting?.mode ?? "inherit",
-          source: setting ? "runtime" : "main",
-          modelSelection: resolveModelSelection(setting, ctx),
-          available: setting?.mode === "override"
-            ? availableModels.some((model) => model.provider === setting.provider && model.id === setting.model)
-            : ctx.model !== undefined,
+          mode: resolved.mode,
+          source: resolved.source,
+          modelSelection: resolved.selection,
+          available: resolved.source === "main" || (resolved.source === "runtime" && resolved.mode === "inherit")
+            ? ctx.model !== undefined
+            : isModelAvailable(resolved.selection, availableModels, ctx),
         };
       });
     },
     settingsError: () => settingsStore.error(),
     async configure(args, ctx) {
-      const id = await selectSubagent(args, ctx);
+      const id = await selectSubagent(args, listCandidates(), ctx);
       if (!id) return;
 
       const action = await selectOption(ctx, `${id} model`, ["Inherit from main", "Choose model"]);

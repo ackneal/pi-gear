@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { SubagentId, SubagentModelSetting } from "./model-settings.ts";
+import { canonicalSubagentId, type SubagentId, type SubagentModelSetting } from "./model-settings.ts";
 import { setupSubagentSettings, type ModelSettingsStore } from "./settings.ts";
 
 function harness(saved: Partial<Record<SubagentId, SubagentModelSetting>> = {}) {
-  const defaults = { ...saved };
+  const defaults: Partial<Record<SubagentId, SubagentModelSetting>> = {};
+  for (const [key, value] of Object.entries(saved)) {
+    if (value !== undefined) defaults[canonicalSubagentId(key)] = value;
+  }
   const handlers: Record<string, (event: unknown, ctx: ExtensionContext) => void | Promise<void>> = {};
   const pi = {
     on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>) => {
@@ -15,8 +18,8 @@ function harness(saved: Partial<Record<SubagentId, SubagentModelSetting>> = {}) 
   const runtime = {
     load: async () => {},
     error: () => undefined,
-    get: (id) => defaults[id],
-    set: async (id, setting) => { defaults[id] = setting; },
+    get: (id) => defaults[canonicalSubagentId(id)],
+    set: async (id, setting) => { defaults[canonicalSubagentId(id)] = setting; },
   } satisfies ModelSettingsStore;
   const settings = setupSubagentSettings(pi, runtime);
 
