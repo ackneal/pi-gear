@@ -603,8 +603,15 @@ export class SessionSwarm {
     const primaryWorkItemId = ownedWorkIds[0];
     for (const id of ownedWorkIds) {
       const status = run.getWork(id)?.status;
-      const shouldActivate = deliveries.some((delivery) => delivery.post.workItemId === id && delivery.post.report !== "blocked");
-      if (shouldActivate && (status === "pending" || status === "blocked") && run.snapshot().status === "open") {
+      let latestReport: BoardDelivery["post"]["report"];
+      let latestSeq = -1;
+      for (const delivery of deliveries) {
+        if (delivery.post.workItemId === id && delivery.post.sequence >= latestSeq) {
+          latestSeq = delivery.post.sequence;
+          latestReport = delivery.post.report;
+        }
+      }
+      if (latestReport !== "blocked" && (status === "pending" || status === "blocked") && run.snapshot().status === "open") {
         try { run.updateWork(id, { status: "active" }); } catch {}
       }
     }

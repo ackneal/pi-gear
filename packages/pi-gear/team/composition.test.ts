@@ -595,6 +595,41 @@ test("SessionSwarm rejects prototype team IDs, preserves report: blocked on turn
     await helperDone;
     assert.doesNotMatch(prompts.get("helper") ?? "", /report: "completed"/);
     assert.match(prompts.get("owner") ?? "", /report: "completed"/);
+
+    // Same-tick batch [unreported, blocked] must stay blocked when the turn starts.
+    const batchedBlocked = swarm.currentRun().post("coordinator", {
+      summary: "Batched item",
+      assign: ["owner"],
+      track: true,
+    });
+    const batchId = batchedBlocked.workItemId!;
+    swarm.currentRun().post("coordinator", {
+      workItemId: batchId,
+      report: "blocked",
+      summary: "Stop on dep",
+      detail: "Blocked in same tick",
+      assign: ["owner"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(swarm.currentRun().getWork(batchId)?.status, "blocked");
+    assert.equal(statusesSeen.at(-1), "blocked");
+
+    // Same-tick batch [blocked, unreported] transitions back to active.
+    swarm.currentRun().post("coordinator", {
+      workItemId: batchId,
+      report: "blocked",
+      summary: "Blocked again",
+      detail: "Still waiting",
+      assign: ["owner"],
+    });
+    swarm.currentRun().post("coordinator", {
+      workItemId: batchId,
+      summary: "Unblocked now",
+      assign: ["owner"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(swarm.currentRun().getWork(batchId)?.status, "active");
+    assert.equal(statusesSeen.at(-1), "active");
   } finally {
     await swarm.dispose();
   }
