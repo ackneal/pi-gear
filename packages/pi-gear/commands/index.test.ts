@@ -185,7 +185,7 @@ test("gear commands are centrally registered and delegate to their services", as
   assert.deepEqual([...commands.keys()].sort(), Object.values(COMMANDS).sort());
   assert.equal(commands.has("gear:subagent-inspect"), false);
   assert.equal(commands.has(COMMANDS.agents), true);
-  await commands.get(COMMANDS.subagentModel)?.handler("worker", ctx);
+  await commands.get(COMMANDS.agentModel)?.handler("worker", ctx);
   await commands.get(COMMANDS.doctor)?.handler("", ctx);
   assert.deepEqual(calls, ["model:worker", "lsp:/workspace", "doctor:Sandbox: enabled"]);
 });

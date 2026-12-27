@@ -23,7 +23,7 @@ export interface ModelSettingsStore {
   load(): Promise<void>;
   error(): string | undefined;
   get(id: SubagentId): SubagentModelSetting | undefined;
-  set(id: SubagentId, setting: SubagentModelSetting): Promise<void>;
+  set(id: SubagentId, setting: SubagentModelSetting | undefined): Promise<void>;
 }
 
 export interface SubagentSettingsOptions {
@@ -168,10 +168,16 @@ export function setupSubagentSettings(
       const id = await selectSubagent(args, listCandidates(), ctx);
       if (!id) return;
 
-      const action = await selectOption(ctx, `${id} model`, ["Inherit from main", "Choose model"]);
+      const action = await selectOption(ctx, `${id} model`, ["Inherit from main", "Choose model", "Use definition default"]);
       if (!action) return;
 
       try {
+        if (action === "Use definition default") {
+          await settingsStore.set(id, undefined);
+          ctx.ui.notify(`${id} cleared; using definition default or main model`, "info");
+          return;
+        }
+
         let setting: SubagentModelSetting = { mode: "inherit" };
         if (action === "Choose model") {
           const selected = await selectSubagentModel(

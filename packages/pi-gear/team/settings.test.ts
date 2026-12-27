@@ -19,7 +19,11 @@ function harness(saved: Partial<Record<SubagentId, SubagentModelSetting>> = {}) 
     load: async () => {},
     error: () => undefined,
     get: (id) => defaults[canonicalSubagentId(id)],
-    set: async (id, setting) => { defaults[canonicalSubagentId(id)] = setting; },
+    set: async (id, setting) => {
+      const key = canonicalSubagentId(id);
+      if (setting) defaults[key] = setting;
+      else delete defaults[key];
+    },
   } satisfies ModelSettingsStore;
   const settings = setupSubagentSettings(pi, runtime);
 
@@ -136,4 +140,28 @@ test("inherit and model choices write defaults without a scope prompt", async ()
   assert.deepEqual(current.settings.resolve("worker", ctx), { model: "main/current", thinkingLevel: "low" });
   assert.equal(selections.length, 0);
   assert.match(notices.at(-1) ?? "", /inherit saved as the default/);
+});
+
+test("Use definition default clears saved override so preferredModel applies again", async () => {
+  const current = harness({
+    "gear:reviewer": { mode: "override", provider: "saved", model: "worker", thinkingLevel: "high" },
+  });
+  const selections = ["Use definition default"];
+  const ctx = current.context({
+    ui: {
+      select: async () => selections.shift(),
+      notify: () => {},
+    },
+  });
+  await current.handlers.session_start?.({}, ctx);
+  assert.deepEqual(current.settings.resolve("gear:reviewer", ctx, "preferred/reviewer"), {
+    model: "saved/worker",
+    thinkingLevel: "high",
+  });
+
+  await current.settings.configure("gear:reviewer", ctx);
+  assert.deepEqual(current.settings.resolve("gear:reviewer", ctx, "preferred/reviewer"), {
+    model: "preferred/reviewer",
+    thinkingLevel: "low",
+  });
 });

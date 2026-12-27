@@ -12,7 +12,7 @@ import type { WorkspaceServices } from "../workspace/setup.ts";
 export const COMMANDS = {
   doctor: "gear:doctor",
   sandbox: "gear:sandbox",
-  subagentModel: "gear:subagent-model",
+  agentModel: "gear:agent-model",
   agents: "gear:agents",
 } as const;
 
@@ -33,8 +33,8 @@ export function setupCommands(pi: ExtensionAPI, services: CommandServices): void
     }),
   });
 
-  pi.registerCommand(COMMANDS.subagentModel, {
-    description: "Set the persistent model and thinking default for a subagent",
+  pi.registerCommand(COMMANDS.agentModel, {
+    description: "Set the persistent model and thinking default for an agent definition",
     handler: (args, ctx) => services.subagents.settings.configure(args, ctx),
   });
 
