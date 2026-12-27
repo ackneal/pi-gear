@@ -148,8 +148,15 @@ export class SessionSwarm {
 
     const initialTeamId = options.defaultTeamId ?? DEFAULT_TEAM_ID;
     const initialTeam = this.lookupTeam(initialTeamId);
-    if (options.defaultTeamId !== undefined || (options.teams && Object.keys(options.teams).some((id) => id !== DEFAULT_TEAM_ID))) {
+    if (options.defaultTeamId !== undefined) {
       this.validateTeam?.(initialTeam);
+    }
+    if (options.teams && this.validateTeam) {
+      for (const [id, team] of Object.entries(options.teams)) {
+        if (id !== DEFAULT_TEAM_ID) {
+          this.validateTeam(team);
+        }
+      }
     }
     this.activeTeam = initialTeam;
 
@@ -323,7 +330,7 @@ export class SessionSwarm {
       nextTeam = candidate;
     }
     this.pendingResetGoal = goal?.trim() || DEFAULT_SESSION_GOAL;
-    this.pendingResetTeam = nextTeam ?? this.activeTeam;
+    this.pendingResetTeam = nextTeam ?? this.pendingResetTeam ?? this.activeTeam;
     if (this.resetting) return this.resetting;
 
     this.detachWorkflow();
@@ -385,6 +392,7 @@ export class SessionSwarm {
     if (this.disposed) return;
     this.disposed = true;
     this.pendingResetGoal = undefined;
+    this.pendingResetTeam = undefined;
     this.unsubscribeRun?.();
     this.detachWorkflow();
     for (const unsub of this.piSubscriptions) unsub();
@@ -578,7 +586,8 @@ export class SessionSwarm {
     )];
     const primaryWorkItemId = ownedWorkIds[0];
     for (const id of ownedWorkIds) {
-      if (run.getWork(id)?.status === "pending" && run.snapshot().status === "open") {
+      const status = run.getWork(id)?.status;
+      if ((status === "pending" || status === "blocked") && run.snapshot().status === "open") {
         try { run.updateWork(id, { status: "active" }); } catch {}
       }
     }

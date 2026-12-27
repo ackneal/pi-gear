@@ -83,15 +83,27 @@ test("parseExtensionConfig strictly validates teams configuration", () => {
     () => parseExtensionConfig({ ...base, teams: { bad: { members: { dev: { agent: "gear:worker", extra: true } } } } }),
     /invalid keys/,
   );
+  assert.throws(
+    () => parseExtensionConfig({ ...base, teams: { bad: { members: { dev: { agent: "gear:worker", role: "coordinator" } } } } }),
+    /reserved role "coordinator"/,
+  );
 });
 
-test("validateTeamDefinition rejects unknown agent definitions", () => {
+test("validateTeamDefinition rejects unknown agent definitions and reserved coordinator role", () => {
   const team = buildTeamDefinitions({
     bad: { members: { sec: { agent: "custom:missing", role: "reviewer" } } },
   }).bad!;
   assert.throws(
     () => validateTeamDefinition(team, (id) => { throw new Error(`Unknown agent: ${id}`); }),
     /Unknown agent: custom:missing/,
+  );
+
+  const reservedRoleTeam = buildTeamDefinitions({
+    bad: { members: { sec: { agent: "gear:reviewer", role: "coordinator" } } },
+  }).bad!;
+  assert.throws(
+    () => validateTeamDefinition(reservedRoleTeam, () => { throw new Error("should not resolve"); }),
+    /reserved role "coordinator"/,
   );
 });
 
@@ -368,6 +380,110 @@ test("SessionSwarm transitions tracked work pending->active, preserves completed
     assert.equal(retiredWork?.status, "blocked");
     assert.match(retiredWork?.status === "blocked" ? retiredWork.reason : "", /Owner retired: worker-2/);
     assert.equal(swarm.currentRun().getWork(completedWorkId)?.status, "completed");
+  } finally {
+    await swarm.dispose();
+  }
+});
+
+test("SessionSwarm validates non-default teams at startup and preserves pendingResetTeam across concurrent resets", async () => {
+  const invalidTeams = buildTeamDefinitions({
+    broken: { members: { sec: { agent: "custom:missing", role: "reviewer" } } },
+  });
+  assert.throws(
+    () => new SessionSwarm({
+      teams: invalidTeams,
+      validateTeam: (team) => {
+        if (team.id === "broken") throw new Error("Unknown agent: custom:missing");
+      },
+      async openMember() {
+        return { async prompt() {}, async abort() {}, async close() {} };
+      },
+    }),
+    /Unknown agent: custom:missing/,
+  );
+
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const teams = buildTeamDefinitions({
+    audit: { members: { sec: { agent: "custom:sec", role: "reviewer" } } },
+  });
+  const swarm = new SessionSwarm({
+    teams,
+    async openMember() {
+      return {
+        async prompt() {},
+        async abort() {},
+        async close() { await closeGate; },
+      };
+    },
+  });
+
+  try {
+    swarm.currentRun().post("coordinator", { summary: "Open session", assign: ["worker-1"] });
+    await new Promise((r) => setTimeout(r, 20));
+    const firstReset = swarm.reset("Switch to audit", "audit");
+    const secondReset = swarm.reset("Updated goal without team");
+    releaseClose();
+    const [firstStatus, secondStatus] = await Promise.all([firstReset, secondReset]);
+    assert.equal(firstStatus.teamId, "audit");
+    assert.equal(secondStatus.teamId, "audit");
+    assert.equal(secondStatus.goal, "Updated goal without team");
+  } finally {
+    await swarm.dispose();
+  }
+});
+
+test("SessionSwarm transitions blocked tracked work back to active on explicit retry reassignment", async () => {
+  const seenStatuses: string[] = [];
+  const swarm = new SessionSwarm({
+    async openMember(member, _role, run) {
+      return {
+        async prompt(text: string) {
+          const match = /"workItemId":"([^"]+)"/.exec(text);
+          const workItemId = match?.[1];
+          if (member === "worker-1" && workItemId) {
+            const current = run.getWork(workItemId);
+            if (current) seenStatuses.push(current.status);
+            run.post(member, {
+              workItemId,
+              report: "completed",
+              summary: "Retry succeeded",
+              detail: "Completed on second attempt.",
+              assign: ["coordinator"],
+            });
+          }
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  try {
+    const initial = swarm.currentRun().post("coordinator", {
+      summary: "Initial attempt",
+      assign: ["worker-1"],
+      track: true,
+    });
+    const workItemId = initial.workItemId!;
+    await new Promise((r) => setTimeout(r, 30));
+    swarm.currentRun().post("coordinator", {
+      workItemId,
+      report: "blocked",
+      summary: "Needs retry",
+      detail: "Temporary upstream failure.",
+    });
+    assert.equal(swarm.currentRun().getWork(workItemId)?.status, "blocked");
+
+    seenStatuses.length = 0;
+    swarm.currentRun().post("coordinator", {
+      workItemId,
+      summary: "Retry work",
+      assign: ["worker-1"],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(seenStatuses, ["active"]);
+    assert.equal(swarm.currentRun().getWork(workItemId)?.status, "completed");
   } finally {
     await swarm.dispose();
   }

@@ -112,7 +112,7 @@ export function formatDoctor(
   lines.push("", "Subagents:");
   if (settingsError) lines.push(`Runtime config: invalid · ${settingsError}`);
   for (const summary of subagents) {
-    const availability = activeTools.includes(summary.id) ? "enabled" : "disabled";
+    const availability = activeTools.includes(summary.id) || activeTools.includes("team") ? "enabled" : "disabled";
     const modelSelection = formatModelSelection(summary.modelSelection) ?? "unresolved";
     const modelStatus = summary.available ? "" : " · model unavailable";
     lines.push(`- ${summary.id}: ${availability} · ${summary.source} ${summary.mode} · ${modelSelection}${modelStatus}`);

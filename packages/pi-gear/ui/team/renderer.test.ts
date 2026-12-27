@@ -742,3 +742,40 @@ test("renderBoardPostResult labels multi-member assignments with Board #<seq> in
     component.dispose();
   }
 });
+
+test("BoardAssignResultComponent resolves custom member role via swarm.resolveMember", () => {
+  const run = new TeamRun({
+    goal: "Audit",
+    members: ["coordinator", "sec-a"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
+    summary: "Security audit",
+    assign: ["sec-a"],
+  });
+  const resolvedRoles: string[] = [];
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { invalidate: () => {}, args: { assign: post.assign, summary: post.summary } },
+    {
+      getTurnForPost: () => undefined,
+      subscribeTurns: () => () => {},
+      currentRun: () => run,
+      resolveMember: (memberId: string) => {
+        resolvedRoles.push(memberId);
+        return memberId === "sec-a"
+          ? { memberId: "sec-a", alias: "sec-a", role: "reviewer", agentId: "custom:sec-reviewer" }
+          : undefined;
+      },
+    },
+  );
+  assert.ok(component instanceof BoardAssignResultComponent);
+  try {
+    assert.deepEqual(resolvedRoles, ["sec-a"]);
+    assert.match(component.render(120).join("\n"), /sec-a · Security audit/);
+  } finally {
+    component.dispose();
+  }
+});

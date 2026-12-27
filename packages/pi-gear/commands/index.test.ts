@@ -28,6 +28,14 @@ test("doctor reports active subagents and their resolved model settings", () => 
   assert.match(output, /- researcher: enabled · main inherit · \(main\) model-a • low/);
   assert.match(output, /- worker: disabled · runtime override · \(provider\) model-b • high · model unavailable/);
   assert.doesNotMatch(output, /\nLSP:/);
+
+  const withTeamTool = formatDoctor(
+    sandboxStatus,
+    [{ id: "gear:researcher", mode: "inherit", source: "main", modelSelection: { model: "main/model-a", thinkingLevel: "low" }, available: true }],
+    ["team"],
+    "darwin",
+  );
+  assert.match(withTeamTool, /- gear:researcher: enabled · main inherit · \(main\) model-a • low/);
 });
 
 test("doctor formats configured LSP server statuses", () => {

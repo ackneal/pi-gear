@@ -425,6 +425,9 @@ const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
       exactKeys(memberObj, memberName, ["agent"], ["role"]);
       const agent = string(memberObj.agent, `${memberName}.agent`);
       const role = memberObj.role === undefined ? undefined : string(memberObj.role, `${memberName}.role`);
+      if (role === "coordinator") {
+        throw new Error(`${memberName}.role cannot use reserved role "coordinator"`);
+      }
       members[alias] = Object.freeze({
         agent,
         ...(role === undefined ? {} : { role }),

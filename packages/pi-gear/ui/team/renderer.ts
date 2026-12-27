@@ -33,7 +33,9 @@ type ToolRenderContext = {
   isError?: boolean;
 };
 
-type SwarmTurnSource = Pick<SessionSwarm, "getTurnForPost" | "subscribeTurns" | "currentRun">;
+type SwarmTurnSource = Pick<SessionSwarm, "getTurnForPost" | "subscribeTurns" | "currentRun"> & {
+  resolveMember?: SessionSwarm["resolveMember"];
+};
 
 type TurnCard = Pick<MemberTurnSnapshot, "member" | "role" | "task" | "requestDetail"> & {
   readonly run?: TaskViewSnapshot;
@@ -307,7 +309,7 @@ export class BoardAssignResultComponent implements Component {
         this.cards.set(member, {
           branchKey: `${runSnapshot.id}:${sequence}:${member}`,
           member,
-          role: parseTeammateRole(member) ?? "worker",
+          role: this.swarm.resolveMember?.(member)?.role ?? parseTeammateRole(member) ?? "worker",
           task: this.post.summary,
           queued: true,
         });
@@ -320,7 +322,7 @@ export class BoardAssignResultComponent implements Component {
         ? {
             branchKey: `${runSnapshot.id}:${sequence}:${member}`,
             member,
-            role: parseTeammateRole(member) ?? "worker",
+            role: this.swarm.resolveMember?.(member)?.role ?? parseTeammateRole(member) ?? "worker",
             task: this.post.summary,
           }
         : undefined);
