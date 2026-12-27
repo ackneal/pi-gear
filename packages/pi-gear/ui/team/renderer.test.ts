@@ -231,7 +231,7 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   assert.ok(comp instanceof BoardAssignResultComponent);
   try {
     const runningText = comp.render(120).join("\n");
-    assert.match(runningText, /Team · Inspect renderer\s+1 running/);
+    assert.doesNotMatch(runningText, /^Team · /m);
     assert.match(runningText, /researcher-1 · Inspect renderer/);
     assert.match(runningText, /◌ Read/);
 
@@ -686,7 +686,7 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
   );
 
   const collapsed = component.render(120).join("\n");
-  assert.match(collapsed, /Team · Peer handoff smoke test/);
+  assert.doesNotMatch(collapsed, /^Team · /m);
   assert.match(collapsed, /✓ researcher · Peer handoff smoke test/);
   assert.doesNotMatch(collapsed, /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
 
@@ -694,9 +694,9 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
     type: "click",
     button: "left",
     x: 4,
-    y: 1,
+    y: 0,
     screenX: 4,
-    screenY: 1,
+    screenY: 0,
     width: 120,
     height: 10,
     shift: false,
@@ -705,4 +705,39 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
   });
   assert.deepEqual(click, { handled: true, render: true });
   assert.match(component.render(120).join("\n"), /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
+});
+
+test("renderBoardPostResult labels multi-member assignments with Board #<seq> instead of Team", () => {
+  const run = new TeamRun({
+    goal: "Review auth changes",
+    members: ["coordinator", "reviewer-1", "reviewer-2"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
+    summary: "Parallel auth review",
+    assign: ["reviewer-1", "reviewer-2"],
+  });
+  const swarmStub = {
+    getTurnForPost: () => undefined,
+    subscribeTurns: () => () => {},
+    currentRun: () => run,
+  };
+
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { invalidate: () => {}, args: { assign: post.assign, summary: post.summary } },
+    swarmStub,
+  );
+  assert.ok(component instanceof BoardAssignResultComponent);
+  try {
+    const rendered = component.render(120).join("\n");
+    assert.match(rendered, new RegExp(`Board #${post.sequence} · Parallel auth review\\s+2 members`));
+    assert.doesNotMatch(rendered, /^Team · /m);
+    assert.match(rendered, /reviewer-1 · Parallel auth review/);
+    assert.match(rendered, /reviewer-2 · Parallel auth review/);
+  } finally {
+    component.dispose();
+  }
 });

@@ -216,6 +216,8 @@ export class BoardAssignResultComponent implements Component {
       now: Date.now(),
       globalExpanded: this.options.expanded,
       expansionStore: sharedBranchExpansion,
+      showHeader: this.branches.length > 1,
+      headerLabel: `Board #${this.post.sequence}`,
     });
     this.hitMap = rendered.hitMap;
     return rendered.lines;
