@@ -1,4 +1,9 @@
-import type { SessionMetricsSnapshot } from "../ui/monitor/metrics.ts";
+import type {
+  AggregatedSessionMetricsSnapshot,
+  SessionMetricsSnapshot,
+} from "../ui/monitor/metrics.ts";
+
+export type BenchmarkMetricsSnapshot = SessionMetricsSnapshot | AggregatedSessionMetricsSnapshot;
 
 export type BenchmarkCacheCondition = "cold" | "warm";
 
@@ -36,7 +41,7 @@ export interface BenchmarkTrialRecord {
   readonly trialIndex: number;
   readonly environment: BenchmarkEnvironmentSpec;
   readonly passed: boolean;
-  readonly metrics?: SessionMetricsSnapshot | undefined;
+  readonly metrics?: BenchmarkMetricsSnapshot | undefined;
   readonly error?: string | undefined;
 }
 
@@ -66,6 +71,7 @@ export interface BenchmarkSummary {
   readonly totalToolErrors: number;
   readonly totalResultBytes: number;
   readonly totalCompactions: number;
+  readonly totalRetries: number;
   readonly weightedCacheHitRate?: number | undefined;
 }
 
@@ -157,19 +163,19 @@ export async function runBenchmarkTrial(
   fixture: BenchmarkTaskFixture,
   trialIndex: number,
   environment: BenchmarkEnvironmentSpec,
-  execute: (fixture: BenchmarkTaskFixture) => Promise<SessionMetricsSnapshot>,
-  getPartialMetrics?: () => SessionMetricsSnapshot | undefined,
+  execute: (fixture: BenchmarkTaskFixture) => Promise<BenchmarkMetricsSnapshot>,
+  getPartialMetrics?: () => BenchmarkMetricsSnapshot | undefined,
 ): Promise<BenchmarkTrialRecord> {
   const normalizedEnvironment: BenchmarkEnvironmentSpec = {
     ...environment,
     activeTools: normalizeActiveTools(environment.activeTools),
   };
 
-  let metrics: SessionMetricsSnapshot;
+  let metrics: BenchmarkMetricsSnapshot;
   try {
     metrics = await execute(fixture);
   } catch (error) {
-    let partialMetrics: SessionMetricsSnapshot | undefined;
+    let partialMetrics: BenchmarkMetricsSnapshot | undefined;
     try {
       partialMetrics = getPartialMetrics?.();
     } catch {
@@ -238,7 +244,7 @@ export function summarizeBenchmarkTrials(
     const sampleSize = group.length;
     const passedCount = group.filter((t) => t.passed).length;
     const measured = group.filter(
-      (t): t is BenchmarkTrialRecord & { readonly metrics: SessionMetricsSnapshot } =>
+      (t): t is BenchmarkTrialRecord & { readonly metrics: BenchmarkMetricsSnapshot } =>
         t.metrics !== undefined,
     );
     const measuredSampleSize = measured.length;
@@ -282,6 +288,7 @@ export function summarizeBenchmarkTrials(
         0,
       ),
       totalCompactions: measured.reduce((acc, t) => acc + t.metrics.compactions, 0),
+      totalRetries: measured.reduce((acc, t) => acc + (t.metrics.retries ?? 0), 0),
       ...(cachePrompt > 0 ? { weightedCacheHitRate: (cacheRead / cachePrompt) * 100 } : {}),
     });
   }
@@ -309,6 +316,12 @@ export function formatBenchmarkJsonl(trials: readonly BenchmarkTrialRecord[]): s
           ? {
               metricsMissing: false,
               wallTimeMs: trial.metrics.wallTimeMs,
+              ...("sessionCount" in trial.metrics
+                ? {
+                    sessionCount: trial.metrics.sessionCount,
+                    cumulativeWallTimeMs: trial.metrics.cumulativeWallTimeMs,
+                  }
+                : {}),
               turns: trial.metrics.turns,
               outerTools: trial.metrics.tools.outerTotal,
               nestedTools: trial.metrics.tools.nestedTotal,
@@ -319,6 +332,8 @@ export function formatBenchmarkJsonl(trials: readonly BenchmarkTrialRecord[]): s
                 trial.metrics.tools.resultBytesTotal + trial.metrics.tools.nestedResultBytesTotal,
               usage: trial.metrics.usage,
               compactions: trial.metrics.compactions,
+              retries: trial.metrics.retries ?? 0,
+              failedRetries: trial.metrics.failedRetries ?? 0,
             }
           : {
               metricsMissing: true,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,8 @@ import { FilesystemAccess } from "./filesystem/access.ts";
 import { setupRequestCommand } from "./request-command.ts";
 import { setupTaskState } from "../context/state/index.ts";
 import { setupSubagents } from "../team/index.ts";
+import { setupLsp } from "../lsp/index.ts";
+import { LspManager } from "../lsp/manager.ts";
 import { registerWorkspaceTools } from "../workspace/tools.ts";
 import { attachSessionMetrics, SessionMetricsObserver } from "../ui/monitor/metrics.ts";
 import { createToolStatsTracker, type SessionEntryLike } from "../ui/monitor/state.ts";
@@ -111,6 +114,8 @@ async function runOfflineSession(options: {
   readonly turns: readonly ScriptedAssistantTurn[];
   readonly extensionFactories: readonly ExtensionFactory[];
   readonly tools?: string[];
+  readonly headless?: boolean;
+  readonly emitShutdown?: boolean;
   readonly uiSelect?: () => Promise<string | undefined>;
   readonly uiConfirm?: () => Promise<boolean>;
   readonly onSessionReady?: (session: AgentSession) => void;
@@ -151,40 +156,44 @@ async function runOfflineSession(options: {
   });
   (session.agent as any).streamFunction = makeOfflineStreamFn(options.turns);
 
-  await session.bindExtensions({
-    uiContext: {
-      select: options.uiSelect ?? (async () => undefined),
-      confirm: options.uiConfirm ?? (async () => false),
-      input: async () => undefined,
-      notify: () => {},
-      onTerminalInput: () => () => {},
-      setStatus: () => {},
-      setWorkingMessage: () => {},
-      setWorkingVisible: () => {},
-      setWorkingIndicator: () => {},
-      setHiddenThinkingLabel: () => {},
-      setWidget: () => {},
-      setFooter: () => {},
-      setHeader: () => {},
-      setTitle: () => {},
-      custom: (async () => undefined) as any,
-      pasteToEditor: () => {},
-      setEditorText: () => {},
-      getEditorText: () => "",
-      editor: async () => undefined,
-      addAutocompleteProvider: () => {},
-      setEditorComponent: () => {},
-      getEditorComponent: () => undefined,
-      get theme() {
-        return {} as any;
-      },
-      getAllThemes: () => [],
-      getTheme: () => undefined,
-      setTheme: () => ({ success: false, error: "no ui" }),
-      getToolsExpanded: () => false,
-      setToolsExpanded: () => {},
-    },
-  });
+  await session.bindExtensions(
+    options.headless
+      ? {}
+      : {
+          uiContext: {
+            select: options.uiSelect ?? (async () => undefined),
+            confirm: options.uiConfirm ?? (async () => false),
+            input: async () => undefined,
+            notify: () => {},
+            onTerminalInput: () => () => {},
+            setStatus: () => {},
+            setWorkingMessage: () => {},
+            setWorkingVisible: () => {},
+            setWorkingIndicator: () => {},
+            setHiddenThinkingLabel: () => {},
+            setWidget: () => {},
+            setFooter: () => {},
+            setHeader: () => {},
+            setTitle: () => {},
+            custom: (async () => undefined) as any,
+            pasteToEditor: () => {},
+            setEditorText: () => {},
+            getEditorText: () => "",
+            editor: async () => undefined,
+            addAutocompleteProvider: () => {},
+            setEditorComponent: () => {},
+            getEditorComponent: () => undefined,
+            get theme() {
+              return {} as any;
+            },
+            getAllThemes: () => [],
+            getTheme: () => undefined,
+            setTheme: () => ({ success: false, error: "no ui" }),
+            getToolsExpanded: () => false,
+            setToolsExpanded: () => {},
+          },
+        },
+  );
 
   options.onSessionReady?.(session);
 
@@ -193,6 +202,9 @@ async function runOfflineSession(options: {
     const entries = session.sessionManager.getEntries() as readonly SessionEntryLike[];
     return { session, events, entries };
   } finally {
+    if (options.emitShutdown) {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    }
     unsubscribe();
     session.dispose();
   }
@@ -595,6 +607,444 @@ test("nested cooperative tool receives aborted signal and cleans up on Code Mode
     ) as { isError?: boolean } | undefined;
     assert.ok(toolResultEnd);
     assert.equal(toolResultEnd.isError, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native Code Mode spill files allow session-owned read (direct and nested), block write/edit and cross-session read, and clean up on shutdown", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-spill-"));
+  const workspace = join(root, "workspace");
+  const agentDirA = join(root, "agent-a");
+  const agentDirB = join(root, "agent-b");
+  await Promise.all([mkdir(workspace, { recursive: true }), mkdir(agentDirA, { recursive: true }), mkdir(agentDirB, { recursive: true })]);
+
+  let spilledPath: string | undefined;
+  let sessionA: AgentSession | undefined;
+  try {
+    // Emit >10k tokens of stdout so Pi Code Mode spills full text to os.tmpdir()/pi-codemode-<hex>.txt
+    const spillScript = `
+      const lines = [];
+      for (let i = 0; i < 1500; i++) {
+        lines.push("SPILL_MARKER_" + i + " " + "x".repeat(40));
+      }
+      console.log(lines.join("\\n"));
+    `;
+
+    const settingsA = SettingsManager.inMemory({ codemode: { mode: "on", inlineBudget: 0 } });
+    const loaderA = new DefaultResourceLoader({
+      cwd: workspace,
+      agentDir: agentDirA,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          setupFilesystemGuard(pi, { loadConfig: async () => defaultPolicy() });
+        },
+      ],
+      settingsManager: settingsA,
+    });
+    await loaderA.reload();
+    await writeFile(join(agentDirA, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "offline-key" } }));
+
+    const createdA = await createAgentSession({
+      cwd: workspace,
+      agentDir: agentDirA,
+      model: TEST_MODEL as any,
+      sessionManager: SessionManager.inMemory(),
+      settingsManager: settingsA,
+      resourceLoader: loaderA,
+      tools: ["read", "write", "edit", "codemode"],
+    });
+    sessionA = createdA.session;
+    const eventsA: AgentSessionEvent[] = [];
+    sessionA.subscribe((ev) => eventsA.push(ev));
+    await sessionA.bindExtensions({});
+
+    // Turn 1: produce a real Code Mode spill file
+    (sessionA.agent as any).streamFunction = makeOfflineStreamFn([
+      { kind: "toolCall", id: "cm-spill-1", name: "codemode", arguments: { code: spillScript } },
+      { kind: "text", text: "spilled" },
+    ]);
+    await sessionA.prompt("generate spill");
+
+    const spillEnd = eventsA.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "cm-spill-1",
+    ) as { result?: { details?: { fullOutputPath?: string } } } | undefined;
+    spilledPath = spillEnd?.result?.details?.fullOutputPath;
+    assert.ok(spilledPath, "expected Code Mode to spill oversized output to fullOutputPath");
+    assert.equal(existsSync(spilledPath), true);
+
+    // Turn 2 (Session A): direct read AND nested Code Mode read succeed; nested write/edit stay blocked (read-only)
+    const verifyOwnedScript = `
+      const out = {};
+      const readRes = await tools.read({ path: ${JSON.stringify(spilledPath)}, limit: 5 });
+      out.nestedReadOk = JSON.stringify(readRes).includes("SPILL_MARKER_0");
+      try {
+        await tools.write({ path: ${JSON.stringify(spilledPath)}, content: "overwrite" });
+        out.writeBlocked = false;
+      } catch (e) {
+        out.writeBlocked = String(e).includes("Nested tool calls cannot prompt") || String(e).includes("not permitted");
+      }
+      console.log(JSON.stringify(out));
+    `;
+    (sessionA.agent as any).streamFunction = makeOfflineStreamFn([
+      { kind: "toolCall", id: "direct-read-spill", name: "read", arguments: { path: spilledPath, limit: 5 } },
+      { kind: "toolCall", id: "cm-verify-spill", name: "codemode", arguments: { code: verifyOwnedScript } },
+      { kind: "text", text: "verified" },
+    ]);
+    await sessionA.prompt("read owned spill");
+
+    const directReadEnd = eventsA.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "direct-read-spill",
+    ) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+    assert.ok(directReadEnd);
+    assert.equal(directReadEnd.isError, false);
+    assert.match(directReadEnd.result?.content?.[0]?.text ?? "", /SPILL_MARKER_0/);
+
+    const cmVerifyEnd = eventsA.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "cm-verify-spill",
+    ) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+    assert.ok(cmVerifyEnd);
+    assert.equal(cmVerifyEnd.isError, false);
+    const verifyText = (cmVerifyEnd.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(verifyText, /"nestedReadOk":true/, verifyText);
+    assert.match(verifyText, /"writeBlocked":true/, verifyText);
+
+    // Separate Session B (headless): cross-session read of Session A's spill path is denied by #39 policy
+    const resB = await runOfflineSession({
+      cwd: workspace,
+      agentDir: agentDirB,
+      headless: true,
+      tools: ["read", "codemode"],
+      turns: [
+        { kind: "toolCall", id: "b-direct-read", name: "read", arguments: { path: spilledPath, limit: 5 } },
+        {
+          kind: "toolCall",
+          id: "b-nested-read",
+          name: "codemode",
+          arguments: {
+            code: `
+              try {
+                await tools.read({ path: ${JSON.stringify(spilledPath)}, limit: 5 });
+                console.log(JSON.stringify({ blocked: false }));
+              } catch (e) {
+                console.log(JSON.stringify({ blocked: true, msg: String(e) }));
+              }
+            `,
+          },
+        },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          setupFilesystemGuard(pi, { loadConfig: async () => defaultPolicy() });
+        },
+      ],
+    });
+    const bDirectEnd = resB.events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "b-direct-read",
+    ) as { isError?: boolean } | undefined;
+    assert.equal(bDirectEnd?.isError, true, "Session B direct read of Session A spill must be blocked");
+    const bNestedEnd = resB.events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "b-nested-read",
+    ) as { result?: { content?: Array<{ text?: string }> } } | undefined;
+    assert.match((bNestedEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n"), /"blocked":true/);
+
+    // Session A shutdown cleans up its owned spill file
+    await sessionA.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    sessionA.dispose();
+    sessionA = undefined;
+    assert.equal(existsSync(spilledPath), false, "session shutdown must clean up owned native spill file");
+  } finally {
+    sessionA?.dispose();
+    if (spilledPath) await rm(spilledPath, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("authorized nested grep filters denied FFF matches identically to direct grep and nested LSP diagnostics works inside Code Mode", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-fff-lsp-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await Promise.all([mkdir(workspace, { recursive: true }), mkdir(agentDir, { recursive: true })]);
+  await writeFile(join(workspace, "app.ts"), "export const token = 'needle';\n");
+  await writeFile(join(workspace, ".env"), "SECRET='needle'\n");
+
+  const fakeSearch = {
+    root: workspace,
+    glob: async () => ({ items: [{ relativePath: "app.ts" }], totalMatched: 1 }),
+    grep: async () => ({
+      items: [
+        { relativePath: ".env", lineNumber: 1, lineContent: "SECRET='needle'" },
+        { relativePath: "app.ts", lineNumber: 1, lineContent: "export const token = 'needle';" },
+      ],
+      nextCursor: null,
+    }),
+  } as any;
+
+  const origStartWatching = LspManager.prototype.startWatching;
+  const origDiagnostics = LspManager.prototype.diagnostics;
+  LspManager.prototype.startWatching = () => {};
+  LspManager.prototype.diagnostics = async () => [
+    {
+      path: "app.ts",
+      line: 1,
+      column: 14,
+      endLine: 1,
+      endColumn: 20,
+      severity: "error",
+      code: "TS2322",
+      message: "Type mismatch in app.ts",
+      source: "ts",
+    },
+  ];
+
+  try {
+    const script = `
+      const grepRes = await tools.grep({ pattern: "needle" });
+      const diagRes = await tools.diagnostics({ scope: "workspace" });
+      console.log(JSON.stringify({
+        grepHasApp: JSON.stringify(grepRes).includes("app.ts"),
+        grepHasSecret: JSON.stringify(grepRes).includes("SECRET") || JSON.stringify(grepRes).includes(".env"),
+        diagHasError: JSON.stringify(diagRes).includes("TS2322") && JSON.stringify(diagRes).includes("app.ts"),
+      }));
+    `;
+
+    const { events } = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      tools: ["find", "grep", "diagnostics", "codemode"],
+      turns: [
+        { kind: "toolCall", id: "direct-grep", name: "grep", arguments: { pattern: "needle" } },
+        { kind: "toolCall", id: "cm-fff-lsp", name: "codemode", arguments: { code: script } },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          const filesystem = setupFilesystemGuard(pi, { loadConfig: async () => defaultPolicy() });
+          pi.on("session_start", () => {
+            registerWorkspaceTools(pi, fakeSearch, filesystem.forWorkspace(workspace));
+          });
+          setupLsp(pi, {
+            workspace: {
+              current: () => ({
+                initialize: async () => undefined,
+                files: async () => ["app.ts"],
+                dirtyFiles: async () => ["app.ts"],
+                onChange: () => () => undefined,
+              }) as never,
+              status: async () => undefined,
+              endpoint: () => undefined,
+            },
+            filesystem,
+            loadConfig: (async () => ({
+              version: 1,
+              ...defaultPolicy(),
+              lsp: {
+                servers: [{ extensions: [".ts"], languageIds: { ".ts": "typescript" }, command: ["fake-lsp"] }],
+                idleTimeoutMinutes: 0,
+              },
+            })) as never,
+          });
+        },
+      ],
+    });
+
+    const directGrep = events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "direct-grep",
+    ) as { result?: { content?: Array<{ text?: string }> } } | undefined;
+    const directText = (directGrep?.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(directText, /app\.ts/);
+    assert.doesNotMatch(directText, /SECRET|\.env/);
+
+    const cmEnd = events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "cm-fff-lsp",
+    ) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+    assert.equal(cmEnd?.isError, false);
+    const cmText = (cmEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(cmText, /"grepHasApp":true/, cmText);
+    assert.match(cmText, /"grepHasSecret":false/, cmText);
+    assert.match(cmText, /"diagHasError":true/, cmText);
+  } finally {
+    LspManager.prototype.startWatching = origStartWatching;
+    LspManager.prototype.diagnostics = origDiagnostics;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nested external write/edit Ask and headless nested Ask fail closed without prompting, and direct-fallback approval enables subsequent nested access", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-ask-fallback-"));
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  const agentDir = join(root, "agent");
+  await Promise.all([mkdir(workspace, { recursive: true }), mkdir(outside, { recursive: true }), mkdir(agentDir, { recursive: true })]);
+  const extFile = join(outside, "note.txt");
+  await writeFile(extFile, "original outside\n");
+
+  try {
+    // 1. Headless nested write/edit/read Ask all fail closed without prompting
+    const headlessScript = `
+      const out = {};
+      for (const [key, fn] of [
+        ["read", () => tools.read({ path: ${JSON.stringify(extFile)} })],
+        ["write", () => tools.write({ path: ${JSON.stringify(extFile)}, content: "hack" })],
+        ["edit", () => tools.edit({ path: ${JSON.stringify(extFile)}, oldText: "original", newText: "hacked" })],
+      ]) {
+        try { await fn(); out[key] = "allowed"; }
+        catch (e) { out[key] = String(e); }
+      }
+      console.log(JSON.stringify(out));
+    `;
+    const headlessRes = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      headless: true,
+      turns: [
+        { kind: "toolCall", id: "cm-headless", name: "codemode", arguments: { code: headlessScript } },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => { setupFilesystemGuard(pi, { loadConfig: async () => defaultPolicy() }); },
+      ],
+    });
+    const headlessEnd = headlessRes.events.find(
+      (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "cm-headless",
+    ) as { result?: { content?: Array<{ text?: string }> } } | undefined;
+    const headlessText = (headlessEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(headlessText, /"read":".*Nested tool calls cannot prompt/);
+    assert.match(headlessText, /"write":".*Nested tool calls cannot prompt/);
+    assert.match(headlessText, /"edit":".*Nested tool calls cannot prompt/);
+    assert.equal(await readFile(extFile, "utf8"), "original outside\n");
+
+    // 2. Interactive session: nested write/edit blocked with 0 prompts -> direct read approved -> subsequent nested read succeeds
+    let promptCount = 0;
+    const resInteractive = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      uiSelect: async () => { promptCount += 1; return "Allow"; },
+      uiConfirm: async () => { promptCount += 1; return true; },
+      turns: [
+        {
+          kind: "toolCall",
+          id: "cm-before-approval",
+          name: "codemode",
+          arguments: {
+            code: `
+              const out = {};
+              try { await tools.read({ path: ${JSON.stringify(extFile)} }); out.beforeRead = false; }
+              catch (e) { out.beforeRead = String(e).includes("Nested tool calls cannot prompt"); }
+              try { await tools.write({ path: ${JSON.stringify(extFile)}, content: "nope" }); out.beforeWrite = false; }
+              catch (e) { out.beforeWrite = String(e).includes("Nested tool calls cannot prompt"); }
+              try { await tools.edit({ path: ${JSON.stringify(extFile)}, oldText: "original", newText: "nope" }); out.beforeEdit = false; }
+              catch (e) { out.beforeEdit = String(e).includes("Nested tool calls cannot prompt"); }
+              console.log(JSON.stringify(out));
+            `,
+          },
+        },
+        { kind: "toolCall", id: "direct-approve-read", name: "read", arguments: { path: extFile } },
+        {
+          kind: "toolCall",
+          id: "cm-after-approval",
+          name: "codemode",
+          arguments: {
+            code: `
+              const r = await tools.read({ path: ${JSON.stringify(extFile)} });
+              console.log(JSON.stringify({ afterReadOk: JSON.stringify(r).includes("original outside") }));
+            `,
+          },
+        },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => { setupFilesystemGuard(pi, { loadConfig: async () => defaultPolicy() }); },
+      ],
+    });
+
+    assert.equal(promptCount, 1, "only the direct fallback read should open a confirmation prompt");
+    const beforeText = ((resInteractive.events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "cm-before-approval") as any)?.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+    assert.match(beforeText, /"beforeRead":true/);
+    assert.match(beforeText, /"beforeWrite":true/);
+    assert.match(beforeText, /"beforeEdit":true/);
+
+    const afterText = ((resInteractive.events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "cm-after-approval") as any)?.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+    assert.match(afterText, /"afterReadOk":true/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("model-only lifecycle tools remain callable directly by the model while hidden from Code Mode scripts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-cm-direct-parity-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  await Promise.all([mkdir(workspace, { recursive: true }), mkdir(agentDir, { recursive: true })]);
+
+  try {
+    const { events } = await runOfflineSession({
+      cwd: workspace,
+      agentDir,
+      tools: ["read", "codemode", "task_state", "team", "team_board_post", "team_board_list"],
+      turns: [
+        {
+          kind: "toolCall",
+          id: "direct-task-state",
+          name: "task_state",
+          arguments: {
+            action: "set_plan",
+            goal: "Verify direct parity",
+            steps: [{ outcome: "Step 1 completed", doneWhen: "done" }],
+          },
+        },
+        { kind: "toolCall", id: "direct-team-status", name: "team", arguments: { action: "status" } },
+        {
+          kind: "toolCall",
+          id: "direct-board-post",
+          name: "team_board_post",
+          arguments: { summary: "Direct coordinator update", detail: "Works with Code Mode active" },
+        },
+        {
+          kind: "toolCall",
+          id: "cm-check-board",
+          name: "codemode",
+          arguments: {
+            code: `
+              const posts = await tools.team_board_list({});
+              console.log(JSON.stringify({
+                hiddenInCodemode: !("task_state" in tools) && !("team" in tools) && !("team_board_post" in tools),
+                seesDirectPost: JSON.stringify(posts).includes("Direct coordinator update"),
+              }));
+            `,
+          },
+        },
+        { kind: "text", text: "done" },
+      ],
+      extensionFactories: [
+        createCodemodeExtension({ mode: "on", inlineBudget: 0, models: false }),
+        (pi) => {
+          setupTaskState(pi);
+          setupSubagents(pi);
+        },
+      ],
+    });
+
+    for (const id of ["direct-task-state", "direct-team-status", "direct-board-post"]) {
+      const end = events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === id) as { isError?: boolean } | undefined;
+      assert.ok(end, `expected direct tool ${id} to execute`);
+      assert.equal(end.isError, false, `expected direct tool ${id} to succeed`);
+    }
+    const cmEnd = events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === "cm-check-board") as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
+    assert.equal(cmEnd?.isError, false);
+    const cmText = (cmEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(cmText, /"hiddenInCodemode":true/, cmText);
+    assert.match(cmText, /"seesDirectPost":true/, cmText);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

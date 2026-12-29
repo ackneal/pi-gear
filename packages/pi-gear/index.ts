@@ -13,6 +13,7 @@ import { loadResearcherProfile } from "./agents/researcher/profile.ts";
 import { setupSubagents } from "./team/index.ts";
 import { setupThinkingDisplay } from "./ui/thinking/index.ts";
 import { setupWorkspaceMonitor } from "./ui/monitor/index.ts";
+import type { ChildSessionMetricsHandle, SessionMetricsCollector } from "./ui/monitor/metrics.ts";
 import { setupWorkspace } from "./workspace/setup.ts";
 
 export default async function extension(pi: ExtensionAPI): Promise<void> {
@@ -27,9 +28,11 @@ export async function setupExtension(
     sharedController?: SandboxController | undefined;
     frozenModes?: FrozenSandboxModes | undefined;
     fffEndpoint?: ((cwd?: string) => string | undefined) | undefined;
+    metrics?: SessionMetricsCollector | undefined;
+    childMetrics?: ChildSessionMetricsHandle | undefined;
   },
 ): Promise<void> {
-  const { child, readOnly, sharedController, frozenModes, fffEndpoint } = options;
+  const { child, readOnly, sharedController, frozenModes, fffEndpoint, metrics, childMetrics } = options;
   const config = await loadExtensionConfig();
   const execution = setupExecution(pi, config, {
     child,
@@ -69,8 +72,11 @@ export async function setupExtension(
   setupThinkingDisplay(pi);
   const lsp = setupLsp(pi, { workspace, filesystem: execution.filesystem });
 
-  // Children share runtime services but cannot spawn another layer of subagents.
-  if (child) return;
+  if (child) {
+    childMetrics?.attachExtension(pi);
+    // Children share runtime services but cannot spawn another layer of subagents.
+    return;
+  }
 
   try {
     if (hasConfiguredTeams) {
@@ -84,7 +90,9 @@ export async function setupExtension(
       config,
       execution.sandbox.controller,
       execution.frozenModes,
+      metrics,
     );
+    metrics?.attachMain(pi);
     // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
     pi.on("session_shutdown", async () => {
       await execution.shutdown();

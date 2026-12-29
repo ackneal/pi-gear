@@ -36,6 +36,7 @@ import {
 } from "../ui/team/history.ts";
 import { sharedBranchExpansion } from "../ui/team/tree.ts";
 import { TeamActivityWidget } from "../ui/team/widget.ts";
+import type { SessionMetricsCollector } from "../ui/monitor/metrics.ts";
 
 export const PI_GEAR_ENTRY_PATH = fileURLToPath(new URL("../index.ts", import.meta.url));
 
@@ -124,6 +125,7 @@ export function setupSubagents(
   config?: ExtensionConfig,
   sharedSandboxController?: SandboxController,
   frozenModes?: FrozenSandboxModes,
+  metrics?: SessionMetricsCollector,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const teams = buildTeamDefinitions(config?.teams);
@@ -171,6 +173,7 @@ export function setupSubagents(
     cwd: () => sessionContext?.cwd ?? process.cwd(),
     teams,
     validateTeam: (team) => validateTeamDefinition(team, (id) => runtime.resolveAgent(id)),
+    ...(metrics ? { metrics } : {}),
     ...(stallTimeoutMs !== undefined ? { stallTimeoutMs } : {}),
     resolveTurnPolicy(role, agentId) {
       const agent = runtime.resolveAgent(agentId ?? `gear:${role}`);
@@ -194,6 +197,11 @@ export function setupSubagents(
       const modelRuntime = ctx?.modelRegistry?.["runtime"];
 
       const readOnly = isReadOnlyAgent(resolved);
+      const childMetrics = metrics?.forChild({
+        runId: run.snapshot().id,
+        memberId: member,
+        role,
+      });
       return openTeamMemberSession(member, run, {
         ...resolveSubagentExtensionOptions(resolved, config),
         extensionFactories: [(childPi) => setupExtension(childPi, {
@@ -202,6 +210,7 @@ export function setupSubagents(
           sharedController: sharedSandboxController,
           frozenModes,
           fffEndpoint: workspace?.endpoint,
+          ...(childMetrics ? { childMetrics } : {}),
         })],
         cwd,
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),

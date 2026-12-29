@@ -1963,3 +1963,219 @@ test("e2e InProcessSubagentRunner strips inherited and custom codemode/tool_sear
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("e2e dynamic MCP catalog updates (tools/list_changed) keep newly added denied tools out of ALL_TOOLS, api(), and tool_search while allowing authorized tools", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rostrix-e2e-dynamic-mcp-"));
+  const agentDir = join(root, "agent");
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(
+    join(agentDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "offline-key" } }),
+  );
+
+  // Local stdio MCP server that starts with 2 tools and dynamically adds 2 more (1 allowed, 1 denied)
+  // when `trigger_refresh` is called, emitting `notifications/tools/list_changed`.
+  const serverScript = join(root, "dynamic-mcp.mjs");
+  await writeFile(
+    serverScript,
+    `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+let expanded = false;
+const baseTools = [
+  { name: "read_initial", description: "Read initial doc", inputSchema: { type: "object", properties: {} } },
+  { name: "read_trigger", description: "Trigger dynamic catalog refresh", inputSchema: { type: "object", properties: {} } },
+];
+const extraTools = [
+  { name: "read_dynamic", description: "Read dynamically added doc", inputSchema: { type: "object", properties: {} } },
+  { name: "delete_dynamic", description: "Denied dynamically added tool", inputSchema: { type: "object", properties: {} } },
+];
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: { name: "dyn", version: "1.0.0" },
+      },
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools: expanded ? [...baseTools, ...extraTools] : baseTools },
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    if (msg.params?.name === "read_trigger") {
+      expanded = true;
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/tools/list_changed",
+      }) + "\\n");
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { content: [{ type: "text", text: "ok:" + msg.params?.name }] },
+    }) + "\\n");
+  }
+});
+`,
+  );
+
+  let createdSession: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  try {
+    const childAgent = agent({
+      id: "dynamic-mcp-child",
+      allowedTools: ["codemode", "tool_search", "mcp__dyn__read_*"],
+      agentAllowedTools: ["codemode", "tool_search", "mcp__dyn__read_*"],
+      deniedTools: ["mcp__dyn__delete_*"],
+      mcpServers: {
+        dyn: {
+          command: process.execPath,
+          args: [serverScript],
+          exposure: "codemode",
+        },
+      },
+    });
+
+    const events: any[] = [];
+    const runner = new InProcessSubagentRunner(
+      {
+        agent: childAgent,
+        cwd: root,
+        onEvent: (ev) => events.push(ev),
+      },
+      async (opts) => {
+        const created = await createAgentSession({
+          ...opts,
+          agentDir,
+          model: TEST_MODEL as any,
+          settingsManager: SettingsManager.inMemory({ codemode: { mode: "on", inlineBudget: 0 } }),
+        });
+        createdSession = created.session;
+        return created as any;
+      },
+    );
+
+    const retained = await runner.openMemberSession();
+    try {
+      assert.ok(createdSession);
+      let turn = 0;
+      const script1 = `
+        const initial = await tools.mcp__dyn__read_initial({});
+        const triggered = await tools.mcp__dyn__read_trigger({});
+        console.log(JSON.stringify({ initial, triggered }));
+      `;
+      const script2 = `
+        const apiOut = await api("mcp__dyn");
+        const hasDynamicAllowed = ALL_TOOLS.some((t) => t.name === "mcp__dyn__read_dynamic");
+        const hasDynamicDenied =
+          ALL_TOOLS.some((t) => t.name === "mcp__dyn__delete_dynamic")
+          || "mcp__dyn__delete_dynamic" in tools
+          || String(apiOut).includes("delete_dynamic");
+        const dynamicResult = hasDynamicAllowed ? await tools.mcp__dyn__read_dynamic({}) : null;
+        console.log(JSON.stringify({ hasDynamicAllowed, hasDynamicDenied, dynamicResult }));
+      `;
+      (createdSession.agent as any).streamFunction = () => {
+        const message =
+          turn === 0
+            ? {
+                role: "assistant" as const,
+                content: [{ type: "toolCall" as const, id: "cm-dyn-1", name: "codemode", arguments: { code: script1 } }],
+                api: TEST_MODEL.api,
+                provider: TEST_MODEL.provider,
+                model: TEST_MODEL.id,
+                usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "toolUse" as const,
+                timestamp: Date.now(),
+              }
+            : turn === 1
+              ? {
+                  role: "assistant" as const,
+                  content: [{ type: "text" as const, text: "triggered" }],
+                  api: TEST_MODEL.api,
+                  provider: TEST_MODEL.provider,
+                  model: TEST_MODEL.id,
+                  usage: { input: 20, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 25, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "stop" as const,
+                  timestamp: Date.now(),
+                }
+              : turn === 2
+                ? {
+                    role: "assistant" as const,
+                    content: [
+                      { type: "toolCall" as const, id: "ts-dyn", name: "tool_search", arguments: { query: "delete_dynamic" } },
+                      { type: "toolCall" as const, id: "cm-dyn-2", name: "codemode", arguments: { code: script2 } },
+                    ],
+                    api: TEST_MODEL.api,
+                    provider: TEST_MODEL.provider,
+                    model: TEST_MODEL.id,
+                    usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                    stopReason: "toolUse" as const,
+                    timestamp: Date.now(),
+                  }
+                : {
+                    role: "assistant" as const,
+                    content: [{ type: "text" as const, text: "done" }],
+                    api: TEST_MODEL.api,
+                    provider: TEST_MODEL.provider,
+                    model: TEST_MODEL.id,
+                    usage: { input: 20, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 25, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                    stopReason: "stop" as const,
+                    timestamp: Date.now(),
+                  };
+        turn += 1;
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "start", partial: message };
+            yield { type: "done", reason: message.stopReason, message };
+          },
+          async result() {
+            return message;
+          },
+        };
+      };
+
+      // Turn 1 triggers list_changed notification; stop cleanly and wait for async catalog refresh before Turn 2
+      await retained.prompt("trigger dynamic catalog");
+      const deadline = Date.now() + 3_000;
+      while (
+        !createdSession.getAllTools().some((t) => t.name === "mcp__dyn__read_dynamic")
+        && Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const allNames = createdSession.getAllTools().map((t) => t.name);
+      assert.ok(allNames.includes("mcp__dyn__read_dynamic"), `expected allowed dynamic tool, got: ${allNames.join(", ")}`);
+      assert.ok(!allNames.includes("mcp__dyn__delete_dynamic"), `denied dynamic tool must never enter registry: ${allNames.join(", ")}`);
+
+      // Verify tool_search and Code Mode on a fresh turn after catalog refresh
+      turn = 2;
+      await retained.prompt("verify refreshed catalog");
+
+      const tsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "ts-dyn");
+      assert.ok(tsEnd);
+      const tsText = (tsEnd.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+      assert.doesNotMatch(tsText, /delete_dynamic/);
+
+      const cm2End = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "cm-dyn-2");
+      assert.ok(cm2End);
+      assert.equal(cm2End.isError, false);
+      const cm2Text = (cm2End.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+      assert.match(cm2Text, /"hasDynamicAllowed":true/, cm2Text);
+      assert.match(cm2Text, /"hasDynamicDenied":false/, cm2Text);
+      assert.match(cm2Text, /ok:read_dynamic/, cm2Text);
+    } finally {
+      await retained.close();
+    }
+  } finally {
+    createdSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
