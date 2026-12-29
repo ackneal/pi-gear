@@ -18,11 +18,15 @@ async function runNodeTest(cwd: string, testFile: string): Promise<boolean> {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   try {
-    const { stdout } = await execFileAsync(process.execPath, ["--experimental-strip-types", "--test", testFile], {
-      cwd,
-      env,
-      timeout: 15_000,
-    });
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ["--experimental-strip-types", "--test", "--test-reporter=tap", testFile],
+      {
+        cwd,
+        env,
+        timeout: 15_000,
+      },
+    );
     return /^# fail 0$/m.test(stdout) && /^# pass [1-9]\d*$/m.test(stdout);
   } catch {
     return false;
