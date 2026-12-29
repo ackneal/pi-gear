@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import { validFilesystemSelector } from "./selectors.ts";
-import { HOST_MEMBER_ID, MEMBER_ID_PATTERN } from "../team/composition.ts";
+import { HOST_MEMBER_ID, MEMBER_ID_PATTERN } from "./types.ts";
 import type {
   AccessPolicy,
   ExtensionConfig,

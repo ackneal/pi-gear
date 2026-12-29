@@ -68,6 +68,9 @@ export interface FrozenSandboxModes {
   readonly externalWrite: ExternalAccessMode;
 }
 
+export const HOST_MEMBER_ID = "coordinator";
+export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
 export interface TeamMemberConfig {
   readonly agent: string;
   readonly role?: string;

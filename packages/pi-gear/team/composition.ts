@@ -1,8 +1,8 @@
 import type { ResolvedAgentDefinition } from "pi-rostrix";
+import { HOST_MEMBER_ID, MEMBER_ID_PATTERN } from "../config/types.ts";
 
 export const DEFAULT_TEAM_ID = "default";
-export const HOST_MEMBER_ID = "coordinator";
-export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+export { HOST_MEMBER_ID, MEMBER_ID_PATTERN };
 
 export interface TeamMemberSpec {
   readonly agent: string;
