@@ -5,7 +5,17 @@ import { getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-ag
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 
-export type SubagentId = "researcher" | "worker" | "reviewer";
+export type SubagentId = string;
+
+export const LEGACY_SUBAGENT_IDS: Readonly<Record<string, string>> = Object.freeze({
+  researcher: "gear:researcher",
+  worker: "gear:worker",
+  reviewer: "gear:reviewer",
+});
+
+export function canonicalSubagentId(id: string): string {
+  return Object.hasOwn(LEGACY_SUBAGENT_IDS, id) ? LEGACY_SUBAGENT_IDS[id]! : id;
+}
 
 const ThinkingLevelSchema = Type.Union([
   Type.Literal("off"),
@@ -27,7 +37,7 @@ const SubagentModelSettingSchema = Type.Union([
   }, { additionalProperties: false }),
 ]);
 
-const SubagentModelSettingsSchema = Type.Object({
+const LegacySubagentModelSettingsSchema = Type.Object({
   version: Type.Literal(1),
   subagents: Type.Optional(Type.Object({
     researcher: Type.Optional(SubagentModelSettingSchema),
@@ -36,21 +46,45 @@ const SubagentModelSettingsSchema = Type.Object({
   }, { additionalProperties: false })),
 }, { additionalProperties: false });
 
+const CanonicalSubagentModelSettingsSchema = Type.Object({
+  version: Type.Literal(2),
+  subagents: Type.Optional(Type.Record(Type.String({ minLength: 1 }), SubagentModelSettingSchema)),
+}, { additionalProperties: false });
+
 export type SubagentModelSetting = Static<typeof SubagentModelSettingSchema>;
-type SubagentModelSettings = Static<typeof SubagentModelSettingsSchema>;
+export type SubagentModelSettings = Static<typeof CanonicalSubagentModelSettingsSchema>;
 
 export function parseSubagentModelSetting(value: unknown): SubagentModelSetting | undefined {
   return Value.Check(SubagentModelSettingSchema, value) ? value : undefined;
 }
 
 export function parseModelSettings(value: unknown): SubagentModelSettings {
-  if (!Value.Check(SubagentModelSettingsSchema, value)) throw new Error("runtime config does not match version 1 schema");
-  return value;
+  if (Value.Check(CanonicalSubagentModelSettingsSchema, value)) {
+    if (value.subagents && Object.keys(value.subagents).some((key) => !key.trim())) {
+      throw new Error("runtime config subagents keys must be non-empty strings");
+    }
+    return value;
+  }
+  if (Value.Check(LegacySubagentModelSettingsSchema, value)) {
+    const migrated: Record<string, SubagentModelSetting> = {};
+    if (value.subagents) {
+      for (const [legacyKey, setting] of Object.entries(value.subagents)) {
+        if (setting !== undefined) {
+          migrated[canonicalSubagentId(legacyKey)] = setting;
+        }
+      }
+    }
+    return {
+      version: 2,
+      ...(Object.keys(migrated).length > 0 ? { subagents: migrated } : {}),
+    };
+  }
+  throw new Error("runtime config does not match version 1 or version 2 schema");
 }
 
 export class FileModelSettingsStore {
   public readonly path: string;
-  private config: SubagentModelSettings = { version: 1 };
+  private config: SubagentModelSettings = { version: 2 };
   private loaded = false;
   private loadError: string | undefined;
 
@@ -74,7 +108,9 @@ export class FileModelSettingsStore {
   }
 
   get(id: SubagentId): SubagentModelSetting | undefined {
-    return this.config.subagents?.[id];
+    return this.config.subagents && Object.hasOwn(this.config.subagents, id)
+      ? this.config.subagents[id]
+      : undefined;
   }
 
   async set(id: SubagentId, setting: SubagentModelSetting | undefined): Promise<void> {
@@ -85,7 +121,7 @@ export class FileModelSettingsStore {
       const subagents = { ...this.config.subagents };
       if (setting) subagents[id] = setting;
       else delete subagents[id];
-      const next: SubagentModelSettings = { version: 1, ...(Object.keys(subagents).length ? { subagents } : {}) };
+      const next: SubagentModelSettings = { version: 2, ...(Object.keys(subagents).length ? { subagents } : {}) };
       const serialized = `${JSON.stringify(next, null, 2)}\n`;
 
       await mkdir(dirname(this.path), { recursive: true });

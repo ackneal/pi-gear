@@ -175,3 +175,31 @@ test("discovery cannot repopulate a disposing or disposed runtime", async (t) =>
     });
   }
 });
+
+test("default loadAgentDefinitions deduplicates only in-flight default scans", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "rostrix-discovery-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(join(directory, "custom-only.json"), JSON.stringify({
+    id: "custom-only", label: "Custom Only", description: "Only in custom dir",
+  }));
+
+  const runtime = init(createPi(), disabled);
+  t.after(() => runtime.dispose());
+
+  // Prior custom-options scan must not be returned for a subsequent default scan.
+  const customResult = await runtime.loadAgentDefinitions({ userDir: directory, projectDir: directory });
+  assert.equal(customResult.agents.length, 1);
+
+  // Concurrent default scans share the same in-flight promise.
+  const firstDefault = runtime.loadAgentDefinitions();
+  const secondDefault = runtime.loadAgentDefinitions();
+  assert.strictEqual(firstDefault, secondDefault);
+  const defaultResult = await firstDefault;
+  assert.notStrictEqual(defaultResult, customResult);
+
+  // After completion, an explicit default call starts a fresh scan instead of returning stale cache.
+  const laterDefault = runtime.loadAgentDefinitions();
+  assert.notStrictEqual(laterDefault, firstDefault);
+  const laterResult = await laterDefault;
+  assert.notStrictEqual(laterResult, defaultResult);
+});

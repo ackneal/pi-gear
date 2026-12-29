@@ -187,6 +187,12 @@
           "description": "Seconds without subagent activity before the task monitor aborts a stalled task."
         }
       }
+    },
+    "teams": {
+      "type": "object",
+      "description": "Optional named session team rosters mapping member aliases to Agent Definition IDs and optional workflow roles.",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+      "additionalProperties": { "$ref": "#/$defs/teamDefinition" }
     }
   },
   "$defs": {
@@ -252,6 +258,30 @@
           "minItems": 1,
           "description": "Executable and arguments as an argv array. The command runs without a shell and is not installed automatically.",
           "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "teamDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["members"],
+      "properties": {
+        "members": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "not": { "const": "coordinator" }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["agent"],
+            "properties": {
+              "agent": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "role": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$", "not": { "const": "coordinator" } }
+            }
+          }
         }
       }
     }

@@ -162,13 +162,13 @@ Each extension may belong to only one server. `languageIds` must map every confi
 - **`/gear:sandbox`** — opens an interactive selection UI to toggle sandbox, network (`observe`/`strict`), and external read/write (`ask`/`deny`) modes (applied on restart) or authorize an external path.
 - **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
-- **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
-- **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
+- **`/gear:agent-model`** — sets persistent model and thinking defaults by canonical agent definition ID in `~/.pi/agent/gear/runtime.json` (schema v2; legacy v1 `researcher`/`worker`/`reviewer` keys migrate in memory to `gear:*`).
+- **`/gear:team`** — shows the current team, workflow, tracked work items, and recent board posts without starting a model turn.
 - **`task_state`** — manages a goal, outcome steps, constraints, and decision-relevant findings.
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.
 - **`navigation`** — resolves definitions or references with 1-based positions.
-- **`team`** — shows team status, manages optional workflows, retires members, and resets the team.
-- **`team_board_post`** — posts an update or assigns work to named teammates. `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
+- **`team`** — shows team status, manages optional workflows, retires members, and resets or switches named teams (`reset(goal?, team?)`).
+- **`team_board_post`** — posts an update, assigns work to named teammates, optionally creates a tracked Work Item (`track: true`), or reports an outcome (`workItemId` + `report: "active" | "blocked" | "completed"`). `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
 - **`team_board_list`** — lists recent summaries and detail references. Use `cursor` to page through older posts.
 - **`team_board_read`** — opens the full text for a post using its `detailRef`.
 
@@ -176,7 +176,7 @@ Successful Pi `edit` and `write` calls synchronize matching LSP files and report
 
 ## Session team
 
-Pi acts as the coordinator. It can assign work to `researcher` for read-only research, `worker` for implementation, or `reviewer` for read-only code inspection and verification. Use an ID such as `worker-auth` or `reviewer-tests` to give separate assignments to multiple teammates of the same role. There is no team startup step. For example, the coordinator can call:
+Pi acts as the coordinator. By default it can assign work to `researcher` (`gear:researcher`) for read-only research, `worker` (`gear:worker`) for implementation, or `reviewer` (`gear:reviewer`) for read-only code inspection and verification. Use an ID such as `worker-auth` or `reviewer-tests` to give separate assignments to multiple teammates of the same alias. There is no team startup step. For example, the coordinator can call:
 
 ```js
 team_board_post({
@@ -184,16 +184,21 @@ team_board_post({
   detail: "Add a regression test for an expired session. Stop when the focused test passes.",
   assign: ["worker-auth"],
   targetFiles: ["src/auth/login.test.ts"],
+  track: true,
 })
 ```
 
-For parallel edits, use one post per worker and declare non-overlapping paths in `targetFiles`. Gear rejects overlapping declared scopes between different workers while their assignments are queued or running. Omitted scopes are not checked, and `targetFiles` does not grant or restrict file access; filesystem and sandbox policy still apply.
+For parallel edits, use one post per managed member and declare non-overlapping paths in `targetFiles`. Gear rejects overlapping declared scopes between different members while their assignments are queued or running, and rejects multi-writer assignments in one post. Omitted scopes are not checked, and `targetFiles` does not grant or restrict file access; filesystem and sandbox policy still apply.
 
-Teammates start on demand and retain their own in-memory child sessions. They receive only the new assignments, not the coordinator's conversation. Different members can work in parallel within the team and agent limits; an already busy member queues new assignments. Turn duration limits apply to active turns, not idle sessions. Teammates inherit user skills and use the main model and thinking level by default. Use `/gear:subagent-model` to override these defaults by role. Child sessions have their own tools and extensions, but run in the same OS process.
+With `track: true`, `team_board_post` atomically creates a single-owner Work Item and returns its `workItemId`. Only the owner or `coordinator` may report its outcome with `report: "active" | "blocked" | "completed"`; `completed` requires a non-blank `detail` and binds `resultRef` to that post's `detailRef`. Retiring an owner or failing before reporting marks unresolved owned work as `blocked` without overwriting already submitted outcomes; a turn that settles cleanly without a handoff or report leaves owned work `active` (unresolved) and notifies `coordinator`. Reassigning a `blocked` item to its owner transitions it back to `active` when the retry turn starts (unless a newer `report: "blocked"` was committed).
+
+You can also define custom named rosters in `~/.pi/agent/gear/config.json` under `teams` (mapping member aliases to discovered Agent Definition IDs and optional non-`coordinator` workflow roles), then switch with `team({ action: "reset", team: "<team-id>" })`. The initial active team (including an overridden `teams.default`) is validated at startup; other named teams are validated before resetting the active run so project-scoped agents in other teams do not block startup, and `/gear:doctor` lists all known agents along with active/inactive/disabled and missing-agent status.
+
+Teammates start on demand and retain their own in-memory child sessions. They receive only the new assignments, not the coordinator's conversation. Different members can work in parallel within the team and agent limits; an already busy member queues new assignments. Turn duration limits apply to active turns, not idle sessions. Teammates inherit user skills. Model resolution follows: `/gear:agent-model` override > explicit `/gear:agent-model` inherit-main > `AgentDefinition.model.preferred` > main model. Settings changes apply to newly opened sessions, not already retained sessions. Child sessions have their own tools and extensions, but run in the same OS process.
 
 A teammate hands off by assigning the next member or `coordinator` in a board post. A post without `assign` is a passive update and does not wake anyone. Gear notifies the coordinator when assigned to a post or when a teammate turn fails, stalls, or ends without a handoff. These notifications queue while the coordinator is busy. The coordinator can end its turn without stopping teammates. Use `team_board_read` for full post details when a notification includes a `detailRef`.
 
-Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules. Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
+Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules (validated against the active team's roles). Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` (with optional `goal` and `team`) to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
 
 ## Developer API
 

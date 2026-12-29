@@ -10,37 +10,53 @@ import {
   type RetainedMemberSession,
   type TeamMemberStatus,
   type TeamSnapshot,
+  type TeamWorkItem,
   type WorkflowAdvanceResult,
   type WorkflowEngine,
   type WorkflowGate,
   type WorkflowSnapshot,
 } from "pi-rostrix";
 import {
+  DEFAULT_TEAM_DEFINITION,
+  DEFAULT_TEAM_ID,
+  HOST_MEMBER_ID,
+  resolveAvailableRoles,
+  resolveTeamMember,
+  type ResolvedTeamMember,
+  type TeamDefinition,
+} from "./composition.ts";
+import {
   MemberTurnTracker,
   mergeUsageSnapshots,
   type MemberTurnSnapshot,
 } from "./member-turn-tracker.ts";
 import type { TaskSnapshot } from "./types.ts";
-import {
-  createGearWorkflow,
-  isTeammateId,
-  parseTeammateRole,
-  type TeammateRole,
-} from "./workflows.ts";
+import { createGearWorkflow } from "./workflows.ts";
 
 export type { MemberTurnSnapshot };
 
 export interface SwarmMemberInfo {
   readonly id: string;
-  readonly role: TeammateRole | "coordinator";
+  readonly role: string;
+  readonly agentId?: string;
   readonly status: TeamMemberStatus;
   readonly usage?: TaskSnapshot["usage"];
 }
 
+export interface SwarmRosterEntry {
+  readonly alias: string;
+  readonly role: string;
+  readonly agentId: string;
+}
+
 export interface SwarmStatusSnapshot {
   readonly runId: string;
+  readonly teamId: string;
+  readonly availableTeams?: readonly string[];
+  readonly roster?: readonly SwarmRosterEntry[];
   readonly goal: string;
   readonly members: readonly SwarmMemberInfo[];
+  readonly work?: readonly TeamWorkItem[];
   readonly workflow?: WorkflowSnapshot;
   readonly recentPosts: readonly BoardPost[];
 }
@@ -51,17 +67,21 @@ export interface SessionSwarmOptions {
   readonly maxConcurrency?: number;
   readonly stallTimeoutMs?: number;
   readonly defaultGoal?: string;
-  readonly resolveTurnPolicy?: (role: TeammateRole) => {
+  readonly teams?: Readonly<Record<string, TeamDefinition>>;
+  readonly defaultTeamId?: string;
+  readonly validateTeam?: (team: TeamDefinition) => void;
+  readonly resolveTurnPolicy?: (role: string, agentId?: string) => {
     readonly id: string;
     readonly maxConcurrent: number;
     readonly maxDurationSeconds?: number;
   };
   readonly openMember: (
     member: string,
-    role: TeammateRole,
+    role: string,
     run: TeamRun,
     signal: AbortSignal,
     onEvent?: (event: AgentSessionEvent) => void,
+    agentId?: string,
   ) => Promise<RetainedMemberSession>;
 }
 
@@ -71,10 +91,11 @@ interface HostNotification {
   readonly summary: string;
   readonly detail?: string;
   readonly detailRef?: string;
+  readonly workItemId?: string;
   readonly refs: readonly string[];
 }
 
-interface WorkerWriteScope {
+interface MemberWriteScope {
   readonly files: readonly string[];
   inFlight: boolean;
 }
@@ -88,6 +109,8 @@ export class SessionSwarm {
   private readonly cwd: () => string;
   private readonly maxConcurrency: number;
   private readonly stallTimeoutMs: number;
+  private readonly teams: Readonly<Record<string, TeamDefinition>>;
+  private readonly validateTeam: SessionSwarmOptions["validateTeam"];
   private readonly resolveTurnPolicy: SessionSwarmOptions["resolveTurnPolicy"];
   private readonly openMember: SessionSwarmOptions["openMember"];
   private readonly listeners = new Set<(snapshot: SwarmStatusSnapshot) => void>();
@@ -104,12 +127,14 @@ export class SessionSwarm {
   private peerTurnIds = new Set<string>();
   private runningPeerTurnIds = new Set<string>();
   private cohortTurnIds = new Set<string>();
-  private activeWorkerScopes = new Map<string, Map<number, WorkerWriteScope>>();
+  private activeMemberScopes = new Map<string, Map<number, MemberWriteScope>>();
   private memberUsage = new Map<string, NonNullable<TaskSnapshot["usage"]>>();
   private runController = new AbortController();
+  private activeTeam: TeamDefinition;
   private run!: TeamRun;
   private resetting: Promise<SwarmStatusSnapshot> | undefined;
   private pendingResetGoal: string | undefined;
+  private pendingResetTeam: TeamDefinition | undefined;
   private unsubscribeRun: (() => void) | undefined;
   private workflow: WorkflowEngine | undefined;
   private unsubscribeWorkflow: (() => void) | undefined;
@@ -121,8 +146,22 @@ export class SessionSwarm {
     this.cwd = options.cwd ?? (() => process.cwd());
     this.maxConcurrency = options.maxConcurrency ?? 4;
     this.stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+    this.teams = options.teams && Object.keys(options.teams).length > 0
+      ? options.teams
+      : Object.freeze({ [DEFAULT_TEAM_ID]: DEFAULT_TEAM_DEFINITION });
+    this.validateTeam = options.validateTeam;
     this.resolveTurnPolicy = options.resolveTurnPolicy;
     this.openMember = options.openMember;
+
+    const initialTeamId = options.defaultTeamId ?? DEFAULT_TEAM_ID;
+    const initialTeam = this.lookupTeam(initialTeamId);
+    const overridesDefault = options.teams !== undefined
+      && Object.hasOwn(options.teams, DEFAULT_TEAM_ID)
+      && options.teams[DEFAULT_TEAM_ID] !== DEFAULT_TEAM_DEFINITION;
+    if (options.defaultTeamId !== undefined || overridesDefault) {
+      this.validateTeam?.(initialTeam);
+    }
+    this.activeTeam = initialTeam;
 
     if (this.pi) {
       this.piSubscriptions.push(this.pi.on("agent_start", () => {
@@ -134,29 +173,61 @@ export class SessionSwarm {
       }));
     }
 
-    this.createRun(options.defaultGoal ?? DEFAULT_SESSION_GOAL);
+    this.createRun(options.defaultGoal ?? DEFAULT_SESSION_GOAL, this.activeTeam);
   }
 
   currentRun(): TeamRun {
     return this.run;
   }
 
+  currentTeam(): TeamDefinition {
+    return this.activeTeam;
+  }
+
+  availableTeams(): readonly string[] {
+    return Object.freeze(Object.keys(this.teams));
+  }
+
+  resolveMember(memberId: string, team: TeamDefinition = this.activeTeam): ResolvedTeamMember | undefined {
+    return resolveTeamMember(team, memberId);
+  }
+
   status(): SwarmStatusSnapshot {
     const team: TeamSnapshot = this.run.snapshot();
     const members: SwarmMemberInfo[] = team.members.map((id) => {
       const usage = this.memberUsage.get(id);
+      if (id === HOST_MEMBER_ID) {
+        return {
+          id,
+          role: HOST_MEMBER_ID,
+          status: team.memberStates[id] ?? "waiting",
+          ...(usage ? { usage } : {}),
+        };
+      }
+      const resolved = resolveTeamMember(this.activeTeam, id);
       return {
         id,
-        role: parseTeammateRole(id) ?? "worker",
+        role: resolved?.role ?? "worker",
+        ...(resolved?.agentId ? { agentId: resolved.agentId } : {}),
         status: team.memberStates[id] ?? "waiting",
         ...(usage ? { usage } : {}),
       };
     });
 
+    const availableTeams = Object.keys(this.teams);
+    const roster: SwarmRosterEntry[] = Object.entries(this.activeTeam.members).map(([alias, spec]) => ({
+      alias,
+      role: spec.role,
+      agentId: spec.agent,
+    }));
     return {
       runId: team.id,
+      teamId: this.activeTeam.id,
+      ...(availableTeams.length > 1 || availableTeams[0] !== DEFAULT_TEAM_ID ? { availableTeams } : {}),
+      roster,
       goal: team.goal,
       members,
+      ...(team.work.length > 0 ? { work: team.work } : {}),
       ...(this.workflow ? { workflow: this.workflow.snapshot() } : {}),
       recentPosts: this.run.listPosts({ limit: 8 }),
     };
@@ -217,7 +288,12 @@ export class SessionSwarm {
   ): WorkflowSnapshot {
     this.requireActive();
     if (this.resetting) throw new Error("Session swarm is resetting");
-    const next = createGearWorkflow(workflowId, options);
+    const team = this.activeTeam;
+    const next = createGearWorkflow(workflowId, {
+      ...options,
+      resolveRole: (member) => member === HOST_MEMBER_ID ? HOST_MEMBER_ID : (resolveTeamMember(team, member)?.role ?? member),
+      availableRoles: resolveAvailableRoles(team),
+    });
     this.unsubscribeWorkflow?.();
     this.workflow = next;
     this.unsubscribeWorkflow = next.subscribe(() => this.emit());
@@ -248,9 +324,17 @@ export class SessionSwarm {
     return retired;
   }
 
-  async reset(goal?: string): Promise<SwarmStatusSnapshot> {
+  async reset(goal?: string, teamId?: string): Promise<SwarmStatusSnapshot> {
     this.requireActive();
+    // Validate the requested team before closing or discarding the active run.
+    let nextTeam: TeamDefinition | undefined;
+    if (teamId !== undefined) {
+      const candidate = this.lookupTeam(teamId);
+      this.validateTeam?.(candidate);
+      nextTeam = candidate;
+    }
     this.pendingResetGoal = goal?.trim() || DEFAULT_SESSION_GOAL;
+    this.pendingResetTeam = nextTeam ?? this.pendingResetTeam ?? this.activeTeam;
     if (this.resetting) return this.resetting;
 
     this.detachWorkflow();
@@ -270,7 +354,7 @@ export class SessionSwarm {
     this.peerTurnIds = new Set();
     this.runningPeerTurnIds = new Set();
     this.cohortTurnIds = new Set();
-    this.activeWorkerScopes = new Map();
+    this.activeMemberScopes = new Map();
     this.memberUsage = new Map();
     this.runController = new AbortController();
     const resetting = (async () => {
@@ -281,10 +365,13 @@ export class SessionSwarm {
       }
 
       const nextGoal = this.pendingResetGoal ?? DEFAULT_SESSION_GOAL;
+      const targetTeam = this.pendingResetTeam ?? this.activeTeam;
       this.pendingResetGoal = undefined;
+      this.pendingResetTeam = undefined;
       this.requireActive();
       this.detachWorkflow();
-      this.createRun(nextGoal);
+      this.activeTeam = targetTeam;
+      this.createRun(nextGoal, targetTeam);
       this.emit();
       return this.status();
     })();
@@ -297,10 +384,19 @@ export class SessionSwarm {
     return resetting;
   }
 
+  private lookupTeam(teamId: string): TeamDefinition {
+    const team = Object.hasOwn(this.teams, teamId) ? this.teams[teamId] : undefined;
+    if (!team) {
+      throw new Error(`Unknown team "${teamId}". Available teams: ${Object.keys(this.teams).join(", ")}`);
+    }
+    return team;
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.pendingResetGoal = undefined;
+    this.pendingResetTeam = undefined;
     this.unsubscribeRun?.();
     this.detachWorkflow();
     for (const unsub of this.piSubscriptions) unsub();
@@ -313,7 +409,7 @@ export class SessionSwarm {
     this.peerTurnIds.clear();
     this.runningPeerTurnIds.clear();
     this.cohortTurnIds.clear();
-    this.activeWorkerScopes.clear();
+    this.activeMemberScopes.clear();
     this.memberUsage.clear();
     this.listeners.clear();
     this.settledListeners.clear();
@@ -340,21 +436,21 @@ export class SessionSwarm {
     this.workflow = undefined;
   }
 
-  private createRun(goal: string): void {
+  private createRun(goal: string, team: TeamDefinition): void {
     const sessions = this.sessions;
     const closingSessions = this.closingSessions;
-    const activeWorkerScopes = this.activeWorkerScopes;
+    const activeMemberScopes = this.activeMemberScopes;
     const runSignal = this.runController.signal;
     const run = new TeamRun(
       {
         goal,
-        members: ["coordinator"],
-        hostMember: "coordinator",
-        resolveMember: isTeammateId,
+        members: [HOST_MEMBER_ID],
+        hostMember: HOST_MEMBER_ID,
+        resolveMember: (member) => resolveTeamMember(team, member) !== undefined,
         validatePost: ({ author, assign, targetFiles }) => {
           this.workflow?.validateHandoff(author, assign);
           if (targetFiles && targetFiles.length > 0) {
-            this.validateWorkerWriteScope(activeWorkerScopes, assign, targetFiles);
+            this.validateMemberWriteScope(activeMemberScopes, assign, targetFiles);
           }
         },
       },
@@ -362,18 +458,18 @@ export class SessionSwarm {
         maxConcurrency: this.maxConcurrency,
         ...(this.resolveTurnPolicy ? {
           concurrencyGroup: (member: string) => {
-            const role = parseTeammateRole(member);
-            return role && role !== "coordinator" ? this.resolveTurnPolicy?.(role) : undefined;
+            const resolved = resolveTeamMember(team, member);
+            return resolved ? this.resolveTurnPolicy?.(resolved.role, resolved.agentId) : undefined;
           },
         } : {}),
         execute: async (member, deliveries, signal) => {
-          await this.executeMemberTurn(run, sessions, activeWorkerScopes, runSignal, member, deliveries, signal);
+          await this.executeMemberTurn(run, team, sessions, activeMemberScopes, runSignal, member, deliveries, signal);
         },
         notifyHost: (delivery) => {
           this.enqueueHostNotification(run, toHostNotification(delivery));
         },
         onRetire: (member) => {
-          this.releaseQueuedWorkerScopes(activeWorkerScopes, member);
+          this.releaseQueuedMemberScopes(activeMemberScopes, member);
 
           const opening = sessions.get(member);
           if (opening) {
@@ -392,81 +488,83 @@ export class SessionSwarm {
     this.run = run;
     this.unsubscribeRun = run.subscribe((_snapshot, post) => {
       if (post?.targetFiles && post.targetFiles.length > 0) {
-        this.recordWorkerWriteScope(run, activeWorkerScopes, post);
+        this.recordMemberWriteScope(run, activeMemberScopes, post);
       }
       this.emit();
     });
   }
 
-  private validateWorkerWriteScope(
-    activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
+  private validateMemberWriteScope(
+    activeMemberScopes: Map<string, Map<number, MemberWriteScope>>,
     assign: readonly string[],
     targetFiles: readonly string[],
   ): void {
-    const assignedWorkers = assign.filter((member) => parseTeammateRole(member) === "worker");
-    if (assignedWorkers.length === 0) return;
-    if (assignedWorkers.length > 1) {
-      throw new Error(`Cannot assign overlapping targetFiles to multiple workers in one post: ${assignedWorkers.join(", ")}`);
+    const managedAssign = assign.filter((member) => member !== HOST_MEMBER_ID);
+    if (managedAssign.length === 0) return;
+    if (managedAssign.length > 1) {
+      throw new Error(`Cannot assign targetFiles to multiple members in one post: ${managedAssign.join(", ")}. Split multi-writer assignments into separate posts.`);
     }
 
-    const targetWorker = assignedWorkers[0]!;
+    const targetMember = managedAssign[0]!;
     const normalized = normalizeTargetFiles(targetFiles, this.cwd());
-    for (const [otherWorker, scopesBySeq] of activeWorkerScopes) {
-      if (otherWorker === targetWorker) continue;
+    for (const [otherMember, scopesBySeq] of activeMemberScopes) {
+      if (otherMember === targetMember) continue;
       for (const scope of scopesBySeq.values()) {
         if (fileScopesOverlap(normalized, scope.files)) {
-          throw new Error(`Target files overlap with active worker ${otherWorker}: ${scope.files.join(", ")}`);
+          throw new Error(`Target files overlap with active member ${otherMember}: ${scope.files.join(", ")}`);
         }
       }
     }
   }
 
-  private recordWorkerWriteScope(
+  private recordMemberWriteScope(
     run: TeamRun,
-    activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
+    activeMemberScopes: Map<string, Map<number, MemberWriteScope>>,
     post: BoardPost,
   ): void {
     if (!post.targetFiles || post.targetFiles.length === 0) return;
-    const assignedWorkers = post.assign.filter((member) => parseTeammateRole(member) === "worker");
-    if (assignedWorkers.length !== 1) return;
+    const managedAssign = post.assign.filter((member) => member !== HOST_MEMBER_ID);
+    if (managedAssign.length !== 1) return;
 
-    const worker = assignedWorkers[0]!;
-    if (run.memberState(worker) === "retired") return;
+    const member = managedAssign[0]!;
+    if (run.memberState(member) === "retired") return;
 
     const normalized = normalizeTargetFiles(post.targetFiles, this.cwd());
-    let scopes = activeWorkerScopes.get(worker);
+    let scopes = activeMemberScopes.get(member);
     if (!scopes) {
       scopes = new Map();
-      activeWorkerScopes.set(worker, scopes);
+      activeMemberScopes.set(member, scopes);
     }
     scopes.set(post.sequence, { files: normalized, inFlight: false });
   }
 
-  private releaseQueuedWorkerScopes(
-    activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
+  private releaseQueuedMemberScopes(
+    activeMemberScopes: Map<string, Map<number, MemberWriteScope>>,
     member: string,
   ): void {
-    const scopes = activeWorkerScopes.get(member);
+    const scopes = activeMemberScopes.get(member);
     if (!scopes) return;
     for (const [sequence, scope] of scopes) {
       if (!scope.inFlight) scopes.delete(sequence);
     }
-    if (scopes.size === 0) activeWorkerScopes.delete(member);
+    if (scopes.size === 0) activeMemberScopes.delete(member);
   }
 
   private async executeMemberTurn(
     run: TeamRun,
+    team: TeamDefinition,
     sessions: Map<string, Promise<RetainedMemberSession>>,
-    activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
+    activeMemberScopes: Map<string, Map<number, MemberWriteScope>>,
     runSignal: AbortSignal,
     member: string,
     deliveries: readonly BoardDelivery[],
     queueSignal: AbortSignal,
   ): Promise<void> {
-    const role = parseTeammateRole(member);
-    if (!role || role === "coordinator") return;
+    const resolved = resolveTeamMember(team, member);
+    if (!resolved) return;
+    const { role, agentId } = resolved;
 
-    const configuredDuration = this.resolveTurnPolicy?.(role).maxDurationSeconds;
+    const configuredDuration = this.resolveTurnPolicy?.(role, agentId).maxDurationSeconds;
     const duration = Math.min(MAX_TURN_DURATION_SECONDS,
       configuredDuration !== undefined && Number.isFinite(configuredDuration) && configuredDuration > 0
         ? configuredDuration : DEFAULT_TURN_DURATION_SECONDS);
@@ -482,9 +580,28 @@ export class SessionSwarm {
     const peerTurns = this.peerTurnIds;
     const runningPeerTurns = this.runningPeerTurnIds;
     const turnId = randomUUID();
-    const isPeerHandoff = !deliveries.some((delivery) => delivery.post.author === "coordinator");
+    const isPeerHandoff = !deliveries.some((delivery) => delivery.post.author === HOST_MEMBER_ID);
     const task = formatTurnTask(deliveries);
     const requestDetail = formatTurnDetail(deliveries);
+    const ownedWorkIds = [...new Set(
+      deliveries
+        .map((delivery) => delivery.post.workItemId)
+        .filter((id): id is string => id !== undefined && run.getWork(id)?.assignee === member),
+    )];
+    const notificationWorkItemId = ownedWorkIds[0]
+      ?? deliveries.find((delivery) => delivery.post.workItemId !== undefined)?.post.workItemId;
+    for (const id of ownedWorkIds) {
+      const status = run.getWork(id)?.status;
+      if ((status !== "pending" && status !== "blocked") || run.snapshot().status !== "open") continue;
+      let latestDeliverySeq = -1;
+      for (const delivery of deliveries) {
+        if (delivery.post.workItemId === id && delivery.post.sequence > latestDeliverySeq) {
+          latestDeliverySeq = delivery.post.sequence;
+        }
+      }
+      if (hasBlockedReportAtOrAfter(run, id, latestDeliverySeq)) continue;
+      try { run.updateWork(id, { status: "active" }); } catch {}
+    }
     const tracker = new MemberTurnTracker({
       turnId,
       member,
@@ -548,6 +665,7 @@ export class SessionSwarm {
           author: member,
           summary: `${member} turn stalled (no activity for ${inactiveSeconds}s)`,
           detail: `Task: ${task}`,
+          ...(notificationWorkItemId !== undefined ? { workItemId: notificationWorkItemId } : {}),
           refs: [],
         });
       }, Math.max(1, delayMs));
@@ -556,7 +674,7 @@ export class SessionSwarm {
 
     turnSignal.addEventListener("abort", clearStallTimer, { once: true });
     try {
-      const scopes = activeWorkerScopes.get(member);
+      const scopes = activeMemberScopes.get(member);
       if (scopes) {
         for (const delivery of deliveries) {
           const scope = scopes.get(delivery.post.sequence);
@@ -568,7 +686,7 @@ export class SessionSwarm {
       let opening = sessions.get(member);
       if (!opening) {
         opening = openForTurn(turnSignal, runSignal, (signal) =>
-          this.openMember(member, role, run, signal, (event) => activeTurns.get(member)?.handleEvent(event)),
+          this.openMember(member, role, run, signal, (event) => activeTurns.get(member)?.handleEvent(event), agentId),
         );
         sessions.set(member, opening);
         void opening.catch(() => {
@@ -579,7 +697,7 @@ export class SessionSwarm {
       const session = await opening;
       turnSignal.throwIfAborted();
 
-      await promptForTurn(session, this.buildMemberPrompt(member, role, deliveries), turnSignal);
+      await promptForTurn(session, this.buildMemberPrompt(member, role, deliveries, ownedWorkIds), turnSignal);
       turnSignal.throwIfAborted();
 
       const turnPosts = collectMemberTurnPosts(run, member, startSeq);
@@ -591,23 +709,30 @@ export class SessionSwarm {
           ? `${member} turn settled after a passive board update (no handoff)`
           : `${member} turn settled without a board handoff`;
         const detail = formatNoHandoffDetail(settled.run.result, turnPosts[0], passiveUpdate);
-        this.notifyCoordinatorWithFallback(run, member, summary, detail);
+        this.notifyCoordinatorWithFallback(run, member, summary, detail, notificationWorkItemId);
       }
     } catch (error) {
       const aborted = queueSignal.aborted || run.snapshot().status === "closed" || run.memberState(member) === "retired";
       const detail = aborted ? "Cancelled" : String(deadline.signal.aborted ? deadline.signal.reason : error);
       settled = tracker.fail(detail, aborted);
       if (!aborted) {
-        this.notifyCoordinatorWithFallback(run, member, `${member} turn failed`, detail.slice(0, 4_000));
+        // Never overwrite an already submitted completed/blocked outcome.
+        for (const id of ownedWorkIds) {
+          const item = run.getWork(id);
+          if (item && (item.status === "pending" || item.status === "active") && run.snapshot().status === "open") {
+            try { run.updateWork(id, { status: "blocked", reason: detail.slice(0, 500) }); } catch {}
+          }
+        }
+        this.notifyCoordinatorWithFallback(run, member, `${member} turn failed`, detail.slice(0, 4_000), notificationWorkItemId);
       }
     } finally {
       clearTimeout(durationTimer);
       clearStallTimer();
       turnSignal.removeEventListener("abort", clearStallTimer);
-      const scopes = activeWorkerScopes.get(member);
+      const scopes = activeMemberScopes.get(member);
       if (scopes) {
         for (const delivery of deliveries) scopes.delete(delivery.post.sequence);
-        if (scopes.size === 0) activeWorkerScopes.delete(member);
+        if (scopes.size === 0) activeMemberScopes.delete(member);
       }
       if (activeTurns.get(member) === tracker) activeTurns.delete(member);
       turnTrackers.delete(turnId);
@@ -633,10 +758,17 @@ export class SessionSwarm {
     }
   }
 
-  private buildMemberPrompt(member: string, role: TeammateRole, deliveries: readonly BoardDelivery[]): string {
+  private buildMemberPrompt(
+    member: string,
+    role: string,
+    deliveries: readonly BoardDelivery[],
+    ownedWorkIds: readonly string[],
+  ): string {
     const lines = [
       `You are teammate "${member}" (role: ${role}) on the shared team board.`,
-      "Respond by calling team_board_post({ summary, detail, assign: [\"<next-member>\" | \"coordinator\"] }) when ready.",
+      ownedWorkIds.length > 0
+        ? `Respond by calling team_board_post({ summary, detail, workItemId, report: "completed" | "blocked", assign: ["<next-member>" | "coordinator"] }) when ready for owned work item(s): ${ownedWorkIds.join(", ")}. A completed report requires non-blank detail.`
+        : "Respond by calling team_board_post({ summary, detail, assign: [\"<next-member>\" | \"coordinator\"] }) when ready.",
     ];
 
     const wf = this.workflow?.snapshot();
@@ -657,14 +789,15 @@ export class SessionSwarm {
       && run.memberState(member) !== "retired";
   }
 
-  private notifyCoordinatorWithFallback(run: TeamRun, member: string, summary: string, detail?: string): void {
+  private notifyCoordinatorWithFallback(run: TeamRun, member: string, summary: string, detail?: string, workItemId?: string): void {
     if (!this.canNotifyForMember(run, member)) return;
 
     try {
       run.post(member, {
         summary,
         ...(detail !== undefined ? { detail } : {}),
-        assign: ["coordinator"],
+        ...(workItemId !== undefined ? { workItemId } : {}),
+        assign: [HOST_MEMBER_ID],
       });
     } catch {
       if (!this.canNotifyForMember(run, member)) return;
@@ -672,6 +805,7 @@ export class SessionSwarm {
         author: member,
         summary,
         ...(detail !== undefined ? { detail } : {}),
+        ...(workItemId !== undefined ? { workItemId } : {}),
         refs: [],
       });
     }
@@ -695,6 +829,7 @@ export class SessionSwarm {
         summary: item.summary,
         ...formatNotificationDetail(item.detail, item.detailRef),
         ...(item.detailRef !== undefined ? { detailRef: item.detailRef } : {}),
+        ...(item.workItemId !== undefined ? { workItemId: item.workItemId } : {}),
         ...(item.refs.length > 0 ? { refs: item.refs } : {}),
       })),
     };
@@ -771,6 +906,21 @@ function formatTurnDetail(deliveries: readonly BoardDelivery[]): string | undefi
   return parts.length > 0 ? parts.join("\n\n---\n\n") : undefined;
 }
 
+function hasBlockedReportAtOrAfter(run: TeamRun, workItemId: string, minSequence: number): boolean {
+  let before: number | undefined;
+  while (true) {
+    const page = run.listPosts({ workItemId, ...(before !== undefined ? { before } : {}), limit: 50 });
+    if (page.length === 0) return false;
+    for (const post of page) {
+      if (post.sequence < minSequence) return false;
+      if (post.report === "blocked") return true;
+    }
+    const oldest = page[page.length - 1]!.sequence;
+    if (oldest <= minSequence || oldest <= 1) return false;
+    before = oldest;
+  }
+}
+
 function toHostNotification({ post, detail }: BoardDelivery): HostNotification {
   return {
     sequence: post.sequence,
@@ -778,6 +928,7 @@ function toHostNotification({ post, detail }: BoardDelivery): HostNotification {
     summary: post.summary,
     ...(detail !== undefined ? { detail } : {}),
     ...(post.detailRef !== undefined ? { detailRef: post.detailRef } : {}),
+    ...(post.workItemId !== undefined ? { workItemId: post.workItemId } : {}),
     refs: post.refs,
   };
 }

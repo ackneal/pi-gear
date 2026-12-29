@@ -33,7 +33,9 @@ type ToolRenderContext = {
   isError?: boolean;
 };
 
-type SwarmTurnSource = Pick<SessionSwarm, "getTurnForPost" | "subscribeTurns" | "currentRun">;
+type SwarmTurnSource = Pick<SessionSwarm, "getTurnForPost" | "subscribeTurns" | "currentRun"> & {
+  resolveMember?: SessionSwarm["resolveMember"];
+};
 
 type TurnCard = Pick<MemberTurnSnapshot, "member" | "role" | "task" | "requestDetail"> & {
   readonly run?: TaskViewSnapshot;
@@ -216,6 +218,8 @@ export class BoardAssignResultComponent implements Component {
       now: Date.now(),
       globalExpanded: this.options.expanded,
       expansionStore: sharedBranchExpansion,
+      showHeader: this.branches.length > 1,
+      headerLabel: `Board #${this.post.sequence}`,
     });
     this.hitMap = rendered.hitMap;
     return rendered.lines;
@@ -305,7 +309,7 @@ export class BoardAssignResultComponent implements Component {
         this.cards.set(member, {
           branchKey: `${runSnapshot.id}:${sequence}:${member}`,
           member,
-          role: parseTeammateRole(member) ?? "worker",
+          role: this.swarm.resolveMember?.(member)?.role ?? parseTeammateRole(member) ?? "worker",
           task: this.post.summary,
           queued: true,
         });
@@ -318,7 +322,7 @@ export class BoardAssignResultComponent implements Component {
         ? {
             branchKey: `${runSnapshot.id}:${sequence}:${member}`,
             member,
-            role: parseTeammateRole(member) ?? "worker",
+            role: this.swarm.resolveMember?.(member)?.role ?? parseTeammateRole(member) ?? "worker",
             task: this.post.summary,
           }
         : undefined);
@@ -440,6 +444,9 @@ function formatWorkflowChain(workflow: WorkflowSnapshot, theme: Theme): string {
 
 function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme): string {
   const lines: string[] = [];
+  if (snapshot.teamId && snapshot.teamId !== "default") {
+    lines.push(`${theme.fg("muted", "Team")} ${theme.bold(theme.fg("text", snapshot.teamId))}`);
+  }
   if (snapshot.workflow) {
     lines.push(`${theme.fg("muted", "Workflow")} ${theme.bold(theme.fg("text", snapshot.workflow.workflowId))} ${theme.fg("muted", `— ${snapshot.workflow.goal}`)}`);
     lines.push(`  ${formatWorkflowChain(snapshot.workflow, theme)}`);
@@ -451,8 +458,22 @@ function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme)
   for (const member of snapshot.members) {
     const iconColor = member.status === "active" ? "accent" : member.status === "retired" ? "dim" : "muted";
     const usage = formatUsage(member.usage);
+    const agentSuffix = member.agentId && member.agentId !== `gear:${member.role}` ? theme.fg("dim", ` [${member.agentId}]`) : "";
     const usageSuffix = usage ? theme.fg("muted", ` · ${usage}`) : "";
-    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)} ${theme.fg("muted", member.status)}${usageSuffix}`);
+    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)}${agentSuffix} ${theme.fg("muted", member.status)}${usageSuffix}`);
+  }
+
+  if (snapshot.work && snapshot.work.length > 0) {
+    lines.push(theme.fg("muted", "Work"));
+    for (const item of snapshot.work) {
+      const owner = item.assignee ? theme.fg("muted", ` (${item.assignee})`) : "";
+      const outcome = item.status === "completed"
+        ? theme.fg("dim", ` [${shortRef(item.resultRef)}]`)
+        : item.status === "blocked"
+          ? theme.fg("error", ` — ${oneLine(item.reason, 60)}`)
+          : "";
+      lines.push(`  ${theme.fg("dim", `[${item.status}]`)} ${theme.fg("text", oneLine(item.title, 70))}${owner}${outcome}`);
+    }
   }
 
   if (snapshot.recentPosts.length > 0) {
@@ -523,6 +544,8 @@ export function renderBoardPostResult(
   const detail = typeof context.args?.detail === "string" ? context.args.detail.trim() : "";
   if (detail) lines.push(indentBlock(detail, theme, "toolOutput"));
   const meta: string[] = [];
+  if (post?.workItemId) meta.push(`work ${shortRef(post.workItemId)}`);
+  if (post?.report) meta.push(`report ${post.report}`);
   if (post?.replyTo !== undefined) meta.push(`replyTo #${post.replyTo}`);
   if (post?.detailRef) meta.push(`ref ${post.detailRef}`);
   if (post?.refs && post.refs.length > 0) meta.push(`refs: ${post.refs.join(", ")}`);

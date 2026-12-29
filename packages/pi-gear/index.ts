@@ -48,10 +48,11 @@ export async function setupExtension(
     : lifecycle.fff;
   const workspace = setupWorkspace(pi, execution.filesystem, fffSource);
 
+  const hasConfiguredTeams = !child && config.teams !== undefined && Object.keys(config.teams).length > 0;
   const runtime = init(pi, {
     autoRegisterTaskTools: false,
     autoRegisterAgentControls: false,
-    autoLoadDefinitions: !child,
+    autoLoadDefinitions: !child && !hasConfiguredTeams,
     ...(config.subagents?.stallTimeoutSeconds !== undefined
       ? { stallTimeoutMs: config.subagents.stallTimeoutSeconds * 1000 }
       : {}),
@@ -71,18 +72,27 @@ export async function setupExtension(
   // Children share runtime services but cannot spawn another layer of subagents.
   if (child) return;
 
-  const subagents = setupSubagents(
-    pi,
-    workspace,
-    runtime,
-    config,
-    execution.sandbox.controller,
-    execution.frozenModes,
-  );
-  // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
-  pi.on("session_shutdown", async () => {
+  try {
+    if (hasConfiguredTeams) {
+      await runtime.loadAgentDefinitions();
+    }
+
+    const subagents = setupSubagents(
+      pi,
+      workspace,
+      runtime,
+      config,
+      execution.sandbox.controller,
+      execution.frozenModes,
+    );
+    // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
+    pi.on("session_shutdown", async () => {
+      await execution.shutdown();
+    });
+    setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
+    setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config });
+  } catch (error) {
     await execution.shutdown();
-  });
-  setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
-  setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config });
+    throw error;
+  }
 }
