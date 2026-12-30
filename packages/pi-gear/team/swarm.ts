@@ -595,12 +595,6 @@ export class SessionSwarm {
     )];
     const notificationWorkItemId = ownedWorkIds[0]
       ?? deliveries.find((delivery) => delivery.post.workItemId !== undefined)?.post.workItemId;
-    const childMetrics = this.metrics?.forChild({
-      runId: run.snapshot().id,
-      memberId: member,
-      role,
-      ...(notificationWorkItemId !== undefined ? { workId: notificationWorkItemId } : {}),
-    });
     for (const id of ownedWorkIds) {
       const status = run.getWork(id)?.status;
       if ((status !== "pending" && status !== "blocked") || run.snapshot().status !== "open") continue;
@@ -693,6 +687,12 @@ export class SessionSwarm {
         }
       }
       turnSignal.throwIfAborted();
+      const childMetrics = this.metrics?.forChild({
+        runId: run.snapshot().id,
+        memberId: member,
+        role,
+        workId: notificationWorkItemId,
+      });
       scheduleStallCheck(this.stallTimeoutMs);
       let opening = sessions.get(member);
       if (!opening) {

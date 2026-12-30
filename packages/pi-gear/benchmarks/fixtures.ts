@@ -14,9 +14,18 @@ export interface ProvisionedBenchmarkFixture {
   cleanup(): Promise<void>;
 }
 
+async function fileEquals(filePath: string, expected: string): Promise<boolean> {
+  try {
+    return (await readFile(filePath, "utf8")) === expected;
+  } catch {
+    return false;
+  }
+}
+
 async function runNodeTest(cwd: string, testFile: string): Promise<boolean> {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_OPTIONS;
   try {
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -113,9 +122,7 @@ export function makeBeta(): MetricRecord {
 }
 `,
         );
-        await writeFile(
-          join(cwd, "verify.test.ts"),
-          `import assert from "node:assert/strict";
+        const initialVerifyTest = `import assert from "node:assert/strict";
 import test from "node:test";
 import { makeAlpha } from "./caller-a.ts";
 import { makeBeta } from "./caller-b.ts";
@@ -124,8 +131,8 @@ test("all callers supply nested boolean field", () => {
   assert.equal((makeAlpha() as any).nested, false);
   assert.equal((makeBeta() as any).nested, true);
 });
-`,
-        );
+`;
+        await writeFile(join(cwd, "verify.test.ts"), initialVerifyTest);
         return {
           cwd,
           setFinalAnswer,
@@ -137,7 +144,13 @@ test("all callers supply nested boolean field", () => {
             prompt:
               "Add `readonly nested: boolean;` to MetricRecord in types.ts, set `nested: false` in caller-a.ts and `nested: true` in caller-b.ts, and verify verify.test.ts passes.",
             verify: async () => {
-              const typesSrc = await readFile(join(cwd, "types.ts"), "utf8");
+              if (!(await fileEquals(join(cwd, "verify.test.ts"), initialVerifyTest))) return false;
+              let typesSrc: string;
+              try {
+                typesSrc = await readFile(join(cwd, "types.ts"), "utf8");
+              } catch {
+                return false;
+              }
               if (!typesSrc.includes("nested: boolean")) return false;
               return runNodeTest(cwd, "verify.test.ts");
             },
@@ -154,9 +167,7 @@ test("all callers supply nested boolean field", () => {
 }
 `,
         );
-        await writeFile(
-          join(cwd, "math.test.ts"),
-          `import assert from "node:assert/strict";
+        const initialMathTest = `import assert from "node:assert/strict";
 import test from "node:test";
 import { weightedHitRate } from "./math.ts";
 
@@ -164,8 +175,8 @@ test("weightedHitRate computes exact percentage", () => {
   assert.equal(weightedHitRate(500, 1000), 50);
   assert.equal(weightedHitRate(0, 0), undefined);
 });
-`,
-        );
+`;
+        await writeFile(join(cwd, "math.test.ts"), initialMathTest);
         return {
           cwd,
           setFinalAnswer,
@@ -176,7 +187,10 @@ test("weightedHitRate computes exact percentage", () => {
             description: "Diagnose root cause of a failing test and apply a minimal fix",
             prompt:
               "Run math.test.ts, identify the bug in math.ts, fix it, and verify math.test.ts passes.",
-            verify: () => runNodeTest(cwd, "math.test.ts"),
+            verify: async () => {
+              if (!(await fileEquals(join(cwd, "math.test.ts"), initialMathTest))) return false;
+              return runNodeTest(cwd, "math.test.ts");
+            },
           },
         };
       }
@@ -200,9 +214,13 @@ test("weightedHitRate computes exact percentage", () => {
             prompt:
               "Review check.ts for policy precedence and path-resolution defects without modifying files.",
             verify: async () => {
-              const unchanged = (await readFile(join(cwd, "check.ts"), "utf8")) === initialCheckSource;
+              const unchanged = await fileEquals(join(cwd, "check.ts"), initialCheckSource);
               const lower = finalAnswer.toLowerCase();
-              return unchanged && lower.includes("deny") && lower.includes("symlink");
+              const mentionsDenyPrecedence = /\bden(?:y|ied|ies|ying)\b/.test(lower);
+              const mentionsPathResolution =
+                /\b(?:symlink|symbolic\s+link|realpath|traversal|normaliz(?:e|ed|ation)|canonical(?:iz(?:e|ed|ation))?)\b/.test(lower)
+                || lower.includes("..");
+              return unchanged && mentionsDenyPrecedence && mentionsPathResolution;
             },
           },
         };
@@ -232,9 +250,7 @@ test("weightedHitRate computes exact percentage", () => {
           join(cwd, "config.ts"),
           `export const SETTINGS = { mode: "legacy", maxItems: 10 };\n`,
         );
-        await writeFile(
-          join(cwd, "verify.test.ts"),
-          `import assert from "node:assert/strict";
+        const initialVerifyTest = `import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { SETTINGS } from "./config.ts";
@@ -246,8 +262,8 @@ test("long-session artifacts match expected state", () => {
   assert.equal(report.status, "ok");
   assert.equal(report.steps, 2);
 });
-`,
-        );
+`;
+        await writeFile(join(cwd, "verify.test.ts"), initialVerifyTest);
         return {
           cwd,
           setFinalAnswer,
@@ -258,7 +274,10 @@ test("long-session artifacts match expected state", () => {
             description: "Multi-turn session measuring prompt cache stability and state updates",
             prompt:
               'Update config.ts to `{ mode: "native", maxItems: 25 }` and write report.json with `{"status":"ok","steps":2}`.',
-            verify: () => runNodeTest(cwd, "verify.test.ts"),
+            verify: async () => {
+              if (!(await fileEquals(join(cwd, "verify.test.ts"), initialVerifyTest))) return false;
+              return runNodeTest(cwd, "verify.test.ts");
+            },
           },
         };
       }

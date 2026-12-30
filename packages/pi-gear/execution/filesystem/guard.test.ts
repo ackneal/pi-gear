@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { evaluateFilesystemDetailed } from "../policy/filesystem.ts";
 import {
   extractNativeOutputPaths,
   setupFilesystemGuard as setupFilesystemGuardImpl,
@@ -536,4 +537,94 @@ test("extractNativeOutputPaths captures paired Pi Code Mode image labels and rej
     content: [{ type: "text", text: "truncated" }],
   });
   assert.deepEqual(bashPaths, ["/tmp/pi-bash-fedcba0987654321.log"]);
+});
+
+test("macOS /tmp and /var explicit deny rules match /private/* aliases in both directions", () => {
+  const tmpDenyPolicy = {
+    filesystem: {
+      externalRead: "deny" as const,
+      externalWrite: "deny" as const,
+      rules: [
+        { path: "/tmp/**", access: "deny" as const },
+        { path: "/var/folders/**", access: "deny" as const },
+      ],
+    },
+    sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+  };
+  const privateDenyPolicy = {
+    filesystem: {
+      externalRead: "deny" as const,
+      externalWrite: "deny" as const,
+      rules: [{ path: "/private/tmp/**", access: "deny" as const }],
+    },
+    sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+  };
+
+  assert.equal(
+    evaluateFilesystemDetailed(tmpDenyPolicy, "/workspace", "/private/tmp/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+  assert.equal(
+    evaluateFilesystemDetailed(tmpDenyPolicy, "/workspace", "/private/var/folders/ab/T/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+  assert.equal(
+    evaluateFilesystemDetailed(privateDenyPolicy, "/workspace", "/tmp/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+});
+
+test("registerSessionOutputFile aborts and unlinks spill if clear() races mid-registration and rejects hardlinked files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-guard-race-"));
+  const workspace = join(root, "workspace");
+  const racingSpill = join(tmpdir(), "pi-bash-1122334455667788.log");
+  const hardlinkBase = join(tmpdir(), "pi-gear-hardlink-base.txt");
+  const hardlinkSpill = join(tmpdir(), "pi-bash-8877665544332211.log");
+
+  try {
+    await mkdir(workspace);
+    await writeFile(racingSpill, "racing spill\n");
+    await writeFile(hardlinkBase, "hardlink source\n");
+    await link(hardlinkBase, hardlinkSpill);
+
+    let releaseConfig!: () => void;
+    const configGate = new Promise<void>((resolve) => { releaseConfig = resolve; });
+    let configCalls = 0;
+
+    const policy = {
+      version: 1 as const,
+      filesystem: { externalRead: "deny" as const, externalWrite: "deny" as const, rules: [] },
+      sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+    };
+
+    const service = setupFilesystemGuardImpl(
+      { on: () => undefined, sendMessage: () => undefined } as unknown as ExtensionAPI,
+      {
+        loadConfig: async () => {
+          configCalls += 1;
+          if (configCalls === 1) await configGate;
+          return policy;
+        },
+      },
+    );
+    const access = service.forWorkspace(workspace);
+
+    // 1. Start registration, clear() while awaiting loadConfig(), then release -> must reject, unlink, and not leak
+    const regPromise = access.registerSessionOutputFile(racingSpill);
+    await new Promise((r) => setTimeout(r, 20));
+    access.clear();
+    releaseConfig();
+    assert.equal(await regPromise, false);
+    assert.equal(existsSync(racingSpill), false);
+    assert.equal(await access.permits(racingSpill, "read"), false);
+
+    // 2. Hardlinked spill file (nlink > 1) must be rejected
+    assert.equal(await access.registerSessionOutputFile(hardlinkSpill), false);
+    assert.equal(await access.permits(hardlinkSpill, "read"), false);
+  } finally {
+    await rm(racingSpill, { force: true });
+    await rm(hardlinkSpill, { force: true });
+    await rm(hardlinkBase, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
 });

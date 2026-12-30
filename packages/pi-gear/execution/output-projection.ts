@@ -385,7 +385,7 @@ interface BashResultDetails {
 }
 
 const EXPLICIT_RAW_OUTPUT_RE =
-  /(?:^|[;&|\r\n])\s*(?:(?:export|env|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*)\s+)*PI_GEAR_RAW_OUTPUT=1(?:\s|$|[;&|\r\n])/;
+  /(?:^|[;&|\r\n])[ \t]*(?:(?:export|env|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*)[ \t]+)*PI_GEAR_RAW_OUTPUT=1(?=[ \t]|$|[;&|\r\n])/;
 
 export function isExplicitFullResultRequest(
   input?: Readonly<Record<string, unknown>> | undefined,
@@ -399,8 +399,8 @@ function extractBashFullOutputPath(
   details: BashResultDetails | undefined,
   structured: BashStructuredContent | undefined,
 ): string | undefined {
-  if (typeof details?.fullOutputPath === "string") return details.fullOutputPath;
-  if (typeof structured?.full_output_path === "string") return structured.full_output_path;
+  if (typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0) return details.fullOutputPath;
+  if (typeof structured?.full_output_path === "string" && structured.full_output_path.length > 0) return structured.full_output_path;
   return undefined;
 }
 

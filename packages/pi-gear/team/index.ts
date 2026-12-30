@@ -202,6 +202,20 @@ export function setupSubagents(
         memberId: member,
         role,
       });
+      const childDetaches: Array<() => void> = [];
+      const trackedChildMetrics = childMetrics
+        ? {
+            get observer() {
+              return childMetrics.observer;
+            },
+            attachExtension(childPi: ExtensionAPI) {
+              const detach = childMetrics.attachExtension(childPi);
+              childDetaches.push(detach);
+              return detach;
+            },
+            observeEvent: childMetrics.observeEvent,
+          }
+        : undefined;
       return openTeamMemberSession(member, run, {
         ...resolveSubagentExtensionOptions(resolved, config),
         extensionFactories: [(childPi) => setupExtension(childPi, {
@@ -210,7 +224,7 @@ export function setupSubagents(
           sharedController: sharedSandboxController,
           frozenModes,
           fffEndpoint: workspace?.endpoint,
-          ...(childMetrics ? { childMetrics } : {}),
+          ...(trackedChildMetrics ? { childMetrics: trackedChildMetrics } : {}),
         })],
         cwd,
         ...(modelSelection?.model ? { model: modelSelection.model } : {}),
@@ -218,6 +232,9 @@ export function setupSubagents(
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(onEvent ? { onEvent } : {}),
         signal,
+      }).catch((error) => {
+        for (const detach of childDetaches.splice(0, childDetaches.length)) detach();
+        throw error;
       });
     },
   });

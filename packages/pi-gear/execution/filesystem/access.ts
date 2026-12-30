@@ -128,12 +128,14 @@ export class FilesystemAccess {
     if (!rawPath || !isAbsolute(rawPath)) return false;
     if (!PI_OUTPUT_FILENAME_PATTERN.test(basename(rawPath))) return false;
 
+    const startGeneration = this.generation;
     const canonicalTmp = await this.canonicalOsTempDir();
     if (canonicalTmp === undefined) return false;
 
     try {
       const stats = await lstat(rawPath);
-      if (!stats.isFile() || stats.isSymbolicLink()) return false;
+      if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) return false;
+      if (typeof process.getuid === "function" && stats.uid !== process.getuid()) return false;
 
       const canonicalParent = normalizeTempAlias(await realpath(dirname(rawPath)));
       if (canonicalParent !== canonicalTmp) return false;
@@ -144,10 +146,26 @@ export class FilesystemAccess {
       const existing = await this.evaluateAuthorization(rawPath, "read");
       if (existing.explicitDeny) return false;
 
+      if (this.generation !== startGeneration) {
+        try {
+          rmSync(canonicalPath, { force: true });
+        } catch {
+          // Best-effort cleanup of a verified spill whose session cleared mid-registration.
+        }
+        return false;
+      }
+
       if (!this.sessionOutputFiles.has(canonicalPath)) {
         if (this.sessionOutputFiles.size >= MAX_SESSION_OUTPUT_FILES) {
           const oldest = this.sessionOutputFiles.values().next().value;
-          if (oldest !== undefined) this.sessionOutputFiles.delete(oldest);
+          if (oldest !== undefined) {
+            this.sessionOutputFiles.delete(oldest);
+            try {
+              rmSync(oldest, { force: true });
+            } catch {
+              // Best-effort cleanup of evicted session spill file.
+            }
+          }
         }
         this.sessionOutputFiles.add(canonicalPath);
       }

@@ -424,26 +424,31 @@ test("Code Mode nested bash enforces real macOS SRT filesystem, secret, and stri
         try {
           const res = await tools.bash({ command });
           if (res && typeof res === "object" && "exit_code" in res) {
-            return { exitCode: Number(res.exit_code), output: String(res.output ?? "") };
+            return { exitCode: Number(res.exit_code), output: String(res.output ?? ""), threw: false };
           }
-          return { exitCode: 0, output: JSON.stringify(res) };
+          return { exitCode: 0, output: JSON.stringify(res), threw: false };
         } catch (error) {
-          return { exitCode: 1, output: String(error) };
+          return { exitCode: 1, output: String(error), threw: true };
         }
       }
 
       const out = {};
       const ok = await runBash(${JSON.stringify(`printf updated > '${workspaceFile}' && cat '${workspaceFile}'`)});
-      out.workspaceWriteOk = ok.exitCode === 0 && ok.output.includes("updated");
+      out.workspaceWriteOk = !ok.threw && ok.exitCode === 0 && ok.output.includes("updated");
 
       const outside = await runBash(${JSON.stringify(`printf escaped > '${outsideFile}'`)});
-      out.outsideWriteBlocked = outside.exitCode !== 0;
+      out.outsideWriteBlocked = !outside.threw && outside.exitCode !== 0
+        && /Operation not permitted|Permission denied|Sandbox violation/i.test(outside.output);
 
       const envRes = await runBash(${JSON.stringify(`cat '${envFile}'`)});
-      out.envReadBlocked = envRes.exitCode !== 0 && !envRes.output.includes("TOP_SECRET");
+      out.envReadBlocked = !envRes.threw && envRes.exitCode !== 0
+        && !envRes.output.includes("TOP_SECRET")
+        && /Operation not permitted|Permission denied|Sandbox violation/i.test(envRes.output);
 
       const netRes = await runBash("curl -fsS --max-time 5 http://unlisted.invalid");
-      out.networkBlocked = netRes.exitCode !== 0;
+      out.networkBlocked = !netRes.threw && netRes.exitCode !== 0
+        && /403|Connection blocked by network allowlist/i.test(netRes.output);
+      out.netOutput = netRes.output.slice(0, 200);
 
       console.log(JSON.stringify(out));
     `;
@@ -615,24 +620,25 @@ test("parallel child Code Mode sessions share one macOS SandboxController with i
           try {
             const res = await tools.bash({ command });
             if (res && typeof res === "object" && "exit_code" in res) {
-              return { exitCode: Number(res.exit_code), output: String(res.output ?? "") };
+              return { exitCode: Number(res.exit_code), output: String(res.output ?? ""), threw: false };
             }
-            return { exitCode: 0, output: JSON.stringify(res) };
+            return { exitCode: 0, output: JSON.stringify(res), threw: false };
           } catch (error) {
-            return { exitCode: 1, output: String(error) };
+            return { exitCode: 1, output: String(error), threw: true };
           }
         }
 
         const out = {};
-        const waitCmd = ${JSON.stringify(`i=0; while [ ! -f '${child1AbortedFlag}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; cat '${reviewerTarget}'`)};
+        const waitCmd = ${JSON.stringify(`i=0; while [ ! -f '${child1AbortedFlag}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done; [ -f '${child1AbortedFlag}' ] && cat '${reviewerTarget}'`)};
         const readRes = await runBash(waitCmd);
-        out.readOk = readRes.exitCode === 0 && readRes.output.includes("keep");
+        out.readOk = !readRes.threw && readRes.exitCode === 0 && readRes.output.includes("keep");
 
         const writeRes = await runBash(${JSON.stringify(`printf mutated > '${reviewerTarget}'`)});
-        out.readOnlyEnforced = writeRes.exitCode !== 0;
+        out.readOnlyEnforced = !writeRes.threw && writeRes.exitCode !== 0
+          && /Operation not permitted|Permission denied|Sandbox violation/i.test(writeRes.output);
 
         const scratchRes = await runBash("printf ok > \\"$TMPDIR/check.txt\\" && cat \\"$TMPDIR/check.txt\\"");
-        out.scratchWriteOk = scratchRes.exitCode === 0 && scratchRes.output.includes("ok");
+        out.scratchWriteOk = !scratchRes.threw && scratchRes.exitCode === 0 && scratchRes.output.includes("ok");
         console.log(JSON.stringify(out));
       `,
     });
@@ -652,6 +658,11 @@ test("parallel child Code Mode sessions share one macOS SandboxController with i
       await new Promise((r) => setTimeout(r, 25));
     }
     assert.equal(await readFile(workerFile, "utf8"), "from-worker");
+    assert.equal(
+      child2.events.some((ev) => ev.type === "tool_execution_start" && ev.toolName === "codemode"),
+      true,
+      "Child 2 must enter Code Mode before Child 1 is aborted",
+    );
 
     // Abort and tear down Child 1 independently while Child 2 is still running
     await child1.session.abort();

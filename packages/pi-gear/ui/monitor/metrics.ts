@@ -112,7 +112,9 @@ export interface SessionMetricsSnapshot {
   };
   readonly usage: UsageMetricsSnapshot;
   readonly compactions: number;
+  /** Number of provider auto-retry attempts started (`auto_retry_start` events). */
   readonly retries: number;
+  /** Number of retry sequences that ended unsuccessfully (`auto_retry_end` with `success === false`). */
   readonly failedRetries: number;
   readonly truncated: boolean;
   readonly recentTurns: readonly TurnMetricRecord[];
@@ -318,7 +320,9 @@ export class SessionMetricsObserver {
   setIdentity(patch: Partial<SessionMetricsIdentity>): void {
     const next: Record<string, string | undefined> = { ...this.identity };
     for (const [key, value] of Object.entries(patch)) {
-      if (value !== undefined) {
+      if (value === undefined) {
+        delete next[key];
+      } else {
         next[key] = value;
       }
     }
@@ -794,11 +798,14 @@ interface SessionManagerIdentityLike {
   readonly getLeafId?: (() => string | null | undefined) | undefined;
 }
 
-export function attachSessionMetrics(
+function attachSessionMetricsInternal(
   pi: ExtensionAPI,
-  observer: SessionMetricsObserver,
+  getObserver: () => SessionMetricsObserver,
 ): () => void {
+  let active = true;
+
   const syncModelCacheSupport = (
+    observer: SessionMetricsObserver,
     ctx?: {
       readonly model?: {
         readonly cost?: {
@@ -813,15 +820,23 @@ export function attachSessionMetrics(
     }
   };
 
-  const syncSessionIdentity = (ctx?: { readonly sessionManager?: unknown }) => {
+  const syncSessionIdentity = (
+    observer: SessionMetricsObserver,
+    ctx?: { readonly sessionManager?: unknown },
+  ) => {
     const sm = ctx?.sessionManager as SessionManagerIdentityLike | undefined;
-    const sessionId = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
-    const branchId = typeof sm?.getLeafId === "function" ? (sm.getLeafId() ?? undefined) : undefined;
-    if (sessionId !== undefined || branchId !== undefined) {
-      observer.setIdentity({
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        ...(branchId !== undefined ? { branchId } : {}),
-      });
+    const patch: Record<string, string | undefined> = {};
+    let hasPatch = false;
+    if (typeof sm?.getSessionId === "function") {
+      patch.sessionId = sm.getSessionId();
+      hasPatch = true;
+    }
+    if (typeof sm?.getLeafId === "function") {
+      patch.branchId = sm.getLeafId() ?? undefined;
+      hasPatch = true;
+    }
+    if (hasPatch) {
+      observer.setIdentity(patch as Partial<SessionMetricsIdentity>);
     }
   };
 
@@ -833,34 +848,43 @@ export function attachSessionMetrics(
   };
 
   register(pi.on("session_start", (_event, ctx) => {
-    syncModelCacheSupport(ctx);
-    syncSessionIdentity(ctx);
+    if (!active) return;
+    const observer = getObserver();
+    syncModelCacheSupport(observer, ctx);
+    syncSessionIdentity(observer, ctx);
     observer.resetFromEntries(readSessionEntries(ctx.sessionManager));
   }));
 
   register(pi.on("agent_start", () => {
-    observer.onAgentStart();
+    if (!active) return;
+    getObserver().onAgentStart();
   }));
 
   register(pi.on("agent_end", () => {
-    observer.onAgentEnd();
+    if (!active) return;
+    getObserver().onAgentEnd();
   }));
 
   register(pi.on("turn_start", () => {
-    observer.onTurnStart();
+    if (!active) return;
+    getObserver().onTurnStart();
   }));
 
   register(pi.on("turn_end", (event) => {
+    if (!active) return;
     const msg = (event as { message?: { stopReason?: string } }).message;
-    observer.onTurnEnd(msg?.stopReason === "aborted");
+    getObserver().onTurnEnd(msg?.stopReason === "aborted");
   }));
 
   register(pi.on("message_update", (event) => {
-    observer.onMessageUpdate(event);
+    if (!active) return;
+    getObserver().onMessageUpdate(event);
   }));
 
   register(pi.on("message_end", (event, ctx) => {
-    syncModelCacheSupport(ctx);
+    if (!active) return;
+    const observer = getObserver();
+    syncModelCacheSupport(observer, ctx);
     const message = event.message as { role?: string; usage?: UsageLike } | undefined;
     if (message?.role === "assistant") {
       observer.onUsage(message.usage, "assistant");
@@ -870,32 +894,47 @@ export function attachSessionMetrics(
   }));
 
   register(pi.on("tool_execution_start", (event) => {
-    observer.onToolExecutionStart(event);
+    if (!active) return;
+    getObserver().onToolExecutionStart(event);
   }));
 
   register(pi.on("tool_result", (event) => {
-    observer.onToolResult(event);
+    if (!active) return;
+    getObserver().onToolResult(event);
   }));
 
   register(pi.on("tool_execution_end", (event) => {
-    observer.onToolExecutionEnd(event);
+    if (!active) return;
+    getObserver().onToolExecutionEnd(event);
   }));
 
   register(pi.on("session_compact", (event) => {
-    observer.onCompaction(event?.compactionEntry?.usage);
+    if (!active) return;
+    getObserver().onCompaction(event?.compactionEntry?.usage);
   }));
 
   register(pi.on("session_tree", (_event, ctx) => {
-    syncModelCacheSupport(ctx);
-    syncSessionIdentity(ctx);
+    if (!active) return;
+    const observer = getObserver();
+    syncModelCacheSupport(observer, ctx);
+    syncSessionIdentity(observer, ctx);
     observer.resetFromEntries(readSessionEntries(ctx.sessionManager));
   }));
 
   return () => {
+    if (!active) return;
+    active = false;
     for (const unsub of unsubscribers.splice(0, unsubscribers.length)) {
       unsub();
     }
   };
+}
+
+export function attachSessionMetrics(
+  pi: ExtensionAPI,
+  observer: SessionMetricsObserver,
+): () => void {
+  return attachSessionMetricsInternal(pi, () => observer);
 }
 
 /** Records provider retry events from an AgentSessionEvent stream without duplicating ExtensionAPI hooks. */
@@ -1186,11 +1225,6 @@ export interface ChildSessionMetricsHandle {
   observeEvent(event: AgentSessionEvent, now?: number): void;
 }
 
-interface ChildMetricsRecord {
-  readonly observer: SessionMetricsObserver;
-  extensionAttachments: number;
-}
-
 /**
  * Session-scoped opt-in collector wiring one Main observer and bounded in-process child
  * observers (keyed by #40 runId + memberId) into one aggregated snapshot without double-counting.
@@ -1200,7 +1234,10 @@ export class SessionMetricsCollector {
   private readonly cacheSupported: boolean | undefined;
   private readonly maxChildObservers: number;
   private mainObserver: SessionMetricsObserver | undefined;
-  private readonly children = new Map<string, ChildMetricsRecord>();
+  private readonly children = new Map<string, SessionMetricsObserver>();
+  private readonly childIdentities = new Map<string, SessionMetricsIdentity>();
+  private readonly childExtensionAttachments = new Map<string, number>();
+  private resetGeneration = 0;
   private truncated = false;
 
   constructor(options: {
@@ -1235,6 +1272,49 @@ export class SessionMetricsCollector {
     return attachSessionMetrics(pi, this.main(identity));
   }
 
+  private mergeChildIdentity(key: string, patch: Partial<SessionMetricsIdentity>): SessionMetricsIdentity {
+    const next: Record<string, string | undefined> = { ...(this.childIdentities.get(key) ?? {}) };
+    for (const [field, value] of Object.entries(patch)) {
+      if (value === undefined) {
+        delete next[field];
+      } else {
+        next[field] = value;
+      }
+    }
+    const merged = next as SessionMetricsIdentity;
+    this.childIdentities.set(key, merged);
+    return merged;
+  }
+
+  private ensureChildObserver(key: string, fallbackIdentity?: SessionMetricsIdentity): SessionMetricsObserver {
+    let observer = this.children.get(key);
+    if (observer) {
+      // Refresh recency (LRU) so active retained child sessions are evicted last.
+      this.children.delete(key);
+      this.children.set(key, observer);
+      return observer;
+    }
+
+    if (this.children.size >= this.maxChildObservers) {
+      const oldest = this.children.keys().next().value;
+      if (oldest !== undefined) {
+        this.children.delete(oldest);
+        if ((this.childExtensionAttachments.get(oldest) ?? 0) === 0) {
+          this.childIdentities.delete(oldest);
+        }
+        this.truncated = true;
+      }
+    }
+
+    observer = new SessionMetricsObserver({
+      identity: this.childIdentities.get(key) ?? fallbackIdentity,
+      now: this.now,
+      cacheSupported: this.cacheSupported,
+    });
+    this.children.set(key, observer);
+    return observer;
+  }
+
   forChild(identity: {
     readonly runId: string;
     readonly memberId: string;
@@ -1242,68 +1322,80 @@ export class SessionMetricsCollector {
     readonly workId?: string | undefined;
   }): ChildSessionMetricsHandle {
     const key = `${identity.runId}:${identity.memberId}`;
-    let record = this.children.get(key);
-    if (!record) {
-      if (this.children.size >= this.maxChildObservers) {
-        const oldest = this.children.keys().next().value;
-        if (oldest !== undefined) {
-          this.children.delete(oldest);
-          this.truncated = true;
-        }
-      }
-      record = {
-        observer: new SessionMetricsObserver({
-          identity,
-          now: this.now,
-          cacheSupported: this.cacheSupported,
-        }),
-        extensionAttachments: 0,
-      };
-      this.children.set(key, record);
-    } else {
-      // Refresh recency (LRU) so active retained child sessions are evicted last.
-      this.children.delete(key);
-      this.children.set(key, record);
-      record.observer.setIdentity(identity);
-    }
+    const mergedIdentity = this.mergeChildIdentity(key, identity);
+    const observer = this.ensureChildObserver(key, mergedIdentity);
+    observer.setIdentity(identity);
 
-    const activeRecord = record;
+    const self = this;
+    let boundObserver = observer;
+    let boundGeneration = this.resetGeneration;
     return {
-      observer: activeRecord.observer,
+      get observer() {
+        const live = self.children.get(key);
+        if (live) {
+          boundObserver = live;
+          boundGeneration = self.resetGeneration;
+          return live;
+        }
+        if (boundGeneration !== self.resetGeneration) {
+          boundObserver = new SessionMetricsObserver({
+            identity: self.childIdentities.get(key) ?? mergedIdentity,
+            now: self.now,
+            cacheSupported: self.cacheSupported,
+          });
+          boundGeneration = self.resetGeneration;
+        }
+        return boundObserver;
+      },
       attachExtension(childPi: ExtensionAPI) {
-        activeRecord.extensionAttachments += 1;
-        const detach = attachSessionMetrics(childPi, activeRecord.observer);
+        self.childExtensionAttachments.set(key, (self.childExtensionAttachments.get(key) ?? 0) + 1);
+        const detach = attachSessionMetricsInternal(childPi, () => self.ensureChildObserver(key, mergedIdentity));
         let detached = false;
         return () => {
           if (detached) return;
           detached = true;
-          activeRecord.extensionAttachments = Math.max(0, activeRecord.extensionAttachments - 1);
+          const remaining = (self.childExtensionAttachments.get(key) ?? 1) - 1;
+          if (remaining <= 0) {
+            self.childExtensionAttachments.delete(key);
+            if (!self.children.has(key)) {
+              self.childIdentities.delete(key);
+            }
+          } else {
+            self.childExtensionAttachments.set(key, remaining);
+          }
           detach();
         };
       },
       observeEvent(event: AgentSessionEvent, now?: number) {
-        if (activeRecord.extensionAttachments > 0) {
-          observeRetryEvent(activeRecord.observer, event);
+        const liveObserver = self.ensureChildObserver(key, mergedIdentity);
+        if ((self.childExtensionAttachments.get(key) ?? 0) > 0) {
+          observeRetryEvent(liveObserver, event);
         } else {
-          observeAgentSessionEvent(activeRecord.observer, event, now);
+          observeAgentSessionEvent(liveObserver, event, now);
         }
       },
     };
   }
 
   /**
-   * Resets collected counters and child observers while keeping any attached Main extension hooks
-   * wired (for example after a warmup turn in live warm-cache benchmarks).
+   * Resets collected counters and child observers while keeping any attached Main and retained
+   * child extension hooks wired (for example after a warmup turn in live warm-cache benchmarks).
    */
   reset(): void {
+    this.resetGeneration += 1;
     this.mainObserver?.resetFromEntries([]);
     this.children.clear();
+    for (const key of [...this.childIdentities.keys()]) {
+      if ((this.childExtensionAttachments.get(key) ?? 0) === 0) {
+        this.childIdentities.delete(key);
+      }
+    }
     this.truncated = false;
   }
 
   snapshot(now?: number): AggregatedSessionMetricsSnapshot {
     const main = this.mainObserver?.snapshot(now);
-    const children = [...this.children.values()].map((record) => record.observer.snapshot(now));
+    const children = [...this.children.values()].map((observer) => observer.snapshot(now));
     return aggregateSessionMetrics({
       main,
       children,

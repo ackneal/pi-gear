@@ -73,11 +73,17 @@ export async function setupExtension(
   const lsp = setupLsp(pi, { workspace, filesystem: execution.filesystem });
 
   if (child) {
-    childMetrics?.attachExtension(pi);
+    const detachChildMetrics = childMetrics?.attachExtension(pi);
+    if (detachChildMetrics) {
+      pi.on("session_shutdown", () => {
+        detachChildMetrics();
+      });
+    }
     // Children share runtime services but cannot spawn another layer of subagents.
     return;
   }
 
+  let detachMainMetrics: (() => void) | undefined;
   try {
     if (hasConfiguredTeams) {
       await runtime.loadAgentDefinitions();
@@ -92,14 +98,16 @@ export async function setupExtension(
       execution.frozenModes,
       metrics,
     );
-    metrics?.attachMain(pi);
+    detachMainMetrics = metrics?.attachMain(pi);
     // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
     pi.on("session_shutdown", async () => {
+      detachMainMetrics?.();
       await execution.shutdown();
     });
     setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
     setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config });
   } catch (error) {
+    detachMainMetrics?.();
     await execution.shutdown();
     throw error;
   }

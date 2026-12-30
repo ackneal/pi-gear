@@ -1025,14 +1025,21 @@ test("SessionMetricsCollector detaches child extension hooks idempotently, prese
   assert.deepEqual(retainedIds, ["w1", "w3"]);
   assert.equal(c2.observer.snapshot(clock).identity.memberId, "w2");
 
-  // Detaching c1 extension hooks (even twice) restores observeEvent fallback
+  // Detaching c1 extension hooks (even twice) stops handler recording even when pi.on returns void, and restores observeEvent fallback
   detachC1();
   detachC1();
+  for (const fn of childHandlers.turn_start ?? []) fn({});
+  for (const fn of childHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  assert.equal(c1.observer.snapshot(clock).turns, 0, "detached extension handlers must not record after detach");
   c1.observeEvent({ type: "turn_start" } as AgentSessionEvent, clock);
   c1.observeEvent({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent, clock);
   assert.equal(c1.observer.snapshot(clock).turns, 1);
 
-  // Main records a turn, then reset() clears turns and children while keeping Main hooks active
+  // Main records a turn, then reset() clears turns and children while keeping Main AND retained child hooks active without split-brain
+  const retainedHandlers: Record<string, Array<(ev: any, ctx?: any) => void>> = {};
+  const retainedHandle = collector.forChild({ runId: "r1", memberId: "w-retained", role: "worker", workId: "work-1" });
+  const detachRetained = retainedHandle.attachExtension(makePi(retainedHandlers));
+
   for (const fn of mainHandlers.turn_start ?? []) fn({});
   for (const fn of mainHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
   assert.equal(collector.snapshot(clock).turns, 2);
@@ -1045,7 +1052,33 @@ test("SessionMetricsCollector detaches child extension hooks idempotently, prese
 
   for (const fn of mainHandlers.turn_start ?? []) fn({});
   for (const fn of mainHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
-  assert.equal(collector.snapshot(clock).turns, 1);
+  // Retained child fires next turn after reset() with untracked workId (undefined) -> no ghost zero record, workId cleared, retries tracked without double-counting
+  collector.forChild({ runId: "r1", memberId: "w-retained", role: "worker", workId: undefined });
+  for (const fn of retainedHandlers.turn_start ?? []) fn({});
+  retainedHandle.observeEvent({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 5, errorMessage: "rate limit" } as AgentSessionEvent, clock);
+  retainedHandle.observeEvent({ type: "auto_retry_end", success: true, attempt: 1 } as AgentSessionEvent, clock);
+  for (const fn of retainedHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  retainedHandle.observeEvent({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent, clock);
+
+  const postResetSnap = collector.snapshot(clock);
+  assert.equal(postResetSnap.turns, 2);
+  assert.equal(postResetSnap.children.length, 1);
+  assert.equal(postResetSnap.children[0]!.identity.memberId, "w-retained");
+  assert.equal(postResetSnap.children[0]!.identity.workId, undefined, "explicit undefined workId must clear stale workId");
+  assert.equal(postResetSnap.children[0]!.turns, 1);
+  assert.equal(postResetSnap.children[0]!.retries, 1);
+
+  // Navigating Main session tree to root (getLeafId() === null) clears stale branchId
+  for (const fn of mainHandlers.session_start ?? []) {
+    fn({}, { sessionManager: { getSessionId: () => "s-main", getLeafId: () => "leaf-1", getBranch: () => [] } });
+  }
+  assert.equal(collector.main().snapshot(clock).identity.branchId, "leaf-1");
+  for (const fn of mainHandlers.session_tree ?? []) {
+    fn({}, { sessionManager: { getSessionId: () => "s-main", getLeafId: () => null, getBranch: () => [] } });
+  }
+  assert.equal(collector.main().snapshot(clock).identity.branchId, undefined, "root navigation must clear stale branchId");
+
+  detachRetained();
 });
 
 test("aggregateSessionMetrics floors wallTimeMs at maxWallTimeMs when activeSpans are capped or omitted", () => {

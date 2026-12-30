@@ -115,7 +115,6 @@ async function runOfflineSession(options: {
   readonly extensionFactories: readonly ExtensionFactory[];
   readonly tools?: string[];
   readonly headless?: boolean;
-  readonly emitShutdown?: boolean;
   readonly uiSelect?: () => Promise<string | undefined>;
   readonly uiConfirm?: () => Promise<boolean>;
   readonly onSessionReady?: (session: AgentSession) => void;
@@ -202,9 +201,7 @@ async function runOfflineSession(options: {
     const entries = session.sessionManager.getEntries() as readonly SessionEntryLike[];
     return { session, events, entries };
   } finally {
-    if (options.emitShutdown) {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    }
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     unsubscribe();
     session.dispose();
   }
@@ -689,6 +686,12 @@ test("native Code Mode spill files allow session-owned read (direct and nested),
       } catch (e) {
         out.writeBlocked = String(e).includes("Nested tool calls cannot prompt") || String(e).includes("not permitted");
       }
+      try {
+        await tools.edit({ path: ${JSON.stringify(spilledPath)}, oldText: "SPILL_MARKER_0", newText: "MUTATED" });
+        out.editBlocked = false;
+      } catch (e) {
+        out.editBlocked = String(e).includes("Nested tool calls cannot prompt") || String(e).includes("not permitted");
+      }
       console.log(JSON.stringify(out));
     `;
     (sessionA.agent as any).streamFunction = makeOfflineStreamFn([
@@ -713,6 +716,7 @@ test("native Code Mode spill files allow session-owned read (direct and nested),
     const verifyText = (cmVerifyEnd.result?.content ?? []).map((c) => c.text ?? "").join("\n");
     assert.match(verifyText, /"nestedReadOk":true/, verifyText);
     assert.match(verifyText, /"writeBlocked":true/, verifyText);
+    assert.match(verifyText, /"editBlocked":true/, verifyText);
 
     // Separate Session B (headless): cross-session read of Session A's spill path is denied by #39 policy
     const resB = await runOfflineSession({
@@ -748,12 +752,18 @@ test("native Code Mode spill files allow session-owned read (direct and nested),
     });
     const bDirectEnd = resB.events.find(
       (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "b-direct-read",
-    ) as { isError?: boolean } | undefined;
+    ) as { isError?: boolean; result?: { content?: Array<{ text?: string }> } } | undefined;
     assert.equal(bDirectEnd?.isError, true, "Session B direct read of Session A spill must be blocked");
+    assert.match(
+      (bDirectEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n"),
+      /Outside-workspace access requires interactive UI confirmation|not permitted/i,
+    );
     const bNestedEnd = resB.events.find(
       (ev) => ev.type === "tool_execution_end" && ev.toolCallId === "b-nested-read",
     ) as { result?: { content?: Array<{ text?: string }> } } | undefined;
-    assert.match((bNestedEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n"), /"blocked":true/);
+    const bNestedText = (bNestedEnd?.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+    assert.match(bNestedText, /"blocked":true/, bNestedText);
+    assert.match(bNestedText, /Nested tool calls cannot prompt|not permitted/i, bNestedText);
 
     // Session A shutdown cleans up its owned spill file
     await sessionA.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -835,8 +845,8 @@ test("authorized nested grep filters denied FFF matches identically to direct gr
             workspace: {
               current: () => ({
                 initialize: async () => undefined,
-                files: async () => ["app.ts"],
-                dirtyFiles: async () => ["app.ts"],
+                files: async () => [{ relativePath: "app.ts" }],
+                dirtyFiles: async () => [{ relativePath: "app.ts" }],
                 onChange: () => () => undefined,
               }) as never,
               status: async () => undefined,

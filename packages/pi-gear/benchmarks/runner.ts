@@ -1,17 +1,21 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import {
   createAgentSession,
+  createAgentSessionFromServices,
+  createAgentSessionServices,
   createCodemodeExtension,
   DefaultResourceLoader,
   getAgentDir,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
+  type AgentSession,
   type AgentSessionEvent,
+  type AgentSessionServices,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import type { RetainedMemberSession, TeamRun } from "pi-rostrix";
@@ -31,6 +35,7 @@ import { provisionBenchmarkFixture } from "./fixtures.ts";
 import {
   formatBenchmarkJsonl,
   runBenchmarkTrial,
+  STANDARD_BENCHMARK_TASKS,
   summarizeBenchmarkTrials,
   type BenchmarkCacheCondition,
   type BenchmarkEnvironmentSpec,
@@ -53,30 +58,35 @@ const OFFLINE_MODEL = {
 } as const;
 const OFFLINE_ENV_PROVIDER = "offline";
 
+type ScriptedRequestContext = { systemPrompt?: string; messages: Array<Record<string, unknown>> };
+type ScriptedUsage = { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly cost: number };
+type ScriptedUsageProvider = ScriptedUsage | ((context: ScriptedRequestContext) => ScriptedUsage);
+
 type ScriptedTurn =
   | {
       readonly kind: "toolCalls";
       readonly calls: ReadonlyArray<{ readonly id: string; readonly name: string; readonly arguments: Record<string, unknown> }>;
-      readonly usage: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly cost: number };
+      readonly usage: ScriptedUsageProvider;
     }
   | {
       readonly kind: "text";
       readonly text: string;
-      readonly usage: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number; readonly cost: number };
+      readonly usage: ScriptedUsageProvider;
     };
 
 function makeScriptedStreamFn(
   turns: readonly ScriptedTurn[],
-  onRequest?: (context: { systemPrompt?: string; messages: Array<Record<string, unknown>> }) => void,
+  onRequest?: (context: ScriptedRequestContext) => void,
 ) {
   let index = 0;
-  return (_model: unknown, context: { systemPrompt?: string; messages: Array<Record<string, unknown>> }) => {
+  return (_model: unknown, context: ScriptedRequestContext) => {
     onRequest?.(context);
     const turn = turns[index++] ?? {
       kind: "text" as const,
       text: "done",
       usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0.0002 },
     };
+    const usage = typeof turn.usage === "function" ? turn.usage(context) : turn.usage;
     const content = turn.kind === "toolCalls"
       ? turn.calls.map((c) => ({ type: "toolCall" as const, id: c.id, name: c.name, arguments: c.arguments }))
       : [{ type: "text" as const, text: turn.text }];
@@ -87,12 +97,12 @@ function makeScriptedStreamFn(
       provider: OFFLINE_MODEL.provider,
       model: OFFLINE_MODEL.id,
       usage: {
-        input: turn.usage.input,
-        output: turn.usage.output,
-        cacheRead: turn.usage.cacheRead,
-        cacheWrite: turn.usage.cacheWrite,
-        totalTokens: turn.usage.input + turn.usage.output + turn.usage.cacheRead + turn.usage.cacheWrite,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: turn.usage.cost },
+        input: usage.input,
+        output: usage.output,
+        cacheRead: usage.cacheRead,
+        cacheWrite: usage.cacheWrite,
+        totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: usage.cost },
       },
       stopReason: turn.kind === "toolCalls" ? ("toolUse" as const) : ("stop" as const),
       timestamp: Date.now(),
@@ -109,6 +119,36 @@ function makeScriptedStreamFn(
   };
 }
 
+function serializeSystemPrefix(context: ScriptedRequestContext): string {
+  const systemMessages = context.messages
+    .filter((m) => m.role === "system")
+    .map((m) => ({ content: m.content ?? "", sections: m.sections ?? null }));
+  return JSON.stringify({
+    systemPrompt: context.systemPrompt ?? null,
+    systemMessages,
+  });
+}
+
+type AssistantStopInfo = {
+  readonly stopReason?: string | undefined;
+  readonly errorMessage?: string | undefined;
+};
+
+function assertPromptSucceeded(
+  session: AgentSession,
+  lastAssistantStop: AssistantStopInfo | undefined,
+  phase: "warmup" | "trial",
+): void {
+  if (lastAssistantStop?.stopReason === "error" || lastAssistantStop?.stopReason === "aborted") {
+    const detail = lastAssistantStop.errorMessage?.trim() || session.state.errorMessage?.trim() || lastAssistantStop.stopReason;
+    throw new Error(`${phase} prompt ended with ${lastAssistantStop.stopReason}: ${detail}`);
+  }
+  const stateError = session.state.errorMessage?.trim();
+  if (stateError) {
+    throw new Error(`${phase} prompt error: ${stateError}`);
+  }
+}
+
 function detectRepoRevision(cwd: string): string {
   try {
     return execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd, encoding: "utf8" }).trim() || "unknown";
@@ -121,10 +161,12 @@ async function runOfflinePiSession(options: {
   readonly cwd: string;
   readonly tools: string[];
   readonly extensionFactories: readonly ExtensionFactory[];
+  readonly warmupPrompt?: string | undefined;
+  readonly onWarmupComplete?: (() => void) | undefined;
   readonly prompts: readonly string[];
   readonly turns: readonly ScriptedTurn[];
   readonly codemodeEnabled?: boolean;
-  readonly onRequest?: (context: { systemPrompt?: string; messages: Array<Record<string, unknown>> }) => void;
+  readonly onRequest?: (context: ScriptedRequestContext) => void;
 }): Promise<{
   readonly observer: SessionMetricsObserver;
   readonly finalText: string;
@@ -132,6 +174,7 @@ async function runOfflinePiSession(options: {
   const agentDir = await mkdtemp(join(tmpdir(), "pi-gear-bench-agent-"));
   const observer = new SessionMetricsObserver({ cacheSupported: true });
   let finalText = "";
+  let lastAssistantStop: AssistantStopInfo | undefined;
 
   try {
     await writeFile(join(agentDir, "auth.json"), JSON.stringify({ [OFFLINE_MODEL.provider]: { type: "api_key", key: "offline-key" } }));
@@ -169,6 +212,10 @@ async function runOfflinePiSession(options: {
     const unsub = session.subscribe((ev: AgentSessionEvent) => {
       observeRetryEvent(observer, ev);
       if (ev.type === "message_end" && ev.message.role === "assistant") {
+        lastAssistantStop = {
+          stopReason: ev.message.stopReason,
+          errorMessage: ev.message.errorMessage,
+        };
         const text = Array.isArray(ev.message.content)
           ? ev.message.content
               .filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -182,13 +229,41 @@ async function runOfflinePiSession(options: {
 
     try {
       await session.bindExtensions({});
+      if (options.warmupPrompt) {
+        lastAssistantStop = undefined;
+        await session.prompt(options.warmupPrompt);
+        assertPromptSucceeded(session, lastAssistantStop, "warmup");
+        observer.resetFromEntries([]);
+        finalText = "";
+        lastAssistantStop = undefined;
+        options.onWarmupComplete?.();
+      }
       for (const prompt of options.prompts) {
+        lastAssistantStop = undefined;
         await session.prompt(prompt);
+        assertPromptSucceeded(session, lastAssistantStop, "trial");
       }
     } finally {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      unsub();
-      session.dispose();
+      try {
+        await session.abort();
+      } catch {
+        // Best-effort abort before shutdown.
+      }
+      try {
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } catch {
+        // Best-effort shutdown.
+      }
+      try {
+        unsub();
+      } catch {
+        // Best-effort unsubscribe.
+      }
+      try {
+        session.dispose();
+      } catch {
+        // Best-effort dispose.
+      }
     }
 
     return { observer, finalText };
@@ -248,13 +323,47 @@ export async function runOfflineBenchmarkSuite(options: {
             cacheCondition,
           };
           const record = await runBenchmarkTrial(provisioned.fixture, trialIndex, env, async () => {
-            const observedHeads = new Set<string>();
+            const observedPrefixes = new Set<string>();
             let sawGearSection = false;
             let turnStamp = 0;
-            const warmHit = variant === "prompt-sections" && cacheCondition === "warm";
+            let lastSystemPrefix: string | undefined;
+            const usageFor = (
+              prefixTokens: number,
+              deltaInput: number,
+              output: number,
+              context: ScriptedRequestContext,
+            ): ScriptedUsage => {
+              const prefix = serializeSystemPrefix(context);
+              const cacheHit = lastSystemPrefix !== undefined && prefix === lastSystemPrefix;
+              lastSystemPrefix = prefix;
+              const input = cacheHit ? deltaInput : prefixTokens + deltaInput;
+              const cacheRead = cacheHit ? prefixTokens : 0;
+              const cacheWrite = cacheHit ? 0 : prefixTokens;
+              const cost = Number(
+                (
+                  (input * OFFLINE_MODEL.cost.input
+                    + output * OFFLINE_MODEL.cost.output
+                    + cacheRead * OFFLINE_MODEL.cost.cacheRead
+                    + cacheWrite * OFFLINE_MODEL.cost.cacheWrite)
+                  / 1_000_000
+                ).toFixed(6),
+              );
+              return { input, output, cacheRead, cacheWrite, cost };
+            };
+
+            const warmupTurns: ScriptedTurn[] = cacheCondition === "warm"
+              ? [{ kind: "text", text: "ready", usage: (ctx) => usageFor(1000, 100, 10, ctx) }]
+              : [];
+
             const { observer } = await runOfflinePiSession({
               cwd: provisioned.cwd,
               tools: ["read", "edit", "write", "task_state"],
+              warmupPrompt: cacheCondition === "warm"
+                ? "Acknowledge workspace readiness briefly without modifying files."
+                : undefined,
+              onWarmupComplete: () => {
+                observedPrefixes.clear();
+              },
               prompts: ["step 1: update config.ts", "step 2: write report.json"],
               extensionFactories: [
                 (pi) => {
@@ -270,16 +379,17 @@ export async function runOfflineBenchmarkSuite(options: {
                 },
               ],
               onRequest: (context) => {
-                const head = context.messages.find((m) => m.role === "system");
-                if (head) {
-                  observedHeads.add(JSON.stringify({ content: head.content ?? "", sections: head.sections ?? null }));
-                  const sections = head.sections as Record<string, unknown> | undefined;
+                observedPrefixes.add(serializeSystemPrefix(context));
+                for (const message of context.messages) {
+                  if (message.role !== "system") continue;
+                  const sections = message.sections as Record<string, unknown> | undefined;
                   if (typeof sections?.[GEAR_PROMPT_SECTION] === "string" && sections[GEAR_PROMPT_SECTION].includes("Plan:")) {
                     sawGearSection = true;
                   }
                 }
               },
               turns: [
+                ...warmupTurns,
                 {
                   kind: "toolCalls",
                   calls: [{
@@ -291,12 +401,12 @@ export async function runOfflineBenchmarkSuite(options: {
                       newText: 'export const SETTINGS = { mode: "native", maxItems: 25 };',
                     },
                   }],
-                  usage: { input: warmHit ? 200 : 1200, output: 40, cacheRead: warmHit ? 1000 : 0, cacheWrite: warmHit ? 0 : 1200, cost: warmHit ? 0.001 : 0.006 },
+                  usage: (ctx) => usageFor(1000, 200, 40, ctx),
                 },
                 {
                   kind: "text",
                   text: "config updated",
-                  usage: { input: warmHit ? 150 : 1250, output: 20, cacheRead: warmHit ? 1100 : 0, cacheWrite: 0, cost: warmHit ? 0.0008 : 0.004 },
+                  usage: (ctx) => usageFor(1100, 150, 20, ctx),
                 },
                 {
                   kind: "toolCalls",
@@ -305,19 +415,19 @@ export async function runOfflineBenchmarkSuite(options: {
                     name: "write",
                     arguments: { path: "report.json", content: '{"status":"ok","steps":2}\n' },
                   }],
-                  usage: { input: warmHit ? 180 : 1300, output: 30, cacheRead: warmHit ? 1120 : 0, cacheWrite: 0, cost: warmHit ? 0.0009 : 0.0045 },
+                  usage: (ctx) => usageFor(1120, 180, 30, ctx),
                 },
                 {
                   kind: "text",
                   text: "report written",
-                  usage: { input: warmHit ? 120 : 1350, output: 15, cacheRead: warmHit ? 1230 : 0, cacheWrite: 0, cost: warmHit ? 0.0007 : 0.0048 },
+                  usage: (ctx) => usageFor(1230, 120, 15, ctx),
                 },
               ],
             });
             if (trialIndex === 0 && cacheCondition === "warm") {
-              if (variant === "prompt-forced") forcedHeadVariants = observedHeads.size;
+              if (variant === "prompt-forced") forcedHeadVariants = observedPrefixes.size;
               else {
-                sectionsHeadVariants = observedHeads.size;
+                sectionsHeadVariants = observedPrefixes.size;
                 promptSectionsEmitted = sawGearSection;
               }
             }
@@ -592,43 +702,57 @@ export async function runOfflineBenchmarkSuite(options: {
         collector.main().onUsage({ input: 400, output: 40, cacheRead: 0, cacheWrite: 400, cost: { total: 0.003 } }, "assistant");
 
         const collectedMarkers: string[] = [];
+        const pendingWorkers = new Set(["worker-alpha", "worker-beta"]);
+        let markWorkersSettled!: () => void;
+        const workersSettled = new Promise<void>((resolveBarrier) => {
+          markWorkersSettled = resolveBarrier;
+        });
+
         const swarm = new SessionSwarm({
           metrics: collector,
           cwd: () => parallelTask.cwd,
           async openMember(member, _role, run: TeamRun, _signal, onEvent): Promise<RetainedMemberSession> {
             return {
               async prompt() {
-                clock = Math.max(clock, member === "worker-alpha" ? 20 : 40);
-                onEvent?.({ type: "agent_start" } as AgentSessionEvent);
-                onEvent?.({ type: "turn_start" } as AgentSessionEvent);
-                clock += 10;
-                onEvent?.({
-                  type: "tool_execution_start",
-                  toolCallId: `${member}-r1`,
-                  toolName: "read",
-                  args: { path: member === "worker-alpha" ? "alpha.md" : "beta.md" },
-                } as AgentSessionEvent);
-                clock += 20;
-                const marker = member === "worker-alpha" ? "ALPHA_TOKEN_42" : "BETA_TOKEN_99";
-                collectedMarkers.push(marker);
-                onEvent?.({
-                  type: "tool_execution_end",
-                  toolCallId: `${member}-r1`,
-                  toolName: "read",
-                  isError: false,
-                  durationMs: 20,
-                  result: { content: [{ type: "text", text: marker }] },
-                } as AgentSessionEvent);
-                onEvent?.({
-                  type: "message_end",
-                  message: {
-                    role: "assistant",
-                    usage: { input: 200, output: 30, cacheRead: 200, cacheWrite: 0, totalTokens: 430, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 } },
-                  },
-                } as unknown as AgentSessionEvent);
-                onEvent?.({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent);
-                onEvent?.({ type: "agent_end", messages: [], willRetry: false } as AgentSessionEvent);
-                run.post(member, { summary: `${member} inspected`, detail: marker, assign: ["coordinator"] });
+                try {
+                  const fileName = member === "worker-alpha" ? "alpha.md" : "beta.md";
+                  const fileContent = (await readFile(join(parallelTask.cwd, fileName), "utf8")).trim();
+                  clock = Math.max(clock, member === "worker-alpha" ? 20 : 40);
+                  onEvent?.({ type: "agent_start" } as AgentSessionEvent);
+                  onEvent?.({ type: "turn_start" } as AgentSessionEvent);
+                  clock += 10;
+                  onEvent?.({
+                    type: "tool_execution_start",
+                    toolCallId: `${member}-r1`,
+                    toolName: "read",
+                    args: { path: fileName },
+                  } as AgentSessionEvent);
+                  clock += 20;
+                  collectedMarkers.push(fileContent);
+                  onEvent?.({
+                    type: "tool_execution_end",
+                    toolCallId: `${member}-r1`,
+                    toolName: "read",
+                    isError: false,
+                    durationMs: 20,
+                    result: { content: [{ type: "text", text: fileContent }] },
+                  } as AgentSessionEvent);
+                  onEvent?.({
+                    type: "message_end",
+                    message: {
+                      role: "assistant",
+                      usage: { input: 200, output: 30, cacheRead: 200, cacheWrite: 0, totalTokens: 430, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 } },
+                    },
+                  } as unknown as AgentSessionEvent);
+                  onEvent?.({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent);
+                  onEvent?.({ type: "agent_end", messages: [], willRetry: false } as AgentSessionEvent);
+                  run.post(member, { summary: `${member} inspected`, detail: fileContent, assign: ["coordinator"] });
+                } finally {
+                  pendingWorkers.delete(member);
+                  if (pendingWorkers.size === 0) {
+                    markWorkersSettled();
+                  }
+                }
               },
               async abort() {},
               async close() {},
@@ -636,16 +760,23 @@ export async function runOfflineBenchmarkSuite(options: {
           },
         });
 
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
         try {
           swarm.currentRun().post("coordinator", { summary: "Inspect alpha", detail: "Read alpha.md", assign: ["worker-alpha"], track: true });
           swarm.currentRun().post("coordinator", { summary: "Inspect beta", detail: "Read beta.md", assign: ["worker-beta"], track: true });
-          for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+          await Promise.race([
+            workersSettled,
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => reject(new Error("parallel-team-work workers timed out")), 5_000);
+            }),
+          ]);
           clock = Math.max(clock, 120);
           collector.main().onTurnEnd(false, clock);
           collector.main().onAgentEnd(clock);
           parallelTask.setFinalAnswer(collectedMarkers.join(" "));
           return collector.snapshot(clock);
         } finally {
+          if (timeoutId !== undefined) clearTimeout(timeoutId);
           await swarm.dispose();
         }
       });
@@ -682,31 +813,51 @@ export interface LiveBenchmarkOptions {
   readonly providerExtensions?: readonly string[] | undefined;
 }
 
-function applyPendingExtensionProviders(
-  extRuntime: ReturnType<DefaultResourceLoader["getExtensions"]>["runtime"],
-  modelRuntime: ModelRuntime,
-): boolean {
-  const hasPending =
-    extRuntime.pendingProviderRegistrations.length > 0
-    || extRuntime.pendingNativeProviderRegistrations.length > 0
-    || extRuntime.pendingVirtualModelRegistrations.length > 0;
+const NON_LOCAL_EXTENSION_PREFIXES = [
+  "npm:",
+  "git:",
+  "github:",
+  "http:",
+  "https:",
+  "ssh:",
+  "builtin:",
+  "file:",
+] as const;
 
-  for (const { name, config } of extRuntime.pendingProviderRegistrations) {
-    modelRuntime.registerProvider(name, config);
+const LIVE_UNSUPPORTED_BENCHMARK_CATEGORIES = new Set<BenchmarkTaskCategory>([
+  "parallel-team-work",
+]);
+
+function resolveProviderExtensionSpec(spec: string, baseDir: string): string {
+  const trimmed = spec.trim();
+  if (
+    trimmed === "~"
+    || trimmed.startsWith("~/")
+    || trimmed.startsWith("~\\")
+    || NON_LOCAL_EXTENSION_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+  ) {
+    return trimmed;
   }
-  extRuntime.pendingProviderRegistrations = [];
+  return resolve(baseDir, trimmed);
+}
 
-  for (const { provider } of extRuntime.pendingNativeProviderRegistrations) {
-    modelRuntime.registerNativeProvider(provider);
+async function shutdownLoadedExtensions(
+  resourceLoader: AgentSessionServices["resourceLoader"],
+  cwd: string,
+): Promise<void> {
+  const { extensions } = resourceLoader.getExtensions();
+  const event = { type: "session_shutdown", reason: "quit" } as const;
+  const ctx = { cwd, hasUI: false };
+  for (const ext of extensions) {
+    const handlers = ext.handlers.get("session_shutdown") ?? [];
+    for (const handler of handlers) {
+      try {
+        await (handler as (ev: unknown, context: unknown) => unknown)(event, ctx);
+      } catch {
+        // Best-effort cleanup of loaded extensions when session creation did not complete.
+      }
+    }
   }
-  extRuntime.pendingNativeProviderRegistrations = [];
-
-  for (const { definition } of extRuntime.pendingVirtualModelRegistrations) {
-    modelRuntime.registerVirtualModel(definition);
-  }
-  extRuntime.pendingVirtualModelRegistrations = [];
-
-  return hasPending;
 }
 
 /**
@@ -717,17 +868,31 @@ function applyPendingExtensionProviders(
 export async function runLiveBenchmarkSuite(
   options: LiveBenchmarkOptions,
 ): Promise<{ readonly trials: readonly BenchmarkTrialRecord[]; readonly summaries: readonly BenchmarkSummary[]; readonly markdown: string }> {
+  const callerCwd = process.cwd();
   const agentDir = options.agentDir ?? getAgentDir();
-  const repoRevision = options.repoRevision ?? detectRepoRevision(process.cwd());
+  const repoRevision = options.repoRevision ?? detectRepoRevision(callerCwd);
   const tasks: readonly BenchmarkTaskCategory[] = options.tasks ?? [
     "locate-unfamiliar-code",
     "edit-multiple-files",
     "fix-failing-test",
     "review-repository",
   ];
+  if (tasks.length === 0) {
+    throw new Error("runLiveBenchmarkSuite requires at least one benchmark task category");
+  }
+  for (const category of tasks) {
+    if (LIVE_UNSUPPORTED_BENCHMARK_CATEGORIES.has(category)) {
+      throw new Error(
+        `Task category "${category}" is not yet supported in --live mode (live multi-agent swarm settlement is tracked in #42)`,
+      );
+    }
+  }
+
   const trialsPerTask = Math.max(1, options.trialsPerTask ?? 1);
   const thinkingLevel = options.thinkingLevel ?? "medium";
-  const hasProviderExtensions = Boolean(options.providerExtensions && options.providerExtensions.length > 0);
+  const resolvedProviderExtensions = (options.providerExtensions ?? [])
+    .map((spec) => resolveProviderExtensionSpec(spec, callerCwd));
+  const hasProviderExtensions = resolvedProviderExtensions.length > 0;
 
   const trials: BenchmarkTrialRecord[] = [];
   for (const category of tasks) {
@@ -735,51 +900,48 @@ export async function runLiveBenchmarkSuite(
       const provisioned = await provisionBenchmarkFixture(category);
       const collector = new SessionMetricsCollector();
       const useCodemode = options.variant === "codemode";
-      let modelRuntime: ModelRuntime | undefined;
-      let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+      let services: AgentSessionServices | undefined;
+      let session: AgentSession | undefined;
       let unsub: (() => void) | undefined;
 
       try {
-        modelRuntime = await ModelRuntime.create({
-          authPath: join(agentDir, "auth.json"),
-          modelsPath: join(agentDir, "models.json"),
-        });
-        const resolveConfiguredModel = () =>
-          modelRuntime!.getModel(options.provider, options.model)
-          ?? modelRuntime!.getPhysicalModel(options.provider, options.model);
-
         const settingsManager = SettingsManager.inMemory(
           useCodemode ? { codemode: { mode: "on", inlineBudget: 0 } } : {},
         );
-        const resourceLoader = new DefaultResourceLoader({
+        services = await createAgentSessionServices({
           cwd: provisioned.cwd,
           agentDir,
-          noExtensions: true,
-          noSkills: true,
-          noPromptTemplates: true,
-          noThemes: true,
-          noContextFiles: true,
-          ...(hasProviderExtensions
-            ? { additionalExtensionPaths: [...options.providerExtensions!] }
-            : {}),
-          extensionFactories: [
-            ...(useCodemode ? [createCodemodeExtension({ mode: "on", inlineBudget: 0 })] : []),
-            (pi) => setupExtension(pi, { child: false, metrics: collector }),
-          ],
           settingsManager,
+          resourceLoaderOptions: {
+            noExtensions: true,
+            noSkills: true,
+            noPromptTemplates: true,
+            noThemes: true,
+            noContextFiles: true,
+            ...(hasProviderExtensions
+              ? { additionalExtensionPaths: resolvedProviderExtensions }
+              : {}),
+            extensionFactories: [
+              ...(useCodemode ? [createCodemodeExtension({ mode: "on", inlineBudget: 0 })] : []),
+              (pi) => setupExtension(pi, { child: false, metrics: collector }),
+            ],
+          },
         });
-        await resourceLoader.reload();
 
-        const extRuntime = resourceLoader.getExtensions().runtime;
-        const flushedProviders = applyPendingExtensionProviders(extRuntime, modelRuntime);
-        if (flushedProviders) {
-          await modelRuntime.refresh({ allowNetwork: false });
+        const loadErrors = services.resourceLoader.getExtensions().errors;
+        const errorDiagnostics = services.diagnostics.filter((d) => d.type === "error");
+        if (loadErrors.length > 0 || errorDiagnostics.length > 0) {
+          const details = [
+            ...loadErrors.map((e) => `${e.path}: ${e.error}`),
+            ...errorDiagnostics.map((d) => d.message),
+          ];
+          throw new Error(`Failed to load benchmark extensions: ${details.join("; ")}`);
         }
 
-        let resolvedModel = resolveConfiguredModel();
-        if (!resolvedModel && flushedProviders) {
-          await modelRuntime.refresh({ providers: [options.provider], allowNetwork: true });
-          resolvedModel = resolveConfiguredModel();
+        let resolvedModel = services.modelRuntime.getModel(options.provider, options.model);
+        if (!resolvedModel && hasProviderExtensions) {
+          await services.modelRuntime.refresh({ providers: [options.provider], allowNetwork: true });
+          resolvedModel = services.modelRuntime.getModel(options.provider, options.model);
         }
         if (!resolvedModel) {
           throw new Error(
@@ -789,23 +951,24 @@ export async function runLiveBenchmarkSuite(
           );
         }
 
-        const created = await createAgentSession({
-          cwd: provisioned.cwd,
-          agentDir,
-          modelRuntime,
+        const created = await createAgentSessionFromServices({
+          services,
           model: resolvedModel,
           thinkingLevel,
           sessionManager: SessionManager.inMemory(),
-          settingsManager,
-          resourceLoader,
           ...(useCodemode ? { tools: ["+codemode"] } : {}),
         });
         session = created.session;
 
         let finalText = "";
+        let lastAssistantStop: AssistantStopInfo | undefined;
         unsub = session.subscribe((ev) => {
           observeRetryEvent(collector.main(), ev);
           if (ev.type === "message_end" && ev.message.role === "assistant") {
+            lastAssistantStop = {
+              stopReason: ev.message.stopReason,
+              errorMessage: ev.message.errorMessage,
+            };
             const text = Array.isArray(ev.message.content)
               ? ev.message.content
                   .filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -817,45 +980,83 @@ export async function runLiveBenchmarkSuite(
         });
 
         await session.bindExtensions({});
-        if (options.cacheCondition === "warm") {
-          await session.prompt("Acknowledge workspace readiness briefly without modifying files.");
-          // Reset metrics and answer after warmup so cold warmup cost/turns do not pollute warm trial metrics.
-          collector.reset();
-          finalText = "";
-        }
 
         const env: BenchmarkEnvironmentSpec = {
           repoRevision,
           variant: options.variant,
           model: resolvedModel.id,
           provider: resolvedModel.provider,
-          thinkingLevel,
+          thinkingLevel: session.thinkingLevel,
           activeTools: session.getActiveToolNames(),
           sandboxPolicy: "gear-config",
           cacheCondition: options.cacheCondition,
         };
 
         const activeSession = session;
+        let warmupComplete = options.cacheCondition !== "warm";
         const record = await runBenchmarkTrial(
           provisioned.fixture,
           trialIndex,
           env,
           async (fixture) => {
+            if (options.cacheCondition === "warm") {
+              lastAssistantStop = undefined;
+              await activeSession.prompt("Acknowledge workspace readiness briefly without modifying files.");
+              assertPromptSucceeded(activeSession, lastAssistantStop, "warmup");
+              // Reset metrics and answer after warmup so cold warmup cost/turns do not pollute warm trial metrics.
+              collector.reset();
+              finalText = "";
+              lastAssistantStop = undefined;
+              warmupComplete = true;
+            }
+            lastAssistantStop = undefined;
             await activeSession.prompt(fixture.prompt);
+            assertPromptSucceeded(activeSession, lastAssistantStop, "trial");
             provisioned.setFinalAnswer(finalText);
             return collector.snapshot();
           },
-          () => collector.snapshot(),
+          () => (warmupComplete ? collector.snapshot() : undefined),
         );
         trials.push(record);
       } finally {
         if (session) {
-          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          try {
+            await session.abort();
+          } catch {
+            // Best-effort abort before shutdown.
+          }
+          try {
+            await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          } catch {
+            // Best-effort shutdown.
+          }
+          try {
+            unsub?.();
+          } catch {
+            // Best-effort unsubscribe.
+          }
+          try {
+            session.dispose();
+          } catch {
+            // Best-effort dispose.
+          }
+        } else if (services) {
+          try {
+            await shutdownLoadedExtensions(services.resourceLoader, provisioned.cwd);
+          } catch {
+            // Best-effort extension shutdown when setup failed before session creation.
+          }
         }
-        unsub?.();
-        session?.dispose();
-        await modelRuntime?.dispose();
-        await provisioned.cleanup();
+        try {
+          await services?.modelRuntime.dispose();
+        } catch {
+          // Best-effort runtime disposal.
+        }
+        try {
+          await provisioned.cleanup();
+        } catch {
+          // Best-effort fixture cleanup.
+        }
       }
     }
   }
@@ -880,31 +1081,9 @@ export function formatBenchmarkMarkdown(summaries: readonly BenchmarkSummary[]):
   return [...header, ...rows].join("\n");
 }
 
-function parseCliArgs(argv: readonly string[]): Record<string, string | boolean> {
-  const out: Record<string, string | boolean> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (!arg.startsWith("--")) continue;
-    const key = arg.slice(2);
-    const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith("--")) {
-      out[key] = next;
-      i += 1;
-    } else {
-      out[key] = true;
-    }
-  }
-  return out;
-}
-
-const VALID_BENCHMARK_CATEGORIES = new Set<BenchmarkTaskCategory>([
-  "locate-unfamiliar-code",
-  "edit-multiple-files",
-  "fix-failing-test",
-  "review-repository",
-  "parallel-team-work",
-  "long-session",
-]);
+const VALID_BENCHMARK_CATEGORIES = new Set<BenchmarkTaskCategory>(
+  STANDARD_BENCHMARK_TASKS.map((task) => task.category),
+);
 
 export type RunnerCliOptions =
   | {
@@ -925,71 +1104,94 @@ export type RunnerCliOptions =
     };
 
 export function parseRunnerCliOptions(argv: readonly string[]): RunnerCliOptions {
-  const args = parseCliArgs(argv);
+  const { values } = parseArgs({
+    args: [...argv],
+    strict: true,
+    allowPositionals: false,
+    options: {
+      live: { type: "boolean" },
+      trials: { type: "string" },
+      out: { type: "string" },
+      provider: { type: "string" },
+      model: { type: "string" },
+      variant: { type: "string" },
+      cache: { type: "string" },
+      tasks: { type: "string" },
+      extension: { type: "string", multiple: true },
+    },
+  });
 
   let trialsPerTask = 1;
-  if (args.trials !== undefined) {
-    if (typeof args.trials !== "string" || !/^\d+$/.test(args.trials.trim())) {
+  if (values.trials !== undefined) {
+    if (!/^\d+$/.test(values.trials.trim())) {
       throw new Error("--trials must be a positive integer");
     }
-    trialsPerTask = Number(args.trials.trim());
+    trialsPerTask = Number(values.trials.trim());
     if (!Number.isInteger(trialsPerTask) || trialsPerTask < 1) {
       throw new Error("--trials must be a positive integer");
     }
   }
 
   let outPath: string | undefined;
-  if (args.out !== undefined) {
-    if (typeof args.out !== "string" || args.out.trim().length === 0) {
+  if (values.out !== undefined) {
+    if (values.out.trim().length === 0) {
       throw new Error("--out requires a non-empty file path");
     }
-    outPath = args.out;
+    outPath = values.out;
   }
 
-  if (args.live !== true) {
+  if (values.live !== true) {
+    const liveOnlyFlags = (["provider", "model", "variant", "cache", "tasks", "extension"] as const)
+      .filter((flag) => values[flag] !== undefined);
+    if (liveOnlyFlags.length > 0) {
+      throw new Error(`${liveOnlyFlags.map((flag) => `--${flag}`).join(", ")} can only be used with --live`);
+    }
     return { live: false, trialsPerTask, outPath };
   }
 
-  const provider = typeof args.provider === "string" ? args.provider.trim() : "";
-  const model = typeof args.model === "string" ? args.model.trim() : "";
+  const provider = values.provider?.trim() ?? "";
+  const model = values.model?.trim() ?? "";
   if (!provider || !model) {
     throw new Error("--live requires --provider <provider> and --model <model>");
   }
 
-  const rawVariant = args.variant === undefined ? "direct" : String(args.variant);
+  const rawVariant = values.variant ?? "direct";
   if (rawVariant !== "direct" && rawVariant !== "codemode") {
     throw new Error(`--variant must be "direct" or "codemode", got "${rawVariant}"`);
   }
 
-  const rawCache = args.cache === undefined ? "cold" : String(args.cache);
+  const rawCache = values.cache ?? "cold";
   if (rawCache !== "cold" && rawCache !== "warm") {
     throw new Error(`--cache must be "cold" or "warm", got "${rawCache}"`);
   }
 
   let providerExtensions: readonly string[] | undefined;
-  if (args.extension !== undefined) {
-    if (typeof args.extension !== "string") {
-      throw new Error("--extension requires a non-empty extension path");
-    }
-    const parsedExtensions = args.extension.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parsedExtensions.length === 0) {
-      throw new Error("--extension requires a non-empty extension path");
+  if (values.extension !== undefined) {
+    const parsedExtensions: string[] = [];
+    for (const entry of values.extension) {
+      const parts = entry.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 0) {
+        throw new Error("--extension requires a non-empty extension path");
+      }
+      parsedExtensions.push(...parts);
     }
     providerExtensions = parsedExtensions;
   }
 
   let tasks: readonly BenchmarkTaskCategory[] | undefined;
-  if (args.tasks !== undefined) {
-    if (typeof args.tasks !== "string") {
-      throw new Error("--tasks requires at least one benchmark task category");
-    }
-    const parsedTasks = args.tasks.split(",").map((s) => s.trim()).filter(Boolean);
+  if (values.tasks !== undefined) {
+    const parsedTasks = values.tasks.split(",").map((s) => s.trim()).filter(Boolean);
     if (parsedTasks.length === 0) {
       throw new Error("--tasks requires at least one benchmark task category");
     }
     tasks = parsedTasks.map((item) => {
       if (!VALID_BENCHMARK_CATEGORIES.has(item as BenchmarkTaskCategory)) {
         throw new Error(`Unknown benchmark task category: ${item}`);
+      }
+      if (LIVE_UNSUPPORTED_BENCHMARK_CATEGORIES.has(item as BenchmarkTaskCategory)) {
+        throw new Error(
+          `Task category "${item}" is not yet supported in --live mode (live multi-agent swarm settlement is tracked in #42)`,
+        );
       }
       return item as BenchmarkTaskCategory;
     });

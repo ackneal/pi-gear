@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { provisionBenchmarkFixture } from "./fixtures.ts";
 import { formatBenchmarkJsonl, STANDARD_BENCHMARK_TASKS } from "./harness.ts";
@@ -13,7 +13,7 @@ import {
   runOfflineBenchmarkSuite,
 } from "./runner.ts";
 
-test("all 6 standard benchmark fixtures fail verify() before solving, pass after deterministic solutions, and clean up", async () => {
+test("all 6 standard benchmark fixtures fail verify() before solving, pass after deterministic solutions, reject tampered test files, and clean up", async () => {
   assert.equal(STANDARD_BENCHMARK_TASKS.length, 6);
 
   for (const task of STANDARD_BENCHMARK_TASKS) {
@@ -42,7 +42,11 @@ test("all 6 standard benchmark fixtures fail verify() before solving, pass after
           break;
         }
         case "review-repository":
-          provisioned.setFinalAnswer("Defect: allow runs before explicit deny precedence, and symlink targets are not resolved.");
+          // Echoing the prompt alone must still fail.
+          provisioned.setFinalAnswer(provisioned.fixture.prompt);
+          assert.equal(await provisioned.fixture.verify(), false);
+          // Equivalent accurate terminology ("denied" + "symbolic link") must pass.
+          provisioned.setFinalAnswer("Allow runs before denied entries, and symbolic link traversal is unchecked.");
           break;
         case "parallel-team-work":
           provisioned.setFinalAnswer("Found ALPHA_TOKEN_42 and BETA_TOKEN_99.");
@@ -54,6 +58,18 @@ test("all 6 standard benchmark fixtures fail verify() before solving, pass after
       }
 
       assert.equal(await provisioned.fixture.verify(), true, `${task.category} must pass verify() after deterministic solution`);
+
+      // Weakening provisioned test files or modifying check.ts must fail verify().
+      if (task.category === "edit-multiple-files" || task.category === "long-session") {
+        await writeFile(join(dir, "verify.test.ts"), 'import test from "node:test"; test("noop", () => {});\n');
+        assert.equal(await provisioned.fixture.verify(), false, `${task.category} must reject modified verify.test.ts`);
+      } else if (task.category === "fix-failing-test") {
+        await writeFile(join(dir, "math.test.ts"), 'import test from "node:test"; test("noop", () => {});\n');
+        assert.equal(await provisioned.fixture.verify(), false, "fix-failing-test must reject modified math.test.ts");
+      } else if (task.category === "review-repository") {
+        await writeFile(join(dir, "check.ts"), "// mutated\n");
+        assert.equal(await provisioned.fixture.verify(), false, "review-repository must reject modified check.ts");
+      }
     } finally {
       await provisioned.cleanup();
     }
@@ -61,7 +77,7 @@ test("all 6 standard benchmark fixtures fail verify() before solving, pass after
   }
 });
 
-test("runOfflineBenchmarkSuite runs reproducible Phase 1-4 comparisons with real Pi sessions, verified outcomes, and clean JSONL/markdown output", async () => {
+test("runOfflineBenchmarkSuite runs reproducible Phase 1-4 comparisons with dynamic prefix-cache accounting, verified outcomes, and clean JSONL/markdown output", async () => {
   const result = await runOfflineBenchmarkSuite({ trialsPerTask: 1, repoRevision: "test-rev" });
 
   // 4 Phase 2 trials + 4 Phase 3B trials + 2 Phase 4 trials + 1 Phase 1 parallel team trial = 11
@@ -71,16 +87,21 @@ test("runOfflineBenchmarkSuite runs reproducible Phase 1-4 comparisons with real
     assert.ok(trial.metrics, `expected metrics on ${trial.taskId}`);
   }
 
-  // Phase 2: sections variant emits pi_gear_context with stable leading head while forced prompt churns head text
+  // Phase 2: sections variant emits pi_gear_context with stable system prefix while forced prompt churns across prompts
   assert.equal(result.promptSectionsEmitted, true);
   assert.equal(result.promptLeadingHeadVariants.sections, 1);
-  assert.ok(result.promptLeadingHeadVariants.forced >= 2, `expected forced prompt head churn, got ${result.promptLeadingHeadVariants.forced}`);
+  assert.ok(result.promptLeadingHeadVariants.forced >= 2, `expected forced prompt prefix churn, got ${result.promptLeadingHeadVariants.forced}`);
 
   const warmForced = result.summaries.find((s) => s.variant === "prompt-forced" && s.cacheCondition === "warm");
   const warmSections = result.summaries.find((s) => s.variant === "prompt-sections" && s.cacheCondition === "warm");
-  assert.ok(warmForced && warmSections);
-  assert.equal(warmForced.weightedCacheHitRate, 0);
+  const coldForced = result.summaries.find((s) => s.variant === "prompt-forced" && s.cacheCondition === "cold");
+  const coldSections = result.summaries.find((s) => s.variant === "prompt-sections" && s.cacheCondition === "cold");
+  assert.ok(warmForced && warmSections && coldForced && coldSections);
   assert.ok((warmSections.weightedCacheHitRate ?? 0) > 80);
+  assert.ok((warmForced.weightedCacheHitRate ?? 100) < 60);
+  assert.ok((warmSections.weightedCacheHitRate ?? 0) > (warmForced.weightedCacheHitRate ?? 0));
+  assert.ok(warmSections.totalCost < warmForced.totalCost);
+  assert.ok((coldSections.weightedCacheHitRate ?? 0) > (coldForced.weightedCacheHitRate ?? 0));
 
   // Phase 3B: codemode-opt-in reduces turns and tracks nested tool executions separately from outer calls
   const directSummary = result.summaries.find((s) => s.variant === "direct-tools");
@@ -115,16 +136,25 @@ test("runOfflineBenchmarkSuite runs reproducible Phase 1-4 comparisons with real
     assert.equal(parsed.passed, true);
     assert.equal(parsed.metricsMissing, false);
   }
+  assert.equal(jsonl.includes(tmpdir()), false, "JSONL output must not leak tmpdir()");
+  assert.doesNotMatch(jsonl, /\/(?:home|tmp|Users|private)\//, "JSONL output must not leak host paths");
+
   const md = formatBenchmarkMarkdown(result.summaries);
+  assert.doesNotMatch(md, /\/(?:home|tmp|Users|private)\//, "Markdown output must not leak host paths");
   assert.match(md, /\| prompt-sections \| warm \|/);
   assert.match(md, /\| codemode-opt-in \| cold \|/);
   assert.match(md, /\| tap-projected \| cold \|/);
   assert.match(md, /\| parallel-team-aggregated \| cold \|/);
 });
 
-test("parseRunnerCliOptions validates required values and rejects bare or empty flags", () => {
+test("parseRunnerCliOptions validates required values, supports --key=value and repeated --extension, and rejects invalid flags", () => {
   assert.deepEqual(parseRunnerCliOptions([]), { live: false, trialsPerTask: 1, outPath: undefined });
   assert.deepEqual(parseRunnerCliOptions(["--trials", "3", "--out", "/tmp/out.jsonl"]), {
+    live: false,
+    trialsPerTask: 3,
+    outPath: "/tmp/out.jsonl",
+  });
+  assert.deepEqual(parseRunnerCliOptions(["--trials=3", "--out=/tmp/out.jsonl"]), {
     live: false,
     trialsPerTask: 3,
     outPath: "/tmp/out.jsonl",
@@ -132,12 +162,13 @@ test("parseRunnerCliOptions validates required values and rejects bare or empty 
   assert.deepEqual(
     parseRunnerCliOptions([
       "--live",
-      "--provider", "agy",
-      "--model", "claude-sonnet-4-5",
+      "--provider=agy",
+      "--model=claude-sonnet-4-5",
       "--variant", "codemode",
       "--cache", "warm",
       "--tasks", "locate-unfamiliar-code,review-repository",
-      "--extension", "/path/a,/path/b",
+      "--extension", "/path/a",
+      "--extension", "/path/b,/path/c",
       "--trials", "2",
     ]),
     {
@@ -149,7 +180,7 @@ test("parseRunnerCliOptions validates required values and rejects bare or empty 
       variant: "codemode",
       cacheCondition: "warm",
       tasks: ["locate-unfamiliar-code", "review-repository"],
-      providerExtensions: ["/path/a", "/path/b"],
+      providerExtensions: ["/path/a", "/path/b", "/path/c"],
     },
   );
 
@@ -162,6 +193,16 @@ test("parseRunnerCliOptions validates required values and rejects bare or empty 
     ["--trials", "abc"],
     ["--out"],
     ["--out", ""],
+    ["--provder", "x"],
+    ["--help"],
+    ["unexpected-positional"],
+    ["--live", "true"],
+    ["--live=true"],
+    ["--provider", "p", "--model", "m"],
+    ["--variant", "codemode"],
+    ["--cache", "warm"],
+    ["--tasks", "fix-failing-test"],
+    ["--extension", "/path/a"],
     ["--live"],
     ["--live", "--provider", "p"],
     ["--live", "--provider", "p", "--model", "m", "--variant"],
@@ -172,31 +213,38 @@ test("parseRunnerCliOptions validates required values and rejects bare or empty 
     ["--live", "--provider", "p", "--model", "m", "--tasks", ""],
     ["--live", "--provider", "p", "--model", "m", "--tasks", ","],
     ["--live", "--provider", "p", "--model", "m", "--tasks", "unknown-task"],
+    ["--live", "--provider", "p", "--model", "m", "--tasks", "parallel-team-work"],
     ["--live", "--provider", "p", "--model", "m", "--extension"],
     ["--live", "--provider", "p", "--model", "m", "--extension", ","],
+    ["--live", "--provider", "p", "--model", "m", "--extension", "/ok", "--extension", ""],
   ]) {
     assert.throws(() => parseRunnerCliOptions(invalid), `expected CLI args ${JSON.stringify(invalid)} to throw`);
   }
 });
 
-test("runLiveBenchmarkSuite flushes providerExtensions before session creation in empty agentDir, preserves Gear tools, and isolates warm-cache warmup", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-gear-live-runner-ext-"));
+async function writeMockAgentDir(root: string): Promise<string> {
   const agentDir = join(root, "agent");
   const gearDir = join(agentDir, "gear");
+  await mkdir(gearDir, { recursive: true });
+  await writeFile(
+    join(gearDir, "config.json"),
+    JSON.stringify({
+      version: 1,
+      filesystem: { externalRead: "deny", externalWrite: "deny", rules: [] },
+      sandbox: { enabled: false, network: { mode: "strict", strictAllowlist: true, rules: [] } },
+    }),
+  );
+  return agentDir;
+}
+
+test("runLiveBenchmarkSuite resolves relative providerExtensions from process.cwd(), records clamped thinkingLevel, and isolates warm-cache warmup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-live-runner-ext-"));
+  const agentDir = await writeMockAgentDir(root);
   const extPath = join(root, "mock-provider-ext.mjs");
+  const relExtPath = relative(process.cwd(), extPath);
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 
   try {
-    await mkdir(gearDir, { recursive: true });
-    await writeFile(
-      join(gearDir, "config.json"),
-      JSON.stringify({
-        version: 1,
-        filesystem: { externalRead: "deny", externalWrite: "deny", rules: [] },
-        sandbox: { enabled: false, network: { mode: "strict", strictAllowlist: true, rules: [] } },
-      }),
-    );
-
     await writeFile(
       extPath,
       `export default function (pi) {
@@ -259,11 +307,12 @@ test("runLiveBenchmarkSuite flushes providerExtensions before session creation i
       model: "bench-model-1",
       variant: "codemode",
       cacheCondition: "warm",
+      thinkingLevel: "medium",
       tasks: ["locate-unfamiliar-code"],
       trialsPerTask: 1,
       agentDir,
       repoRevision: "ext-test-rev",
-      providerExtensions: [extPath],
+      providerExtensions: [relExtPath],
     });
 
     assert.equal(result.trials.length, 1);
@@ -271,6 +320,7 @@ test("runLiveBenchmarkSuite flushes providerExtensions before session creation i
     assert.equal(trial.passed, true, `expected extension-backed trial to pass: ${trial.error ?? ""}`);
     assert.equal(trial.environment.provider, "bench-ext");
     assert.equal(trial.environment.model, "bench-model-1");
+    assert.equal(trial.environment.thinkingLevel, "off", "non-reasoning model must record clamped thinkingLevel");
     assert.ok(trial.environment.activeTools.includes("codemode"));
     assert.ok(trial.environment.activeTools.includes("team"));
     assert.ok(trial.environment.activeTools.includes("task_state"));
@@ -280,6 +330,167 @@ test("runLiveBenchmarkSuite flushes providerExtensions before session creation i
     assert.equal(trial.metrics.usage.cacheRead, 900);
     assert.equal(trial.metrics.usage.cost, 0.005);
     assert.equal(trial.metrics.usage.cacheHitRate, 90);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runLiveBenchmarkSuite rejects unsupported parallel-team-work and cleans up temp/scratch dirs on extension load failure", async () => {
+  await assert.rejects(
+    () =>
+      runLiveBenchmarkSuite({
+        provider: "bench-ext",
+        model: "bench-model-1",
+        variant: "direct",
+        cacheCondition: "cold",
+        tasks: ["parallel-team-work"],
+      }),
+    /parallel-team-work.*not yet supported.*#42/i,
+  );
+
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-live-runner-broken-"));
+  const agentDir = await writeMockAgentDir(root);
+  const missingExt = join(root, "does-not-exist.mjs");
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+  const listTempDirs = async () => {
+    const entries = await readdir(tmpdir());
+    return new Set(entries.filter((name) => name.startsWith("pi-gear-bench-") || name.startsWith("pi-gear-scratch-")));
+  };
+  const before = await listTempDirs();
+
+  try {
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    await assert.rejects(
+      () =>
+        runLiveBenchmarkSuite({
+          provider: "bench-ext",
+          model: "bench-model-1",
+          variant: "direct",
+          cacheCondition: "cold",
+          tasks: ["locate-unfamiliar-code"],
+          agentDir,
+          providerExtensions: [missingExt],
+        }),
+      /Failed to load benchmark extensions/i,
+    );
+
+    const after = await listTempDirs();
+    const leaked = [...after].filter((name) => !before.has(name));
+    assert.deepEqual(leaked, [], `expected no leaked temp/scratch dirs, found: ${leaked.join(", ")}`);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runLiveBenchmarkSuite surfaces assistant stopReason errors during warmup and trial without aborting suite", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-live-runner-err-"));
+  const agentDir = await writeMockAgentDir(root);
+  const extPath = join(root, "error-provider-ext.mjs");
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+
+  try {
+    await writeFile(
+      extPath,
+      `let calls = 0;
+      export default function (pi) {
+        pi.registerProvider("bench-err", {
+          baseUrl: "http://127.0.0.1:0",
+          apiKey: "bench-err-key",
+          api: "bench-err-api",
+          models: [{
+            id: "err-model",
+            name: "Error Model",
+            reasoning: false,
+            input: ["text"],
+            cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+            contextWindow: 128000,
+            maxTokens: 4096,
+          }],
+          streamSimple(model, context) {
+            calls += 1;
+            const lastUser = [...context.messages].reverse().find((m) => m.role === "user");
+            const promptText = typeof lastUser?.content === "string"
+              ? lastUser.content
+              : Array.isArray(lastUser?.content)
+                ? lastUser.content.map((p) => p.text ?? "").join(" ")
+                : "";
+            const isWarmup = promptText.includes("Acknowledge workspace readiness");
+            // Task 1 fails during warmup; Task 2 succeeds warmup then fails during trial.
+            const shouldFail = (calls === 1 && isWarmup) || (!isWarmup);
+            const message = shouldFail
+              ? {
+                  role: "assistant",
+                  content: [],
+                  api: model.api,
+                  provider: model.provider,
+                  model: model.id,
+                  usage: { input: 10, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                  stopReason: "error",
+                  errorMessage: isWarmup
+                    ? "401 unauthorized on /tmp/secret-warmup-path"
+                    : "400 invalid request for Bearer sk-secret-token-12345678 at /home/user/private",
+                  timestamp: Date.now(),
+                }
+              : {
+                  role: "assistant",
+                  content: [{ type: "text", text: "ready" }],
+                  api: model.api,
+                  provider: model.provider,
+                  model: model.id,
+                  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.001 } },
+                  stopReason: "stop",
+                  timestamp: Date.now(),
+                };
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield { type: "start", partial: message };
+                if (shouldFail) {
+                  yield { type: "error", reason: "error", error: message };
+                } else {
+                  yield { type: "done", reason: "stop", message };
+                }
+              },
+              async result() {
+                return message;
+              },
+            };
+          },
+        });
+      }
+`,
+    );
+
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const result = await runLiveBenchmarkSuite({
+      provider: "bench-err",
+      model: "err-model",
+      variant: "direct",
+      cacheCondition: "warm",
+      tasks: ["locate-unfamiliar-code", "review-repository"],
+      trialsPerTask: 1,
+      agentDir,
+      repoRevision: "err-test-rev",
+      providerExtensions: [extPath],
+    });
+
+    assert.equal(result.trials.length, 2, "warmup/trial error must record failed trial and continue suite");
+
+    const warmupFailed = result.trials[0]!;
+    assert.equal(warmupFailed.passed, false);
+    assert.equal(warmupFailed.metrics, undefined, "warmup failure must not record warmup metrics as warm trial data");
+    assert.match(warmupFailed.error ?? "", /warmup prompt ended with error: 401 unauthorized on \[path\]/);
+
+    const trialFailed = result.trials[1]!;
+    assert.equal(trialFailed.passed, false);
+    assert.ok(trialFailed.metrics, "trial failure after successful warmup should capture partial metrics");
+    assert.match(trialFailed.error ?? "", /trial prompt ended with error: 400 invalid request/);
+    assert.equal((trialFailed.error ?? "").includes("sk-secret-token"), false);
+    assert.equal((trialFailed.error ?? "").includes("/home/user/private"), false);
   } finally {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

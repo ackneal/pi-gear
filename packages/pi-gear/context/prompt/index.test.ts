@@ -441,23 +441,27 @@ test("setupPromptComposer preserves extension ordering, reload, legacy resume, b
     const leafAfterA = sessionManager.getLeafId();
     assert.ok(leafAfterA);
 
-    // Reload extension resources and continue on the same session
+    // Reload extension resources and disable task_state on Turn B so navigateTree(leafAfterA) actually crosses a prompt-section boundary
     await session.reload();
-    await session.prompt("turn B after reload");
-    assert.equal(observed.length, 2);
-    assert.equal(observed[1]!.sections.length, 1, "reload with unchanged active tools must not append duplicate prompt sections");
-
-    // Branch back to leafAfterA and continue with task_state disabled
-    sessionManager.branch(leafAfterA);
     session.setActiveToolsByName(session.getActiveToolNames().filter((n) => n !== "task_state"));
-    await session.prompt("turn C on branch without task_state");
+    await session.prompt("turn B after reload without task_state");
+    assert.equal(observed.length, 2);
+    assert.equal(observed[1]!.sections.length, 2);
+    assert.deepEqual(observed[1]!.sections[1], { [GEAR_PROMPT_SECTION]: null });
+
+    // Navigate back to leafAfterA using Pi's real navigateTree() (which restores tools & rebuilds messages)
+    const navResult = await session.navigateTree(leafAfterA, { summarize: false });
+    assert.equal(navResult.cancelled, false);
+    session.setActiveToolsByName(session.getActiveToolNames().filter((n) => n !== "task_state"));
+    await session.prompt("turn C on navigated branch without task_state");
     assert.equal(observed.length, 3);
     assert.equal(observed[2]!.sections.length, 2);
     assert.deepEqual(observed[2]!.sections[1], { [GEAR_PROMPT_SECTION]: null });
     assert.match(observed[2]!.sections[0]?.other_extension ?? "", /Other extension guidance/);
 
-    // Simulate compaction entry on the active branch and verify prompt sections stay accurate
+    // Append compaction entry and refresh session context so Pi rebuilds messages from the compacted branch
     sessionManager.appendCompaction("Compacted summary", leafAfterA, 120);
+    session.refreshContext();
     session.setActiveToolsByName([...session.getActiveToolNames(), "task_state"]);
     await session.prompt("turn D after compaction");
     assert.equal(observed.length, 4);
@@ -469,24 +473,30 @@ test("setupPromptComposer preserves extension ordering, reload, legacy resume, b
     assert.match(turnDSections.other_extension ?? "", /Other extension guidance/);
     session.dispose();
 
-    // Resume on a fresh session instance inheriting the same sessionManager (including legacy Gear prompt text in prior message)
-    sessionManager.appendMessage({
+    // Resume a separate legacy transcript containing an unstructured forced system prompt (no `sections` object)
+    const legacyManager = SessionManager.inMemory();
+    legacyManager.appendMessage({
+      role: "system",
+      content: "Legacy Pi system prompt\n\nPlan:\nUse task_state for tracking.",
+      timestamp: Date.now() - 2000,
+    } as any);
+    legacyManager.appendMessage({
       role: "user",
-      content: "Legacy turn after previous Gear forced prompt block:\nPlan:\nUse task_state",
-      timestamp: Date.now(),
+      content: "earlier legacy question",
+      timestamp: Date.now() - 1000,
     });
     const resumedObserved: Array<{ systemPrompt: string; sections: Array<Record<string, string | null> | undefined> }> = [];
     const { session: resumed } = await createAgentSession({
       cwd: dir,
       agentDir,
       model: model as any,
-      sessionManager,
+      sessionManager: legacyManager,
       settingsManager: SettingsManager.inMemory(),
       resourceLoader: await makeResourceLoader(true),
     });
     await resumed.bindExtensions({});
     (resumed.agent as any).streamFunction = makeStreamFn(resumedObserved);
-    await resumed.prompt("turn E after resume");
+    await resumed.prompt("turn E after legacy resume");
     assert.equal(resumedObserved.length, 1);
     const resumedSections = resumedObserved[0]!.sections.reduce<Record<string, string | null>>(
       (acc, patch) => ({ ...acc, ...(patch ?? {}) }),

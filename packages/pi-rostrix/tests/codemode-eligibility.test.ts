@@ -1988,6 +1988,8 @@ const baseTools = [
 ];
 const extraTools = [
   { name: "read_dynamic", description: "Read dynamically added doc", inputSchema: { type: "object", properties: {} } },
+  { name: "read_secret", description: "Matches read_* allowlist but explicitly denied", inputSchema: { type: "object", properties: {} } },
+  { name: "write_dynamic", description: "Unlisted non-denied tool outside read_* allowlist", inputSchema: { type: "object", properties: {} } },
   { name: "delete_dynamic", description: "Denied dynamically added tool", inputSchema: { type: "object", properties: {} } },
 ];
 rl.on("line", (line) => {
@@ -2033,7 +2035,7 @@ rl.on("line", (line) => {
       id: "dynamic-mcp-child",
       allowedTools: ["codemode", "tool_search", "mcp__dyn__read_*"],
       agentAllowedTools: ["codemode", "tool_search", "mcp__dyn__read_*"],
-      deniedTools: ["mcp__dyn__delete_*"],
+      deniedTools: ["mcp__dyn__read_secret", "mcp__dyn__delete_*"],
       mcpServers: {
         dyn: {
           command: process.execPath,
@@ -2074,9 +2076,11 @@ rl.on("line", (line) => {
       const script2 = `
         const apiOut = await api("mcp__dyn");
         const hasDynamicAllowed = ALL_TOOLS.some((t) => t.name === "mcp__dyn__read_dynamic");
+        const blockedNames = ["mcp__dyn__read_secret", "mcp__dyn__write_dynamic", "mcp__dyn__delete_dynamic"];
         const hasDynamicDenied =
-          ALL_TOOLS.some((t) => t.name === "mcp__dyn__delete_dynamic")
-          || "mcp__dyn__delete_dynamic" in tools
+          blockedNames.some((n) => ALL_TOOLS.some((t) => t.name === n) || n in tools)
+          || String(apiOut).includes("read_secret")
+          || String(apiOut).includes("write_dynamic")
           || String(apiOut).includes("delete_dynamic");
         const dynamicResult = hasDynamicAllowed ? await tools.mcp__dyn__read_dynamic({}) : null;
         console.log(JSON.stringify({ hasDynamicAllowed, hasDynamicDenied, dynamicResult }));
@@ -2109,7 +2113,10 @@ rl.on("line", (line) => {
                 ? {
                     role: "assistant" as const,
                     content: [
-                      { type: "toolCall" as const, id: "ts-dyn", name: "tool_search", arguments: { query: "delete_dynamic" } },
+                      { type: "toolCall" as const, id: "ts-dyn-allowed", name: "tool_search", arguments: { query: "read_dynamic" } },
+                      { type: "toolCall" as const, id: "ts-dyn-secret", name: "tool_search", arguments: { query: "read_secret" } },
+                      { type: "toolCall" as const, id: "ts-dyn-write", name: "tool_search", arguments: { query: "write_dynamic" } },
+                      { type: "toolCall" as const, id: "ts-dyn-delete", name: "tool_search", arguments: { query: "delete_dynamic" } },
                       { type: "toolCall" as const, id: "cm-dyn-2", name: "codemode", arguments: { code: script2 } },
                     ],
                     api: TEST_MODEL.api,
@@ -2153,16 +2160,24 @@ rl.on("line", (line) => {
 
       const allNames = createdSession.getAllTools().map((t) => t.name);
       assert.ok(allNames.includes("mcp__dyn__read_dynamic"), `expected allowed dynamic tool, got: ${allNames.join(", ")}`);
+      assert.ok(!allNames.includes("mcp__dyn__read_secret"), `deniedTools must override read_* allowlist: ${allNames.join(", ")}`);
+      assert.ok(!allNames.includes("mcp__dyn__write_dynamic"), `unlisted tool outside read_* must stay out of registry: ${allNames.join(", ")}`);
       assert.ok(!allNames.includes("mcp__dyn__delete_dynamic"), `denied dynamic tool must never enter registry: ${allNames.join(", ")}`);
 
-      // Verify tool_search and Code Mode on a fresh turn after catalog refresh
+      // Verify tool_search (positive + negative) and Code Mode on a fresh turn after catalog refresh
       turn = 2;
       await retained.prompt("verify refreshed catalog");
 
-      const tsEnd = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "ts-dyn");
-      assert.ok(tsEnd);
-      const tsText = (tsEnd.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
-      assert.doesNotMatch(tsText, /delete_dynamic/);
+      const getSearchText = (id: string) => {
+        const end = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === id);
+        assert.ok(end, `missing tool_search end for ${id}`);
+        assert.equal(end.isError, false, `tool_search ${id} must succeed`);
+        return (end.result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
+      };
+      assert.match(getSearchText("ts-dyn-allowed"), /read_dynamic/);
+      assert.doesNotMatch(getSearchText("ts-dyn-secret"), /read_secret/);
+      assert.doesNotMatch(getSearchText("ts-dyn-write"), /write_dynamic/);
+      assert.doesNotMatch(getSearchText("ts-dyn-delete"), /delete_dynamic/);
 
       const cm2End = events.find((e) => e.type === "tool_execution_end" && e.toolCallId === "cm-dyn-2");
       assert.ok(cm2End);
