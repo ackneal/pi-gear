@@ -31,6 +31,7 @@ export interface TapProjectionOptions {
   readonly fullOutputError?: string | undefined;
   readonly exitCode?: number | undefined;
   readonly verifyPathExists?: ((path: string) => boolean) | undefined;
+  readonly isPathReadable?: boolean | undefined;
 }
 
 export interface TapProjectionResult {
@@ -325,7 +326,7 @@ export function projectTapOutput(
 
   const checkExists = options.verifyPathExists ?? existsSync;
   const fullOutputNote = (() => {
-    if (options.fullOutputPath && checkExists(options.fullOutputPath)) {
+    if (options.fullOutputPath && options.isPathReadable !== false && checkExists(options.fullOutputPath)) {
       return ` Full output: ${options.fullOutputPath}`;
     }
     if (options.fullOutputError) {
@@ -383,9 +384,30 @@ interface BashResultDetails {
   readonly fullOutputError?: unknown;
 }
 
+const EXPLICIT_RAW_OUTPUT_RE =
+  /(?:^|[;&|\r\n])[ \t]*(?:(?:export|env|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*)[ \t]+)*PI_GEAR_RAW_OUTPUT=1(?=[ \t]|$|[;&|\r\n])/;
+
+export function isExplicitFullResultRequest(
+  input?: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  if (process.env.PI_GEAR_DISABLE_OUTPUT_PROJECTION === "1") return true;
+  const command = typeof input?.command === "string" ? input.command : undefined;
+  return command !== undefined && EXPLICIT_RAW_OUTPUT_RE.test(command);
+}
+
+function extractBashFullOutputPath(
+  details: BashResultDetails | undefined,
+  structured: BashStructuredContent | undefined,
+): string | undefined {
+  if (typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0) return details.fullOutputPath;
+  if (typeof structured?.full_output_path === "string" && structured.full_output_path.length > 0) return structured.full_output_path;
+  return undefined;
+}
+
 export interface BashToolResultProjectionInput {
   readonly toolName: string;
   readonly parentToolCallId?: string | undefined;
+  readonly input?: Readonly<Record<string, unknown>> | undefined;
   readonly content: ToolResultEvent["content"];
   readonly structuredContent?: ToolResultEvent["structuredContent"] | undefined;
   readonly details?: unknown;
@@ -394,10 +416,14 @@ export interface BashToolResultProjectionInput {
 
 export function projectBashToolResult(
   event: BashToolResultProjectionInput,
-  options?: Pick<TapProjectionOptions, "minInputBytes" | "minFoldedPasses" | "maxRatio" | "verifyPathExists">,
+  options?: Pick<
+    TapProjectionOptions,
+    "minInputBytes" | "minFoldedPasses" | "maxRatio" | "verifyPathExists" | "isPathReadable"
+  >,
 ): ToolResultEventResult | undefined {
   if (event.toolName !== "bash") return undefined;
   if (event.parentToolCallId !== undefined) return undefined;
+  if (isExplicitFullResultRequest(event.input)) return undefined;
   if (event.content.length !== 1 || event.content[0]?.type !== "text") return undefined;
 
   const contentText = event.content[0].text;
@@ -418,12 +444,7 @@ export function projectBashToolResult(
     sourceText = contentText;
   }
 
-  const fullOutputPath =
-    typeof details?.fullOutputPath === "string"
-      ? details.fullOutputPath
-      : typeof structured?.full_output_path === "string"
-        ? structured.full_output_path
-        : undefined;
+  const fullOutputPath = extractBashFullOutputPath(details, structured);
   const fullOutputError =
     typeof details?.fullOutputError === "string"
       ? details.fullOutputError
@@ -461,6 +482,41 @@ export function projectBashToolResult(
   return result;
 }
 
-export function setupOutputProjection(pi: ExtensionAPI): void {
-  pi.on("tool_result", (event) => projectBashToolResult(event));
+export interface OutputProjectionSetupOptions {
+  readonly filesystem?: {
+    forWorkspace(cwd: string): { permits(path: string, operation?: "read" | "write"): Promise<boolean> };
+  } | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+export function setupOutputProjection(
+  pi: ExtensionAPI,
+  options: OutputProjectionSetupOptions = {},
+): void {
+  if (options.enabled === false) return;
+
+  pi.on("tool_result", async (event, ctx) => {
+    if (event.toolName !== "bash" || event.parentToolCallId !== undefined) return undefined;
+    if (isExplicitFullResultRequest(event.input)) return undefined;
+
+    let isPathReadable: boolean | undefined;
+    if (options.filesystem) {
+      const details = event.details && typeof event.details === "object"
+        ? (event.details as BashResultDetails)
+        : undefined;
+      const structured = event.structuredContent && typeof event.structuredContent === "object" && !Array.isArray(event.structuredContent)
+        ? (event.structuredContent as BashStructuredContent)
+        : undefined;
+      const fullOutputPath = extractBashFullOutputPath(details, structured);
+      if (fullOutputPath !== undefined) {
+        try {
+          isPathReadable = await options.filesystem.forWorkspace(ctx.cwd).permits(fullOutputPath, "read");
+        } catch {
+          isPathReadable = false;
+        }
+      }
+    }
+
+    return projectBashToolResult(event, isPathReadable !== undefined ? { isPathReadable } : undefined);
+  });
 }

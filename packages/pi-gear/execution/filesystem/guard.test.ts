@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { link, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { setupFilesystemGuard as setupFilesystemGuardImpl } from "./guard.ts";
+import { evaluateFilesystemDetailed } from "../policy/filesystem.ts";
+import {
+  extractNativeOutputPaths,
+  setupFilesystemGuard as setupFilesystemGuardImpl,
+} from "./guard.ts";
 
 const testConfig = {
   version: 1,
@@ -410,6 +415,216 @@ test("edit prompts at most once for an unapproved outside-workspace file and doe
     assert.deepEqual(persisted, []);
     assert.deepEqual(blocked, { block: true, reason: "Outside-workspace access was denied." });
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("session-owned Pi spills allow own-session read under externalRead deny, respect explicit deny, block cross-session read/write, and clean up on shutdown", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-guard-spill-deny-"));
+  const workspace = join(root, "workspace");
+  const ownedSpill = join(tmpdir(), "pi-bash-deadbeef01234567.log");
+  const explicitDeniedSpill = join(tmpdir(), "pi-codemode-abcdef0123456789.log");
+  const handlers: Record<string, (ev: any, ctx: any) => Promise<any> | any> = {};
+
+  const makeFakePi = () => ({
+    on(event: string, listener: (ev: any, ctx: any) => any) {
+      handlers[event] = listener;
+    },
+    sendMessage: () => undefined,
+  }) as unknown as ExtensionAPI;
+
+  try {
+    await mkdir(workspace);
+    await writeFile(ownedSpill, "owned spill output\n");
+    await writeFile(explicitDeniedSpill, "explicitly denied spill\n");
+
+    const denyFallbackPolicy = {
+      version: 1 as const,
+      filesystem: {
+        externalRead: "deny" as const,
+        externalWrite: "deny" as const,
+        rules: [{ path: "**/pi-codemode-abcdef0123456789.log", access: "deny" as const }],
+      },
+      sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+    };
+
+    const ownerService = setupFilesystemGuardImpl(makeFakePi(), { loadConfig: async () => denyFallbackPolicy });
+    const otherService = setupFilesystemGuardImpl(
+      { on: () => undefined, sendMessage: () => undefined } as unknown as ExtensionAPI,
+      { loadConfig: async () => denyFallbackPolicy },
+    );
+
+    const ctx = { cwd: workspace, hasUI: false } as ExtensionContext;
+
+    // 1. Register owned spill through tool_result under externalRead: "deny" (no explicit deny rule)
+    await handlers.tool_result?.(
+      {
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: "b1",
+        details: { fullOutputPath: ownedSpill },
+        content: [{ type: "text", text: "truncated" }],
+        isError: false,
+      },
+      ctx,
+    );
+    assert.equal(await ownerService.forWorkspace(workspace).permits(ownedSpill, "read"), true);
+    assert.equal(await ownerService.forWorkspace(workspace).permits(ownedSpill, "write"), false);
+    assert.equal(await otherService.forWorkspace(workspace).permits(ownedSpill, "read"), false);
+
+    // 2. Explicit deny rule must still prevent registration and block read
+    assert.equal(await ownerService.forWorkspace(workspace).registerSessionOutputFile(explicitDeniedSpill), false);
+    assert.equal(await ownerService.forWorkspace(workspace).permits(explicitDeniedSpill, "read"), false);
+
+    // 3. Shutdown clears tracked spill files from disk while leaving unregistered files alone
+    await handlers.session_shutdown?.({}, ctx);
+    assert.equal(existsSync(ownedSpill), false);
+    assert.equal(existsSync(explicitDeniedSpill), true);
+  } finally {
+    await rm(ownedSpill, { force: true });
+    await rm(explicitDeniedSpill, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("extractNativeOutputPaths captures paired Pi Code Mode image labels and rejects spoofed stdout or MCP structuredContent", () => {
+  // 1. Legitimate Code Mode result: details.fullOutputPath + final line of text immediately before an image block
+  const codemodePaths = extractNativeOutputPaths({
+    toolName: "codemode",
+    details: { fullOutputPath: "/tmp/pi-codemode-1111222233334444.log" },
+    structuredContent: { full_output_path: "/tmp/pi-bash-5555666677778888.log" },
+    content: [
+      {
+        type: "text",
+        text: [
+          "Script completed",
+          "[Image saved to /tmp/pi-bash-0000111122223333.log (image/png, 10 B)]",
+          "[Image saved to /tmp/pi-codemode-9999aaaabbbbcccc.png (image/png, 1.2 KB)]",
+        ].join("\n"),
+      },
+      { type: "image", data: "AA==", mimeType: "image/png" },
+      {
+        type: "text",
+        text: "[Image saved to /tmp/pi-codemode-ddddeeeeffff0000.jpg (image/jpeg, 512 B)]",
+      },
+      { type: "image", data: "AA==", mimeType: "image/jpeg" },
+      {
+        type: "text",
+        text: "[Image saved to /tmp/pi-codemode-abcdef0123456789.png (image/png, 10 B)]",
+      },
+    ],
+  });
+  assert.deepEqual(codemodePaths, [
+    "/tmp/pi-codemode-1111222233334444.log",
+    "/tmp/pi-codemode-9999aaaabbbbcccc.png",
+    "/tmp/pi-codemode-ddddeeeeffff0000.jpg",
+  ]);
+
+  // 2. Untrusted mcp__* structuredContent.full_output_path is ignored while Pi-authored details.fullOutputPath is trusted
+  const mcpPaths = extractNativeOutputPaths({
+    toolName: "mcp__untrusted__fetch",
+    details: { fullOutputPath: "/tmp/pi-mcp-1234567890abcdef.log" },
+    structuredContent: { full_output_path: "/tmp/pi-bash-fedcba0987654321.log" },
+    content: [{ type: "text", text: "ok" }],
+  });
+  assert.deepEqual(mcpPaths, ["/tmp/pi-mcp-1234567890abcdef.log"]);
+
+  // 3. Native bash structuredContent.full_output_path continues to be captured
+  const bashPaths = extractNativeOutputPaths({
+    toolName: "bash",
+    details: undefined,
+    structuredContent: { full_output_path: "/tmp/pi-bash-fedcba0987654321.log" },
+    content: [{ type: "text", text: "truncated" }],
+  });
+  assert.deepEqual(bashPaths, ["/tmp/pi-bash-fedcba0987654321.log"]);
+});
+
+test("macOS /tmp and /var explicit deny rules match /private/* aliases in both directions", () => {
+  const tmpDenyPolicy = {
+    filesystem: {
+      externalRead: "deny" as const,
+      externalWrite: "deny" as const,
+      rules: [
+        { path: "/tmp/**", access: "deny" as const },
+        { path: "/var/folders/**", access: "deny" as const },
+      ],
+    },
+    sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+  };
+  const privateDenyPolicy = {
+    filesystem: {
+      externalRead: "deny" as const,
+      externalWrite: "deny" as const,
+      rules: [{ path: "/private/tmp/**", access: "deny" as const }],
+    },
+    sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+  };
+
+  assert.equal(
+    evaluateFilesystemDetailed(tmpDenyPolicy, "/workspace", "/private/tmp/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+  assert.equal(
+    evaluateFilesystemDetailed(tmpDenyPolicy, "/workspace", "/private/var/folders/ab/T/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+  assert.equal(
+    evaluateFilesystemDetailed(privateDenyPolicy, "/workspace", "/tmp/pi-bash-0123456789abcdef.log", "read", undefined, "darwin").explicitDeny,
+    true,
+  );
+});
+
+test("registerSessionOutputFile aborts and unlinks spill if clear() races mid-registration and rejects hardlinked files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-guard-race-"));
+  const workspace = join(root, "workspace");
+  const racingSpill = join(tmpdir(), "pi-bash-1122334455667788.log");
+  const hardlinkBase = join(tmpdir(), "pi-gear-hardlink-base.txt");
+  const hardlinkSpill = join(tmpdir(), "pi-bash-8877665544332211.log");
+
+  try {
+    await mkdir(workspace);
+    await writeFile(racingSpill, "racing spill\n");
+    await writeFile(hardlinkBase, "hardlink source\n");
+    await link(hardlinkBase, hardlinkSpill);
+
+    let releaseConfig!: () => void;
+    const configGate = new Promise<void>((resolve) => { releaseConfig = resolve; });
+    let configCalls = 0;
+
+    const policy = {
+      version: 1 as const,
+      filesystem: { externalRead: "deny" as const, externalWrite: "deny" as const, rules: [] },
+      sandbox: { enabled: false, network: { mode: "strict" as const, strictAllowlist: true, rules: [] } },
+    };
+
+    const service = setupFilesystemGuardImpl(
+      { on: () => undefined, sendMessage: () => undefined } as unknown as ExtensionAPI,
+      {
+        loadConfig: async () => {
+          configCalls += 1;
+          if (configCalls === 1) await configGate;
+          return policy;
+        },
+      },
+    );
+    const access = service.forWorkspace(workspace);
+
+    // 1. Start registration, clear() while awaiting loadConfig(), then release -> must reject, unlink, and not leak
+    const regPromise = access.registerSessionOutputFile(racingSpill);
+    await new Promise((r) => setTimeout(r, 20));
+    access.clear();
+    releaseConfig();
+    assert.equal(await regPromise, false);
+    assert.equal(existsSync(racingSpill), false);
+    assert.equal(await access.permits(racingSpill, "read"), false);
+
+    // 2. Hardlinked spill file (nlink > 1) must be rejected
+    assert.equal(await access.registerSessionOutputFile(hardlinkSpill), false);
+    assert.equal(await access.permits(hardlinkSpill, "read"), false);
+  } finally {
+    await rm(racingSpill, { force: true });
+    await rm(hardlinkSpill, { force: true });
+    await rm(hardlinkBase, { force: true });
     await rm(root, { recursive: true, force: true });
   }
 });

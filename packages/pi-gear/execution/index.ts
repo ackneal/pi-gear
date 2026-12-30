@@ -69,7 +69,7 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
   if (!options.child && effectiveConfig.sandbox.enabled) {
     setupRequestCommand(pi, { confirmationQueue });
   }
-  setupOutputProjection(pi);
+  setupOutputProjection(pi, { filesystem });
   setupFileToolUi(pi);
 
   const cleanupTempDir = (): void => {

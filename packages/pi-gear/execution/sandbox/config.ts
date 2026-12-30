@@ -4,21 +4,17 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
-import { matchesFilesystemSelector, selectorPath } from "../policy/filesystem.ts";
+import { matchesFilesystemSelector, normalizeTempAlias, selectorPath } from "../policy/filesystem.ts";
 import { effectiveNetworkMode } from "../policy/network.ts";
 import { canonicalizeResolvedPath } from "../filesystem/paths.ts";
 import type { AccessPolicy, FilesystemRule } from "../../config/types.ts";
+
+export { normalizeTempAlias };
 
 export const validateRuntimePath = (path: string, source: string): string => {
   if (/[*?\[\]]/.test(path)) throw new Error(`${source} contains Sandbox Runtime glob metacharacters`);
   return path;
 };
-
-/** macOS aliases /tmp -> /private/tmp and /var -> /private/var; canonicalize before policy building so the alias cannot bypass rules. */
-export const normalizeTempAlias = (path: string, platform: NodeJS.Platform = process.platform): string =>
-  platform === "darwin" && (path === "/tmp" || path.startsWith("/tmp/") || path === "/var" || path.startsWith("/var/"))
-    ? `/private${path}`
-    : path;
 
 const normalizedSelectorPath = (selector: string, workspace: string): string =>
   normalizeTempAlias(selectorPath(selector, workspace));

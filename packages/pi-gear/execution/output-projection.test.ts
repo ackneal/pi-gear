@@ -7,15 +7,21 @@ import {
   createAgentSession,
   createCodemodeExtension,
   DefaultResourceLoader,
+  initTheme,
   SessionManager,
   SettingsManager,
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
+initTheme("dark", false);
 import {
+  isExplicitFullResultRequest,
   projectBashToolResult,
   projectTapOutput,
   setupOutputProjection,
 } from "./output-projection.ts";
+import { setupFilesystemGuard } from "./filesystem/guard.ts";
+import { createSandboxBashTool } from "../ui/tools/index.ts";
+import type { AccessPolicy } from "../config/index.ts";
 
 function buildTapReport(options: {
   passCount: number;
@@ -707,5 +713,243 @@ test("setupOutputProjection preserves structuredContent in Pi 1.11.0 createAgent
   } finally {
     session?.dispose();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("output projection enforces #39 readable-scope validation, explicit full-result opt-out, dual-channel redaction, and TUI bash rendering parity", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-tap-scope-"));
+  const workspace = join(root, "workspace");
+  const agentDir = join(root, "agent");
+  const fakeSpill = join(tmpdir(), `pi-bash-${"a1b2c3d4e5f60718"}.log`);
+  const unownedOutside = join(root, "unowned.log");
+
+  const policy: AccessPolicy = {
+    filesystem: {
+      externalRead: "ask",
+      externalWrite: "ask",
+      rules: [{ path: "**/.env", access: "deny" }],
+    },
+    sandbox: {
+      enabled: false,
+      network: { mode: "strict", strictAllowlist: true, rules: [] },
+    },
+  };
+
+  try {
+    await writeFile(fakeSpill, "raw spill data\n");
+    await writeFile(unownedOutside, "unowned outside file\n");
+    const rawTap = buildTapReport({ passCount: 40, preamble: ["$ node --test"] });
+
+    // 1. Explicit full-result opt-out (command markers and PI_GEAR_DISABLE_OUTPUT_PROJECTION=1) leaves output unchanged
+    assert.equal(isExplicitFullResultRequest({ command: "PI_GEAR_RAW_OUTPUT=1 node --test" }), true);
+    assert.equal(isExplicitFullResultRequest({ command: "  CI=1 PI_GEAR_RAW_OUTPUT=1 node --test" }), true);
+    assert.equal(isExplicitFullResultRequest({ command: "env PI_GEAR_RAW_OUTPUT=1 node --test" }), true);
+    assert.equal(isExplicitFullResultRequest({ command: "echo ok\nPI_GEAR_RAW_OUTPUT=1 node --test" }), true);
+    assert.equal(isExplicitFullResultRequest({ command: "export PI_GEAR_RAW_OUTPUT=1 && node --test" }), true);
+    assert.equal(isExplicitFullResultRequest({ command: "node --test" }), false);
+    assert.equal(isExplicitFullResultRequest({ command: "echo PI_GEAR_RAW_OUTPUT=1" }), false);
+    assert.equal(isExplicitFullResultRequest({ command: "PI_GEAR_RAW_OUTPUT=0 node --test" }), false);
+    assert.equal(isExplicitFullResultRequest({ command: "FOO_PI_GEAR_RAW_OUTPUT=1 node --test" }), false);
+    const optedOut = projectBashToolResult({
+      toolName: "bash",
+      input: { command: "PI_GEAR_RAW_OUTPUT=1 node --test" },
+      content: [{ type: "text", text: rawTap }],
+      details: { fullOutputPath: fakeSpill },
+      isError: false,
+    });
+    assert.equal(optedOut, undefined);
+
+    const prevDisableEnv = process.env.PI_GEAR_DISABLE_OUTPUT_PROJECTION;
+    process.env.PI_GEAR_DISABLE_OUTPUT_PROJECTION = "1";
+    try {
+      assert.equal(isExplicitFullResultRequest({ command: "node --test" }), true);
+      assert.equal(
+        projectBashToolResult({
+          toolName: "bash",
+          input: { command: "node --test" },
+          content: [{ type: "text", text: rawTap }],
+          details: { fullOutputPath: fakeSpill },
+          isError: false,
+        }),
+        undefined,
+      );
+    } finally {
+      if (prevDisableEnv === undefined) delete process.env.PI_GEAR_DISABLE_OUTPUT_PROJECTION;
+      else process.env.PI_GEAR_DISABLE_OUTPUT_PROJECTION = prevDisableEnv;
+    }
+
+    // 2. Unreadable path (isPathReadable: false) suppresses Full output even when file exists on disk
+    const unreadable = projectBashToolResult(
+      {
+        toolName: "bash",
+        input: { command: "node --test" },
+        content: [{ type: "text", text: rawTap }],
+        details: { fullOutputPath: unownedOutside },
+        isError: false,
+      },
+      { isPathReadable: false },
+    );
+    assert.ok(unreadable);
+    const unreadableText = unreadable.content?.[0]?.type === "text" ? unreadable.content[0].text : "";
+    assert.match(unreadableText, /\[TAP summary: folded 40 passing TAP cases/);
+    assert.doesNotMatch(unreadableText, /Full output:/);
+
+    // 3. Wired with real setupFilesystemGuard + setupOutputProjection under both ask and deny externalRead:
+    //    - Session-owned Pi spill file in os.tmpdir() is registered and emitted as readable Full output
+    //    - Unowned outside file is NOT registered and Full output is omitted
+    let ownedText = "";
+    let lastFilesystem: ReturnType<typeof setupFilesystemGuard> | undefined;
+    for (const externalRead of ["ask", "deny"] as const) {
+      const modePolicy: AccessPolicy = {
+        ...policy,
+        filesystem: { ...policy.filesystem, externalRead, externalWrite: externalRead },
+      };
+      const toolResultHandlers: Array<(event: any, ctx: any) => Promise<any>> = [];
+      const fakePi = {
+        on(event: string, handler: (ev: any, ctx: any) => any) {
+          if (event === "tool_result") toolResultHandlers.push(handler);
+        },
+      } as any;
+      const filesystem = setupFilesystemGuard(fakePi, { loadConfig: async () => modePolicy });
+      lastFilesystem = filesystem;
+      setupOutputProjection(fakePi, { filesystem });
+
+      const ctx = { cwd: workspace, hasUI: false };
+      const runResultChain = async (event: Record<string, unknown>) => {
+        let latest: Record<string, unknown> | undefined;
+        for (const handler of toolResultHandlers) {
+          const res = await handler(event, ctx);
+          if (res) latest = res;
+        }
+        return latest;
+      };
+
+      const ownedProjected = await runResultChain({
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: `b-owned-${externalRead}`,
+        input: { command: "node --test" },
+        content: [{ type: "text", text: rawTap }],
+        details: { fullOutputPath: fakeSpill },
+        isError: false,
+      });
+      assert.ok(ownedProjected, `expected projection under externalRead=${externalRead}`);
+      ownedText = (ownedProjected.content as Array<{ text: string }>)[0]!.text;
+      assert.match(ownedText, new RegExp(`Full output: ${fakeSpill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+      assert.equal(await filesystem.forWorkspace(workspace).permits(fakeSpill, "read"), true);
+      assert.equal(await filesystem.forWorkspace(workspace).permits(fakeSpill, "write"), false);
+
+      const unownedProjected = await runResultChain({
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: `b-unowned-${externalRead}`,
+        input: { command: "node --test" },
+        content: [{ type: "text", text: rawTap }],
+        details: { fullOutputPath: unownedOutside },
+        isError: false,
+      });
+      assert.ok(unownedProjected, `expected unowned projection under externalRead=${externalRead}`);
+      const unownedText = (unownedProjected.content as Array<{ text: string }>)[0]!.text;
+      assert.doesNotMatch(unownedText, /Full output:/);
+    }
+
+    // 4. Upstream tool_result redaction preservation (dual-channel and single-channel Pi chaining)
+    const rawSecretTap = buildTapReport({
+      passCount: 40,
+      warnings: ["# Warning: token=sk-supersecret12345678"],
+    });
+    const redactText = (s: string) => s.replace(/sk-supersecret12345678/g, "[REDACTED]");
+    for (const mode of ["dual-channel", "single-channel"] as const) {
+      const handlers: Array<(ev: any, ctx: any) => Promise<any> | any> = [];
+      const redactPi = {
+        on(event: string, fn: (ev: any, ctx: any) => any) {
+          if (event === "tool_result") handlers.push(fn);
+        },
+      } as any;
+      redactPi.on("tool_result", (ev: any) => {
+        const redactedContent = ev.content.map((p: any) => (p.type === "text" ? { ...p, text: redactText(p.text) } : p));
+        if (mode === "dual-channel") {
+          return {
+            content: redactedContent,
+            structuredContent: { ...ev.structuredContent, output: redactText(ev.structuredContent.output) },
+          };
+        }
+        // Single-channel redactor returns only content; per Pi tool_result chaining, structuredContent is cleared
+        return { content: redactedContent };
+      });
+      setupOutputProjection(redactPi);
+
+      let current: Record<string, any> = {
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: `b-redact-${mode}`,
+        input: { command: "node --test" },
+        content: [{ type: "text", text: rawSecretTap }],
+        structuredContent: { output: rawSecretTap, truncated: false, exit_code: 0 },
+        isError: false,
+      };
+      for (const handler of handlers) {
+        const res = await handler(current, { cwd: workspace, hasUI: false });
+        if (res) {
+          const nextStructured = "structuredContent" in res
+            ? res.structuredContent
+            : res.content !== undefined
+              ? undefined
+              : current.structuredContent;
+          current = {
+            ...current,
+            ...(res.content !== undefined ? { content: res.content } : {}),
+            structuredContent: nextStructured,
+          };
+        }
+      }
+      const outText = current.content[0].text as string;
+      assert.match(outText, /token=\[REDACTED\]/, mode);
+      assert.doesNotMatch(outText, /sk-supersecret12345678/, mode);
+      assert.match(outText, /TAP summary: folded 40 passing TAP cases/, mode);
+      if (mode === "dual-channel") {
+        assert.match(String(current.structuredContent?.output), /token=\[REDACTED\]/);
+        assert.doesNotMatch(String(current.structuredContent?.output), /sk-supersecret12345678/);
+      } else {
+        assert.equal(current.structuredContent, undefined);
+      }
+    }
+
+    // 5. TUI renderer parity: createSandboxBashTool renders projected TAP result cleanly (collapsed and expanded)
+    const bashTool = createSandboxBashTool(workspace, {
+      exec: async () => ({ exitCode: 0 }),
+    });
+    assert.equal(typeof bashTool.renderResult, "function");
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as any;
+    const renderCtx = { state: {}, args: { command: "node --test" }, isError: false, cwd: workspace, showImages: false } as any;
+    const collapsed = bashTool.renderResult!(
+      { content: [{ type: "text", text: ownedText }], details: { fullOutputPath: fakeSpill } },
+      { expanded: false, isPartial: false },
+      theme,
+      renderCtx,
+    );
+    const expanded = bashTool.renderResult!(
+      { content: [{ type: "text", text: ownedText }], details: { fullOutputPath: fakeSpill } },
+      { expanded: true, isPartial: false },
+      theme,
+      renderCtx,
+    );
+    const collapsedLines = collapsed.render(120).join("\n");
+    const expandedLines = expanded.render(120).join("\n");
+    assert.ok(collapsedLines.length > 0);
+    assert.match(expandedLines, /TAP summary: folded 40 passing TAP cases/);
+
+    // Cleanup session clears and unlinks registered spill file
+    assert.ok(lastFilesystem);
+    lastFilesystem.forWorkspace(workspace).clear();
+    assert.equal(await lastFilesystem.forWorkspace(workspace).permits(fakeSpill, "read"), false);
+  } finally {
+    await rm(fakeSpill, { force: true });
+    await rm(root, { recursive: true, force: true });
+    await rm(agentDir, { recursive: true, force: true });
   }
 });

@@ -32,6 +32,7 @@ import {
 } from "./member-turn-tracker.ts";
 import type { TaskSnapshot } from "./types.ts";
 import { createGearWorkflow } from "./workflows.ts";
+import type { SessionMetricsCollector } from "../ui/monitor/metrics.ts";
 
 export type { MemberTurnSnapshot };
 
@@ -70,6 +71,7 @@ export interface SessionSwarmOptions {
   readonly teams?: Readonly<Record<string, TeamDefinition>>;
   readonly defaultTeamId?: string;
   readonly validateTeam?: (team: TeamDefinition) => void;
+  readonly metrics?: SessionMetricsCollector | undefined;
   readonly resolveTurnPolicy?: (role: string, agentId?: string) => {
     readonly id: string;
     readonly maxConcurrent: number;
@@ -111,6 +113,7 @@ export class SessionSwarm {
   private readonly stallTimeoutMs: number;
   private readonly teams: Readonly<Record<string, TeamDefinition>>;
   private readonly validateTeam: SessionSwarmOptions["validateTeam"];
+  private readonly metrics: SessionMetricsCollector | undefined;
   private readonly resolveTurnPolicy: SessionSwarmOptions["resolveTurnPolicy"];
   private readonly openMember: SessionSwarmOptions["openMember"];
   private readonly listeners = new Set<(snapshot: SwarmStatusSnapshot) => void>();
@@ -150,6 +153,7 @@ export class SessionSwarm {
       ? options.teams
       : Object.freeze({ [DEFAULT_TEAM_ID]: DEFAULT_TEAM_DEFINITION });
     this.validateTeam = options.validateTeam;
+    this.metrics = options.metrics;
     this.resolveTurnPolicy = options.resolveTurnPolicy;
     this.openMember = options.openMember;
 
@@ -486,6 +490,7 @@ export class SessionSwarm {
     );
 
     this.run = run;
+    this.metrics?.main({ runId: run.snapshot().id });
     this.unsubscribeRun = run.subscribe((_snapshot, post) => {
       if (post?.targetFiles && post.targetFiles.length > 0) {
         this.recordMemberWriteScope(run, activeMemberScopes, post);
@@ -682,11 +687,27 @@ export class SessionSwarm {
         }
       }
       turnSignal.throwIfAborted();
+      const childMetrics = this.metrics?.forChild({
+        runId: run.snapshot().id,
+        memberId: member,
+        role,
+        workId: notificationWorkItemId,
+      });
       scheduleStallCheck(this.stallTimeoutMs);
       let opening = sessions.get(member);
       if (!opening) {
         opening = openForTurn(turnSignal, runSignal, (signal) =>
-          this.openMember(member, role, run, signal, (event) => activeTurns.get(member)?.handleEvent(event), agentId),
+          this.openMember(
+            member,
+            role,
+            run,
+            signal,
+            (event) => {
+              activeTurns.get(member)?.handleEvent(event);
+              childMetrics?.observeEvent(event);
+            },
+            agentId,
+          ),
         );
         sessions.set(member, opening);
         void opening.catch(() => {
