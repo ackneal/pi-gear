@@ -1,6 +1,7 @@
 import type { ExtensionConfig } from "../config/index.ts";
 import { effectiveNetworkMode } from "../execution/policy/network.ts";
 import type { SandboxStatus } from "../execution/sandbox/controller.ts";
+import type { NotificationStatus } from "../notifications/index.ts";
 import { formatModelSelection } from "../team/model-selection.ts";
 import type { SubagentSummary } from "../team/settings.ts";
 import type { WorkspaceSearchStatus } from "../workspace/service.ts";
@@ -31,6 +32,7 @@ export function formatDoctor(
   workspaceSearch?: WorkspaceSearchStatus,
   startupConfig?: ExtensionConfig,
   configuredConfig?: ExtensionConfig,
+  notifications?: NotificationStatus,
 ): string {
   const sandboxState = !status.configured ? "disabled by configuration" : status.enabled ? "enabled" : "unavailable";
   const bashState = !status.configured ? "host (sandbox disabled)" : status.enabled ? "sandboxed" : "unavailable";
@@ -133,6 +135,24 @@ export function formatDoctor(
     for (const server of lspServers) {
       const status = server.running ? "running" : server.available ? "available" : "not found";
       lines.push(`- ${status} ${server.extensions.join(" ")} · ${server.executable}`);
+    }
+  }
+
+  if (notifications) {
+    lines.push("", "Notifications:");
+    if (notifications.platform !== "darwin") {
+      lines.push(`- macOS desktop notifications unsupported on ${notifications.platform}`);
+    } else if (!notifications.enabled) {
+      lines.push("- disabled by configuration");
+    } else if (notifications.sshSession) {
+      lines.push("- skipped in SSH session");
+    } else if (!notifications.binaryPath) {
+      lines.push("- terminal-notifier not found (install: brew install terminal-notifier)");
+    } else {
+      lines.push(`- terminal-notifier available · ${notifications.binaryPath}`);
+      lines.push(`- host app: ${notifications.hostBundleId ?? "unknown (focus detection and click-to-focus unavailable)"}`);
+      lines.push(`- agent settled alerts: ${notifications.onAgentSettled ? "when unfocused" : "disabled"}`);
+      lines.push("- diagnostics: check System Settings → Notifications → terminal-notifier (or `terminal-notifier -diagnose` on v3+)");
     }
   }
 

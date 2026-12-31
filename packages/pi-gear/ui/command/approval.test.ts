@@ -143,7 +143,8 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
           return lines;
         });
       }
-      const result = commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows);
+      const timeoutMs = row.countdownBoundary ? 30_000 : undefined;
+      const result = commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows, timeoutMs);
 
       if (row.boundedInput) assert.ok(maxMeasuredRows <= rows * 2, "native renderer never sees the discarded tail");
       assert.deepEqual(Object.keys(result), ["title"], "API has no forced-review flag");
@@ -161,9 +162,9 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
         assert.ok(result.title.includes("… Edit: full command"), "truncation explicitly offers Edit");
       }
 
-      const height = nativeHeight(result.title, columns);
+      const height = nativeHeight(result.title, columns, timeoutMs !== undefined ? " (30s)" : "");
       if (row.tiny) {
-        assert.ok(nativeHeight("$", columns) > Math.floor(rows / 2), "native minimum itself cannot fit half");
+        assert.ok(nativeHeight("$", columns, "") > Math.floor(rows / 2), "native minimum itself cannot fit half");
         assert.equal(result.title.split("\n").length, 1, "best effort uses a single logical title line");
       } else {
         assert.ok(height <= Math.floor(rows / 2), `${height} native rows exceed half of ${rows}`);
@@ -176,9 +177,9 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
         assert.notEqual(result.title, original);
       }
       if (row.customKeys) {
-        const customized = nativeHeight("$", columns);
+        const customized = nativeHeight("$", columns, "");
         bindings.setUserBindings(saved);
-        assert.ok(customized > nativeHeight("$", columns), "custom keys really wrap the SDK hint");
+        assert.ok(customized > nativeHeight("$", columns, ""), "custom keys really wrap the SDK hint");
       }
     } finally {
       bindings.setUserBindings(saved);

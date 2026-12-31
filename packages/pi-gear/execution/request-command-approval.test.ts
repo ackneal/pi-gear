@@ -9,7 +9,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Editor as NativeEditor, KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
-import { CONFIRMATION_TIMEOUT_MS, ConfirmationQueue } from "./confirmation-queue.ts";
+import { ConfirmationQueue } from "./confirmation-queue.ts";
 import { setupRequestCommand, type CommandDetails, type requestCommandParameters } from "./request-command.ts";
 
 initTheme();
@@ -94,7 +94,8 @@ function editorUI(
 
 function checkSelector(title: string, choices: string[], options?: Parameters<ExtensionUIContext["select"]>[2]) {
   assert.deepEqual(choices, ["Run", "Edit", "Cancel"]);
-  assert.ok(options?.timeout !== undefined && options.timeout > 0 && options.timeout <= CONFIRMATION_TIMEOUT_MS);
+  assert.equal(options?.timeout, undefined);
+  assert.equal(options?.blockedKind, "permission");
   assert.ok(options?.signal instanceof AbortSignal);
   assert.equal(options.signal.aborted, false);
   assert.ok(title.length < 500, "native selector title stays compact");
@@ -277,7 +278,8 @@ test("RPC supports long Run and Cancel, but Edit fails closed without opening te
             assert.equal(title, `Run command?\n\n$ ${command}`);
             assert.deepEqual(choices, ["Run", "Edit", "Cancel"]);
             assert.ok(options?.signal);
-            assert.ok(options?.timeout && options.timeout > 0);
+            assert.equal(options?.timeout, undefined);
+            assert.equal(options?.blockedKind, "permission");
             return choice;
           },
           custom: async () => assert.fail("RPC opened terminal UI"),

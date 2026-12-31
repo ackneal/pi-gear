@@ -12,6 +12,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute } from "node:path";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
+import type { NotificationService } from "../../notifications/index.ts";
 import { normalizeTempAlias } from "../sandbox/config.ts";
 import {
   evaluateFilesystemDetailed,
@@ -63,6 +64,8 @@ const PI_OUTPUT_FILENAME_PATTERN = /^pi-(?:bash|powershell|codemode|mcp|output)-
 export interface FilesystemAccessOptions {
   readonly sessionTempDir?: string | undefined;
   readonly frozenModes?: FrozenSandboxModes | undefined;
+  readonly approvalTimeoutMs?: number | undefined;
+  readonly notifier?: NotificationService | undefined;
   readonly loadConfig?: () => Promise<AccessPolicy>;
   readonly confirmationQueue?: ConfirmationQueue;
   readonly persistRule?: (rule: FilesystemRule) => Promise<void>;
@@ -302,13 +305,25 @@ export class FilesystemAccess {
         ? (await resolveAccessTarget(projectRoot, workspace)).canonicalPath
         : undefined;
 
-      const choice = await promptFilesystemAccess({
-        path: authorization.path,
-        label,
-        projectPattern,
-        ctx,
-        signal: queueSignal,
+      const clearApprovalNotification = this.options.notifier?.notifyApproval(ctx, {
+        title: "Outside workspace access",
+        message: `${label} ${authorization.path}`,
       });
+      let choice: FilesystemPromptChoice;
+      try {
+        choice = await promptFilesystemAccess({
+          path: authorization.path,
+          label,
+          projectPattern,
+          ctx,
+          signal: queueSignal,
+          ...(this.options.approvalTimeoutMs !== undefined
+            ? { timeoutMs: this.options.approvalTimeoutMs }
+            : {}),
+        });
+      } finally {
+        clearApprovalNotification?.();
+      }
 
       if (queueSignal.aborted || this.generation !== promptGeneration) return authorization;
 

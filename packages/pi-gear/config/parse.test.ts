@@ -299,3 +299,64 @@ test("subagents extension policy configuration parses valid policies and rejects
     }), /Invalid policy configuration/);
   }
 });
+
+test("approvals and notifications configurations parse valid values and reject invalid inputs", () => {
+  const defaults = parseExtensionConfig(validConfig());
+  assert.equal(defaults.approvals, undefined);
+  assert.equal(defaults.notifications, undefined);
+
+  const parsed = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: { timeoutSeconds: 0 },
+    notifications: { enabled: true, onAgentSettled: false, sound: "Glass" },
+  });
+  assert.deepEqual(parsed.approvals, { timeoutSeconds: 0 });
+  assert.deepEqual(parsed.notifications, { enabled: true, onAgentSettled: false, sound: "Glass" });
+  assert.equal(Object.isFrozen(parsed.approvals), true);
+  assert.equal(Object.isFrozen(parsed.notifications), true);
+
+  const finiteTimeout = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: { timeoutSeconds: 120 },
+  });
+  assert.deepEqual(finiteTimeout.approvals, { timeoutSeconds: 120 });
+
+  const emptySections = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: {},
+    notifications: {},
+  });
+  assert.deepEqual(emptySections.approvals, {});
+  assert.deepEqual(emptySections.notifications, {});
+
+  const disabledAndSettled = parseExtensionConfig({
+    ...validConfig() as object,
+    notifications: { enabled: false, onAgentSettled: true },
+  });
+  assert.deepEqual(disabledAndSettled.notifications, { enabled: false, onAgentSettled: true });
+
+  for (const invalid of [
+    { approvals: { timeoutSeconds: -1 } },
+    { approvals: { timeoutSeconds: Number.NaN } },
+    { approvals: { timeoutSeconds: Number.POSITIVE_INFINITY } },
+    { approvals: { timeoutSeconds: 2_147_484 } },
+    { approvals: { timeoutSeconds: "30" } },
+    { approvals: { extra: true } },
+    { notifications: { enabled: "yes" } },
+    { notifications: { onAgentSettled: 1 } },
+    { notifications: { sound: "" } },
+    { notifications: { sound: 42 } },
+    { notifications: { sound: "a".repeat(65) } },
+    { notifications: { sound: "-execute" } },
+    { notifications: { sound: "-execute evil" } },
+    { notifications: { sound: ".." } },
+    { notifications: { sound: ".hidden" } },
+    { notifications: { sound: "Glass; rm -rf /" } },
+    { notifications: { extra: true } },
+  ]) {
+    assert.throws(() => parseExtensionConfig({
+      ...validConfig() as object,
+      ...invalid,
+    }), /Invalid policy configuration/);
+  }
+});

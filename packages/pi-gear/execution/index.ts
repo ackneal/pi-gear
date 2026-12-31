@@ -11,6 +11,7 @@ import type { SandboxController } from "./sandbox/controller.ts";
 import { setupSandbox, type SandboxDiagnostics } from "./sandbox/index.ts";
 import { setupFileToolUi } from "../ui/tools/index.ts";
 import { ConfirmationQueue } from "./confirmation-queue.ts";
+import type { NotificationService } from "../notifications/index.ts";
 
 export interface ExecutionServices {
   sandbox: SandboxDiagnostics;
@@ -25,6 +26,7 @@ export interface ExecutionOptions {
   readonly sharedController?: SandboxController | undefined;
   readonly frozenModes?: FrozenSandboxModes | undefined;
   readonly deferShutdown?: boolean | undefined;
+  readonly notifier?: NotificationService | undefined;
 }
 
 const withFrozenModes = (config: ExtensionConfig, frozenModes: FrozenSandboxModes): ExtensionConfig => ({
@@ -47,6 +49,7 @@ const withFrozenModes = (config: ExtensionConfig, frozenModes: FrozenSandboxMode
 
 export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, options: ExecutionOptions = {}): ExecutionServices {
   const confirmationQueue = new ConfirmationQueue();
+  const approvalTimeoutMs = (config.approvals?.timeoutSeconds ?? 0) * 1000;
   const frozenModes = options.frozenModes ?? extractFrozenSandboxModes(config);
   const effectiveConfig = withFrozenModes(config, frozenModes);
   let sessionTempDir: string | undefined;
@@ -56,7 +59,13 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
     sessionTempDir = undefined;
   }
 
-  const filesystem = setupFilesystemGuard(pi, { confirmationQueue, sessionTempDir, frozenModes });
+  const filesystem = setupFilesystemGuard(pi, {
+    confirmationQueue,
+    sessionTempDir,
+    frozenModes,
+    approvalTimeoutMs,
+    notifier: options.notifier,
+  });
   const sandbox = setupSandbox(pi, effectiveConfig, {
     child: options.child,
     readOnly: options.readOnly,
@@ -67,7 +76,11 @@ export function setupExecution(pi: ExtensionAPI, config: ExtensionConfig, option
     getEffectiveFilesystemRules: (cwd, baseRules) => filesystem.getEffectiveRules(cwd, baseRules),
   });
   if (!options.child && effectiveConfig.sandbox.enabled) {
-    setupRequestCommand(pi, { confirmationQueue });
+    setupRequestCommand(pi, {
+      confirmationQueue,
+      approvalTimeoutMs,
+      notifier: options.notifier,
+    });
   }
   setupOutputProjection(pi, { filesystem });
   setupFileToolUi(pi);
