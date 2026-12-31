@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import test from "node:test";
 import { provisionBenchmarkFixture } from "./fixtures.ts";
 import { formatBenchmarkJsonl, STANDARD_BENCHMARK_TASKS } from "./harness.ts";
@@ -351,18 +351,25 @@ test("runLiveBenchmarkSuite rejects unsupported parallel-team-work and cleans up
   );
 
   const root = await mkdtemp(join(tmpdir(), "pi-gear-live-runner-broken-"));
-  const agentDir = await writeMockAgentDir(root);
-  const missingExt = join(root, "does-not-exist.mjs");
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-
-  const listTempDirs = async () => {
-    const entries = await readdir(tmpdir());
-    return new Set(entries.filter((name) => name.startsWith("pi-gear-bench-") || name.startsWith("pi-gear-scratch-")));
+  const prevEnv = {
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP,
+    TEMP: process.env.TEMP,
   };
-  const before = await listTempDirs();
 
   try {
+    const isolatedTmp = join(root, "tmp");
+    await mkdir(isolatedTmp, { recursive: true });
+    const agentDir = await writeMockAgentDir(root);
+    const missingExt = join(root, "does-not-exist.mjs");
+
     process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.TMPDIR = isolatedTmp;
+    process.env.TMP = isolatedTmp;
+    process.env.TEMP = isolatedTmp;
+    assert.equal(resolve(tmpdir()), resolve(isolatedTmp));
+
     await assert.rejects(
       () =>
         runLiveBenchmarkSuite({
@@ -377,12 +384,14 @@ test("runLiveBenchmarkSuite rejects unsupported parallel-team-work and cleans up
       /Failed to load benchmark extensions/i,
     );
 
-    const after = await listTempDirs();
-    const leaked = [...after].filter((name) => !before.has(name));
+    const entries = await readdir(isolatedTmp);
+    const leaked = entries.filter((name) => name.startsWith("pi-gear-bench-") || name.startsWith("pi-gear-scratch-"));
     assert.deepEqual(leaked, [], `expected no leaked temp/scratch dirs, found: ${leaked.join(", ")}`);
   } finally {
-    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
