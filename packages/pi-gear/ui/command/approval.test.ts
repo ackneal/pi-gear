@@ -175,6 +175,25 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
         assert.ok(nativeHeight(original, columns, "") <= Math.floor(rows / 2));
         assert.ok(nativeHeight(original, columns) > Math.floor(rows / 2));
         assert.notEqual(result.title, original);
+        // Without a finite timeout suffix, the exact same boundary command fits unchanged.
+        assert.equal(
+          commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows).title,
+          original,
+        );
+        assert.equal(
+          commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows, 0).title,
+          original,
+        );
+        // A 70-char command ("$ " + 70 = 72 cols) fits 78 inner cols with " (30s)" (+6 = 78) but wraps with " (120s)" (+7 = 79).
+        const widerCmd = "x".repeat(70);
+        const widerOriginal = `Run command?\n\n$ ${widerCmd}`;
+        assert.equal(
+          commandApprovalPrompt(widerCmd, undefined, undefined, columns, rows, 30_000).title,
+          widerOriginal,
+        );
+        const wider120 = commandApprovalPrompt(widerCmd, undefined, undefined, columns, rows, 120_000).title;
+        assert.notEqual(wider120, widerOriginal);
+        assert.ok(nativeHeight(wider120, columns, " (120s)") <= Math.floor(rows / 2));
       }
       if (row.customKeys) {
         const customized = nativeHeight("$", columns, "");

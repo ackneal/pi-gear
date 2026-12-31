@@ -151,7 +151,12 @@ export function formatDoctor(
     } else {
       lines.push(`- terminal-notifier available · ${notifications.binaryPath}`);
       lines.push(`- host app: ${notifications.hostBundleId ?? "unknown (focus detection and click-to-focus unavailable)"}`);
-      lines.push(`- agent settled alerts: ${notifications.onAgentSettled ? "when unfocused" : "disabled"}`);
+      const settledMode = !notifications.onAgentSettled
+        ? "disabled"
+        : notifications.hostBundleId
+          ? "when unfocused"
+          : "always (host app unknown)";
+      lines.push(`- agent settled alerts: ${settledMode}`);
       lines.push("- diagnostics: check System Settings → Notifications → terminal-notifier (or `terminal-notifier -diagnose` on v3+)");
     }
   }

@@ -643,7 +643,6 @@ test("FilesystemAccess notifies and clears around outside-workspace approval and
           events.push(`notify:${payload.title}`);
           return () => events.push("clear");
         },
-        clear: () => events.push("clear-all"),
       },
       loadConfig: async () => policy(outsideFile, false),
     });

@@ -443,7 +443,6 @@ test("request_command notifies and clears around approval and honors approvalTim
         events.push(`notify:${payload.title}:${payload.message}`);
         return () => events.push("clear");
       },
-      clear: () => events.push("clear-all"),
     },
     createBashTool: (() => ({
       name: "bash",

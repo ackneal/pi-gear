@@ -485,7 +485,9 @@ const notificationsConfig = (value: unknown): NotificationConfig => {
   if (notifications.sound !== undefined) {
     const rawSound = string(notifications.sound, "notifications.sound");
     if (!SOUND_NAME_PATTERN.test(rawSound)) {
-      throw new Error("notifications.sound must contain only letters, digits, '.', '_', or '-'");
+      throw new Error(
+        "notifications.sound must be 1 to 64 characters starting with a letter or digit, containing only letters, digits, '.', '_', or '-'",
+      );
     }
     sound = rawSound;
   }

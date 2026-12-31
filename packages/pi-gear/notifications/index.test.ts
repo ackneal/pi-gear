@@ -56,6 +56,7 @@ test("sanitizeNotifierText strips ANSI/control chars, clips surrogates cleanly, 
   assert.equal(sanitizeNotifierText('"quoted"', 80), '\\"quoted"');
   assert.equal(sanitizeNotifierText("<tag>", 80), "\\<tag>");
   assert.equal(sanitizeNotifierText("'single'", 80), "\\'single'");
+  assert.equal(sanitizeNotifierText("\\rm -rf", 80), "\\\\rm -rf");
   assert.equal(sanitizeNotifierText("-flag", 80), "\\-flag");
   assert.equal(sanitizeNotifierText("plain text", 80), "plain text");
   assert.equal(sanitizeNotifierText("x".repeat(50), 10), "xxxxxxxxx…");
@@ -103,6 +104,13 @@ test("resolveHostFocusTarget and buildClickActionArgs avoid shell injection and 
     ["-activate", "com.microsoft.VSCode"],
   );
 
+  // Unallowlisted ideApp is rejected even if passed directly to buildClickActionArgs.
+  assert.deepEqual(buildClickActionArgs({ ideApp: "Evil;App", cwd: "/Users/dev/repo" }), []);
+  assert.deepEqual(
+    buildClickActionArgs({ bundleId: "com.mitchellh.ghostty", ideApp: "Evil;App", cwd: "/Users/dev/repo" }),
+    ["-activate", "com.mitchellh.ghostty"],
+  );
+
   // IDE workspace app safely POSIX-quotes cwd and leaves /usr/bin/open unquoted.
   const vscode = resolveHostFocusTarget("/Users/dev/o'reilly $(rm -rf /)", { __CFBundleIdentifier: "com.microsoft.VSCode" });
   assert.deepEqual(buildClickActionArgs(vscode), [
@@ -121,7 +129,7 @@ test("resolveHostFocusTarget and buildClickActionArgs avoid shell injection and 
   assert.deepEqual(buildClickActionArgs(newlineCwd), ["-activate", "com.microsoft.VSCode"]);
 });
 
-test("buildTerminalNotifierArgs validates sound, handles empty fallbacks, and skips empty subtitle", () => {
+test("buildTerminalNotifierArgs validates sound, sanitizes unsafe group, handles empty fallbacks, and skips empty subtitle", () => {
   const args = buildTerminalNotifierArgs({
     group: "pi-gear-s1",
     payload: { title: "Command approval", subtitle: "Pi · app", message: "[ -f .env ] && cat .env" },
@@ -138,13 +146,13 @@ test("buildTerminalNotifierArgs validates sound, handles empty fallbacks, and sk
   ]);
 
   const fallbackArgs = buildTerminalNotifierArgs({
-    group: "pi-gear-s1",
+    group: "-execute",
     payload: { title: "\x1b[31m\x1b[0m", subtitle: "   ", message: "  \n " },
     target: {},
     sound: "-execute",
   });
   assert.deepEqual(fallbackArgs, [
-    "-group", "pi-gear-s1",
+    "-group", "pi-gear-execute",
     "-title", "Pi",
     "-message", "Notification",
   ]);
@@ -192,16 +200,18 @@ test("findTerminalNotifier locates executable on absolute PATH entries only on d
   }
 });
 
-test("setupNotifications notifies unfocused agent_settled, suppresses focused window, switches sessions, and swallows errors", async () => {
+test("setupNotifications notifies unfocused agent_settled, forwards sound, suppresses focused window, switches sessions, and swallows errors", async () => {
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let frontmost = "com.apple.Safari";
   let lsappinfoMode: "ok" | "bad-asn" | "bad-output" | "throw" = "ok";
   let failNotifier = false;
+  let failedNotifierAttempts = 0;
   const { pi, emit } = createFakePi();
 
   const service = setupNotifications(pi, {
     platform: "darwin",
     env: { __CFBundleIdentifier: "com.mitchellh.ghostty" },
+    config: { sound: "Glass" },
     binaryPath: "/opt/homebrew/bin/terminal-notifier",
     execFile: async (file, args) => {
       calls.push({ file, args });
@@ -215,7 +225,10 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
           stderr: "",
         };
       }
-      if (failNotifier) throw new Error("notifier failed");
+      if (failNotifier) {
+        failedNotifierAttempts += 1;
+        throw new Error("notifier failed");
+      }
       return { stdout: "", stderr: "" };
     },
   });
@@ -231,14 +244,14 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
   });
 
   const ctx = makeCtx({ sessionId: "session-1", cwd: "/Users/dev/pi-gear" });
-  // clear() before any post must not emit -remove.
-  service.clear();
+  // agent_start before any post must not emit -remove.
+  await emit("agent_start", {}, ctx);
   await flush();
   assert.equal(calls.length, 0);
 
   await emit("session_start", { reason: "startup" }, ctx);
-  // Empty sessionId on session_start must keep the existing group.
-  await emit("session_start", { reason: "reload" }, makeCtx({ sessionId: "", cwd: "/Users/dev/pi-gear" }));
+  // Empty or whitespace-only sessionId on session_start must keep the existing group.
+  await emit("session_start", { reason: "reload" }, makeCtx({ sessionId: "   ", cwd: "/Users/dev/pi-gear" }));
 
   // Focused window must NOT emit agent_settled notification.
   frontmost = "com.mitchellh.ghostty";
@@ -246,7 +259,7 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
   await flush();
   assert.equal(calls.filter((c) => c.file.endsWith("terminal-notifier")).length, 0);
 
-  // Unfocused window MUST emit agent_settled notification.
+  // Unfocused window MUST emit agent_settled notification with configured sound.
   frontmost = "com.apple.Safari";
   await emit("agent_settled", { aborted: false }, ctx);
   await flush();
@@ -256,6 +269,7 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
     "-group", "pi-gear-session-1",
     "-title", "Pi · pi-gear",
     "-message", "Agent finished.",
+    "-sound", "Glass",
     "-activate", "com.mitchellh.ghostty",
   ]);
 
@@ -270,6 +284,7 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
     "-group", "pi-gear-session-2",
     "-title", "Pi · pi-gear",
     "-message", "Agent run aborted.",
+    "-sound", "Glass",
     "-activate", "com.mitchellh.ghostty",
   ]);
 
@@ -291,12 +306,13 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
     ["-remove", "pi-gear-session-2"],
   );
 
-  // notifier post/remove errors are swallowed cleanly.
+  // notifier post/remove errors are swallowed cleanly and both attempts run.
   failNotifier = true;
   const clearErr = service.notifyApproval(ctx2, { title: "Command approval required", message: "git status" });
   await flush();
   clearErr();
   await flush();
+  assert.equal(failedNotifierAttempts, 2);
   failNotifier = false;
 
   // Shutdown marks disposed and skips further deliveries.
@@ -307,7 +323,86 @@ test("setupNotifications notifies unfocused agent_settled, suppresses focused wi
   assert.equal(calls.filter((c) => c.file.endsWith("terminal-notifier")).length, countBeforeShutdown);
 });
 
+test("session_shutdown awaits -remove before settling when a banner is active", async () => {
+  let removeFinished = false;
+  const calls: string[][] = [];
+  const { pi, emit } = createFakePi();
+  const service = setupNotifications(pi, {
+    platform: "darwin",
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    env: { __CFBundleIdentifier: "com.mitchellh.ghostty" },
+    sessionId: "s-shutdown",
+    execFile: async (_file, args) => {
+      calls.push([...args]);
+      if (args[0] === "-remove") {
+        await new Promise<void>((resolve) => setTimeout(resolve, 30));
+        removeFinished = true;
+      }
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  const ctx = makeCtx({ sessionId: "s-shutdown" });
+  service.notifyApproval(ctx, { title: "Approval", message: "git push" });
+  await flush();
+  assert.equal(removeFinished, false);
+
+  await emit("session_shutdown", {}, ctx);
+  assert.equal(removeFinished, true);
+  assert.deepEqual(calls.at(-1), ["-remove", "pi-gear-s-shutdown"]);
+});
+
+test("agent_settled returns without blocking on lsappinfo, captures cwd synchronously, and is cancelled by session_shutdown", async () => {
+  let markFocusStarted!: () => void;
+  const focusStarted = new Promise<void>((resolve) => { markFocusStarted = resolve; });
+  let releaseFocus!: () => void;
+  let invalidated = false;
+  const notifierCalls: string[][] = [];
+  const { pi, emit } = createFakePi();
+
+  setupNotifications(pi, {
+    platform: "darwin",
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    env: { __CFBundleIdentifier: "com.mitchellh.ghostty" },
+    sessionId: "s-abort-shutdown",
+    execFile: async (file, args) => {
+      if (file === "/usr/bin/lsappinfo" && args[0] === "front") {
+        markFocusStarted();
+        await new Promise<void>((resolve) => { releaseFocus = resolve; });
+        return { stdout: "ASN:0x0-0x1:\n", stderr: "" };
+      }
+      if (file === "/usr/bin/lsappinfo") {
+        return { stdout: '"CFBundleIdentifier"="com.apple.Safari"\n', stderr: "" };
+      }
+      notifierCalls.push([...args]);
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  const ctx = {
+    get cwd() {
+      if (invalidated) throw new Error("session invalidated");
+      return "/Users/dev/pi-gear";
+    },
+    hasUI: true,
+    mode: "tui",
+    sessionManager: { getSessionId: () => "s-abort-shutdown" },
+  } as unknown as ExtensionContext;
+
+  // agent_settled must settle immediately while lsappinfo is still blocked.
+  await emit("agent_settled", { aborted: true }, ctx);
+  await focusStarted;
+  // Simulate Pi invalidating the context and firing session_shutdown right after abort().
+  invalidated = true;
+  await emit("session_shutdown", {}, ctx);
+  releaseFocus();
+  await flush();
+  assert.equal(notifierCalls.length, 0);
+});
+
 test("setupNotifications skips agent_settled superseded while focus check is pending", async () => {
+  let markFocusStarted!: () => void;
+  const focusStarted = new Promise<void>((resolve) => { markFocusStarted = resolve; });
   let releaseFocus!: () => void;
   const calls: string[][] = [];
   const { pi, emit } = createFakePi();
@@ -317,6 +412,7 @@ test("setupNotifications skips agent_settled superseded while focus check is pen
     env: { __CFBundleIdentifier: "com.mitchellh.ghostty" },
     execFile: async (file, args) => {
       if (file === "/usr/bin/lsappinfo" && args[0] === "front") {
+        markFocusStarted();
         await new Promise<void>((resolve) => { releaseFocus = resolve; });
         return { stdout: "ASN:0x0-0x1:\n", stderr: "" };
       }
@@ -329,10 +425,10 @@ test("setupNotifications skips agent_settled superseded while focus check is pen
   });
 
   const ctx = makeCtx({ sessionId: "s-pending" });
-  const settledPromise = emit("agent_settled", { aborted: false }, ctx);
+  await emit("agent_settled", { aborted: false }, ctx);
+  await focusStarted;
   await emit("agent_start", {}, ctx);
   releaseFocus();
-  await settledPromise;
   await flush();
   assert.equal(calls.length, 0);
 });

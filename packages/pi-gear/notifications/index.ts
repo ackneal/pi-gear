@@ -11,11 +11,13 @@ const execFileAsync = promisify(execFile);
 
 const MAX_TITLE_CHARS = 80;
 const MAX_MESSAGE_CHARS = 240;
+const SHUTDOWN_REMOVE_TIMEOUT_MS = 2_000;
 const GROUP_ID_PREFIX = "pi-gear-";
+const GROUP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const BUNDLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ASN_PATTERN = /^ASN:0x[0-9a-fA-F]+-0x[0-9a-fA-F]+:?$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
-const PLIST_SPECIAL_START_RE = /^[[({"'<-]/;
+const PLIST_SPECIAL_START_RE = /^[[({"'<\\-]/;
 const HOMEBREW_BIN_CANDIDATES = [
   "/opt/homebrew/bin/terminal-notifier",
   "/usr/local/bin/terminal-notifier",
@@ -27,6 +29,7 @@ const IDE_WORKSPACE_APPS: Readonly<Record<string, string>> = {
   "com.todesktop.230313mzl4w4u92": "Cursor",
   "dev.zed.Zed": "Zed",
 };
+const ALLOWED_IDE_APPS = new Set(Object.values(IDE_WORKSPACE_APPS));
 
 const TERM_PROGRAM_BUNDLE_IDS: Readonly<Record<string, string>> = {
   Apple_Terminal: "com.apple.Terminal",
@@ -74,7 +77,6 @@ export interface NotificationService {
     ctx: Pick<ExtensionContext, "cwd" | "mode" | "hasUI">,
     payload: { readonly title: string; readonly message: string },
   ): () => void;
-  clear(): void;
 }
 
 type ExecFileRunner = (
@@ -140,8 +142,11 @@ function shellQuotePosix(value: string): string {
 }
 
 export function buildClickActionArgs(target: HostFocusTarget): string[] {
-  if (target.ideApp && target.cwd && isAbsolute(target.cwd) && !CONTROL_CHAR_RE.test(target.cwd)) {
-    const command = ["/usr/bin/open", "-a", shellQuotePosix(target.ideApp), shellQuotePosix(target.cwd)].join(" ");
+  const ideApp = target.bundleId && Object.hasOwn(IDE_WORKSPACE_APPS, target.bundleId)
+    ? IDE_WORKSPACE_APPS[target.bundleId]
+    : (target.ideApp && ALLOWED_IDE_APPS.has(target.ideApp) ? target.ideApp : undefined);
+  if (ideApp && target.cwd && isAbsolute(target.cwd) && !CONTROL_CHAR_RE.test(target.cwd)) {
+    const command = ["/usr/bin/open", "-a", shellQuotePosix(ideApp), shellQuotePosix(target.cwd)].join(" ");
     return ["-execute", command];
   }
   if (target.bundleId && BUNDLE_ID_PATTERN.test(target.bundleId)) {
@@ -156,8 +161,9 @@ export function buildTerminalNotifierArgs(options: {
   readonly target: HostFocusTarget;
   readonly sound?: string | undefined;
 }): string[] {
+  const safeGroup = GROUP_ID_PATTERN.test(options.group) ? options.group : sanitizeGroupId(options.group);
   const args = [
-    "-group", options.group,
+    "-group", safeGroup,
     "-title", sanitizeNotifierText(options.payload.title, MAX_TITLE_CHARS) || "Pi",
     "-message", sanitizeNotifierText(options.payload.message, MAX_MESSAGE_CHARS) || "Notification",
   ];
@@ -235,7 +241,24 @@ function defaultExecFile(
   args: readonly string[],
   options?: { readonly timeout?: number },
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
-  return execFileAsync(file, [...args], { timeout: options?.timeout ?? 5_000 });
+  const pending = execFileAsync(file, [...args], { timeout: options?.timeout ?? 5_000 });
+  pending.child.stdin?.end();
+  return pending;
+}
+
+async function awaitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export function setupNotifications(
@@ -292,22 +315,22 @@ export function setupNotifications(
     });
   };
 
-  const enqueueRemove = (targetGroup: string): void => {
+  const enqueueRemove = (targetGroup: string, timeoutMs = 5_000): void => {
     if (!binaryPath) return;
     queue = queue.then(async () => {
       try {
-        await run(binaryPath, ["-remove", targetGroup], { timeout: 5_000 });
+        await run(binaryPath, ["-remove", targetGroup], { timeout: timeoutMs });
       } catch {
         // Best-effort cleanup of stale notifications.
       }
     });
   };
 
-  const clear = (): void => {
+  const clear = (removeTimeoutMs?: number): void => {
     generation += 1;
     if (hasPosted) {
       hasPosted = false;
-      enqueueRemove(group);
+      enqueueRemove(group, removeTimeoutMs);
     }
   };
 
@@ -321,7 +344,7 @@ export function setupNotifications(
   pi.on("session_start", (_event, ctx) => {
     disposed = false;
     const sessionId = typeof ctx.sessionManager?.getSessionId === "function"
-      ? ctx.sessionManager.getSessionId()
+      ? ctx.sessionManager.getSessionId()?.trim()
       : undefined;
     if (!sessionId) return;
     const nextGroup = sanitizeGroupId(sessionId);
@@ -335,25 +358,32 @@ export function setupNotifications(
     clear();
   });
 
-  pi.on("agent_settled", async (event, ctx) => {
+  pi.on("agent_settled", (event, ctx) => {
     if (!onAgentSettled || !canDeliver(ctx)) return;
+    // Capture ctx.cwd synchronously before returning; Pi's ExtensionContext getter throws once a session invalidates.
+    const cwd = ctx.cwd;
     const settledGeneration = generation;
-    if (await isHostWindowFocused()) return;
-    if (disposed || generation !== settledGeneration) return;
-    enqueuePost(
-      group,
-      {
-        title: formatProjectLabel(ctx.cwd),
-        message: event.aborted ? "Agent run aborted." : "Agent finished.",
-        cwd: ctx.cwd,
-      },
-      settledGeneration,
-    );
+    const settledGroup = group;
+    // Detach focus lookup so Pi settlement never blocks on lsappinfo and shutdown/switch can cancel aborted alerts.
+    void (async () => {
+      if (await isHostWindowFocused()) return;
+      if (disposed || generation !== settledGeneration) return;
+      enqueuePost(
+        settledGroup,
+        {
+          title: formatProjectLabel(cwd),
+          message: event.aborted ? "Agent run aborted." : "Agent finished.",
+          cwd,
+        },
+        settledGeneration,
+      );
+    })();
   });
 
-  pi.on("session_shutdown", () => {
-    clear();
+  pi.on("session_shutdown", async () => {
     disposed = true;
+    clear(SHUTDOWN_REMOVE_TIMEOUT_MS);
+    await awaitWithTimeout(queue, SHUTDOWN_REMOVE_TIMEOUT_MS);
   });
 
   return {
@@ -389,6 +419,5 @@ export function setupNotifications(
         }
       };
     },
-    clear,
   };
 }

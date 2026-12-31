@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { SOUND_NAME_PATTERN } from "./types.ts";
 import test from "node:test";
 import { parseExtensionConfig } from "./parse.ts";
 
@@ -359,4 +361,35 @@ test("approvals and notifications configurations parse valid values and reject i
       ...invalid,
     }), /Invalid policy configuration/);
   }
+
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    notifications: { sound: "-Ping" },
+  }), /1 to 64 characters starting with a letter or digit/);
+
+  const schema = JSON.parse(readFileSync(new URL("../config.schema.json", import.meta.url), "utf8")) as {
+    properties: {
+      approvals?: { additionalProperties?: boolean; properties?: { timeoutSeconds?: { minimum?: number; maximum?: number; default?: number } } };
+      notifications?: {
+        additionalProperties?: boolean;
+        properties?: {
+          enabled?: { type?: string; default?: boolean };
+          onAgentSettled?: { type?: string; default?: boolean };
+          sound?: { type?: string; minLength?: number; maxLength?: number; pattern?: string };
+        };
+      };
+    };
+  };
+  assert.equal(schema.properties.approvals?.additionalProperties, false);
+  assert.deepEqual(schema.properties.approvals?.properties?.timeoutSeconds && {
+    minimum: schema.properties.approvals.properties.timeoutSeconds.minimum,
+    maximum: schema.properties.approvals.properties.timeoutSeconds.maximum,
+    default: schema.properties.approvals.properties.timeoutSeconds.default,
+  }, { minimum: 0, maximum: 2_147_483, default: 0 });
+  assert.equal(schema.properties.notifications?.additionalProperties, false);
+  assert.equal(schema.properties.notifications?.properties?.enabled?.default, true);
+  assert.equal(schema.properties.notifications?.properties?.onAgentSettled?.default, true);
+  assert.equal(schema.properties.notifications?.properties?.sound?.minLength, 1);
+  assert.equal(schema.properties.notifications?.properties?.sound?.maxLength, 64);
+  assert.equal(schema.properties.notifications?.properties?.sound?.pattern, SOUND_NAME_PATTERN.source);
 });

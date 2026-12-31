@@ -258,6 +258,17 @@ test("doctor reports terminal-notifier status and install or diagnose guidance",
   assert.match(unknownHost, /host app: unknown \(focus detection and click-to-focus unavailable\)/);
   assert.match(unknownHost, /agent settled alerts: disabled/);
 
+  const unknownHostAlways = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: true,
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    sshSession: false,
+    available: true,
+  });
+  assert.match(unknownHostAlways, /host app: unknown \(focus detection and click-to-focus unavailable\)/);
+  assert.match(unknownHostAlways, /agent settled alerts: always \(host app unknown\)/);
+
   const missing = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
     platform: "darwin",
     enabled: true,
@@ -323,7 +334,6 @@ test("setupCommands forwards notifications status to /gear:doctor", async () => 
         hostBundleId: "com.mitchellh.ghostty",
       }),
       notifyApproval: () => () => {},
-      clear: () => {},
     },
   } as unknown as CommandServices;
 

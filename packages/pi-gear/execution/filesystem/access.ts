@@ -305,6 +305,8 @@ export class FilesystemAccess {
         ? (await resolveAccessTarget(projectRoot, workspace)).canonicalPath
         : undefined;
 
+      if (queueSignal.aborted || this.generation !== promptGeneration) return authorization;
+
       const clearApprovalNotification = this.options.notifier?.notifyApproval(ctx, {
         title: "Outside workspace access",
         message: `${label} ${authorization.path}`,
