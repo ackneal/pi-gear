@@ -157,10 +157,31 @@ LSP support is enabled only when `lsp` is present. Servers start lazily and are 
 
 Each extension may belong to only one server. `languageIds` must map every configured extension and no others. Commands run with `shell: false` from the workspace root. `idleTimeoutMinutes` defaults to 15; use `0` to disable idle shutdown. An empty `servers` array disables all servers.
 
+## Approvals and macOS notifications
+
+Configure optional approval wait limits and macOS desktop notifications in `~/.pi/agent/gear/config.json`:
+
+```json
+{
+  "approvals": {
+    "timeoutSeconds": 0
+  },
+  "notifications": {
+    "enabled": true,
+    "onAgentSettled": true,
+    "sound": "default"
+  }
+}
+```
+
+- `approvals.timeoutSeconds` defaults to `0` (wait indefinitely until you reply, press `Esc`, or end the session). Set a positive number to enforce a deadline across `request_command` and outside-workspace file approvals. Both dialogs report OSC 7501 `blockedKind: "permission"` on supporting terminals.
+- On macOS interactive `tui` sessions outside SSH, Gear uses optional system `terminal-notifier` (`brew install terminal-notifier`) with per-session `-group` IDs to notify on pending approvals and on `agent_settled` when the host window is not frontmost (checked via `lsappinfo`). Clicking a banner activates the originating terminal or opens the VS Code / Cursor / Zed workspace; Gear does not use `osascript` / `Script Editor.app` fallback or expose direct Approve buttons on banners.
+- Persistent banners require setting System Settings → Notifications → `terminal-notifier` to **Alerts**. Clicking focuses the app/project window rather than an individual terminal tab. If the host app bundle ID cannot be detected, focus detection and click-to-focus are unavailable (shown in `/gear:doctor`).
+
 ## Commands and tools
 
 - **`/gear:sandbox`** — opens an interactive selection UI to toggle sandbox, network (`observe`/`strict`), and external read/write (`ask`/`deny`) modes (applied on restart) or authorize an external path.
-- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
+- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, LSP availability, and `terminal-notifier` notification status.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:agent-model`** — sets persistent model and thinking defaults by canonical agent definition ID in `~/.pi/agent/gear/runtime.json` (schema v2; legacy v1 `researcher`/`worker`/`reviewer` keys migrate in memory to `gear:*`).
 - **`/gear:team`** — shows the current team, workflow, tracked work items, and recent board posts without starting a model turn.

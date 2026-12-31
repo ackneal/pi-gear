@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { SOUND_NAME_PATTERN } from "./types.ts";
 import test from "node:test";
 import { parseExtensionConfig } from "./parse.ts";
 
@@ -298,4 +300,96 @@ test("subagents extension policy configuration parses valid policies and rejects
       subagents: invalid,
     }), /Invalid policy configuration/);
   }
+});
+
+test("approvals and notifications configurations parse valid values and reject invalid inputs", () => {
+  const defaults = parseExtensionConfig(validConfig());
+  assert.equal(defaults.approvals, undefined);
+  assert.equal(defaults.notifications, undefined);
+
+  const parsed = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: { timeoutSeconds: 0 },
+    notifications: { enabled: true, onAgentSettled: false, sound: "Glass" },
+  });
+  assert.deepEqual(parsed.approvals, { timeoutSeconds: 0 });
+  assert.deepEqual(parsed.notifications, { enabled: true, onAgentSettled: false, sound: "Glass" });
+  assert.equal(Object.isFrozen(parsed.approvals), true);
+  assert.equal(Object.isFrozen(parsed.notifications), true);
+
+  const finiteTimeout = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: { timeoutSeconds: 120 },
+  });
+  assert.deepEqual(finiteTimeout.approvals, { timeoutSeconds: 120 });
+
+  const emptySections = parseExtensionConfig({
+    ...validConfig() as object,
+    approvals: {},
+    notifications: {},
+  });
+  assert.deepEqual(emptySections.approvals, {});
+  assert.deepEqual(emptySections.notifications, {});
+
+  const disabledAndSettled = parseExtensionConfig({
+    ...validConfig() as object,
+    notifications: { enabled: false, onAgentSettled: true },
+  });
+  assert.deepEqual(disabledAndSettled.notifications, { enabled: false, onAgentSettled: true });
+
+  for (const invalid of [
+    { approvals: { timeoutSeconds: -1 } },
+    { approvals: { timeoutSeconds: Number.NaN } },
+    { approvals: { timeoutSeconds: Number.POSITIVE_INFINITY } },
+    { approvals: { timeoutSeconds: 2_147_484 } },
+    { approvals: { timeoutSeconds: "30" } },
+    { approvals: { extra: true } },
+    { notifications: { enabled: "yes" } },
+    { notifications: { onAgentSettled: 1 } },
+    { notifications: { sound: "" } },
+    { notifications: { sound: 42 } },
+    { notifications: { sound: "a".repeat(65) } },
+    { notifications: { sound: "-execute" } },
+    { notifications: { sound: "-execute evil" } },
+    { notifications: { sound: ".." } },
+    { notifications: { sound: ".hidden" } },
+    { notifications: { sound: "Glass; rm -rf /" } },
+    { notifications: { extra: true } },
+  ]) {
+    assert.throws(() => parseExtensionConfig({
+      ...validConfig() as object,
+      ...invalid,
+    }), /Invalid policy configuration/);
+  }
+
+  assert.throws(() => parseExtensionConfig({
+    ...validConfig() as object,
+    notifications: { sound: "-Ping" },
+  }), /1 to 64 characters starting with a letter or digit/);
+
+  const schema = JSON.parse(readFileSync(new URL("../config.schema.json", import.meta.url), "utf8")) as {
+    properties: {
+      approvals?: { additionalProperties?: boolean; properties?: { timeoutSeconds?: { minimum?: number; maximum?: number; default?: number } } };
+      notifications?: {
+        additionalProperties?: boolean;
+        properties?: {
+          enabled?: { type?: string; default?: boolean };
+          onAgentSettled?: { type?: string; default?: boolean };
+          sound?: { type?: string; minLength?: number; maxLength?: number; pattern?: string };
+        };
+      };
+    };
+  };
+  assert.equal(schema.properties.approvals?.additionalProperties, false);
+  assert.deepEqual(schema.properties.approvals?.properties?.timeoutSeconds && {
+    minimum: schema.properties.approvals.properties.timeoutSeconds.minimum,
+    maximum: schema.properties.approvals.properties.timeoutSeconds.maximum,
+    default: schema.properties.approvals.properties.timeoutSeconds.default,
+  }, { minimum: 0, maximum: 2_147_483, default: 0 });
+  assert.equal(schema.properties.notifications?.additionalProperties, false);
+  assert.equal(schema.properties.notifications?.properties?.enabled?.default, true);
+  assert.equal(schema.properties.notifications?.properties?.onAgentSettled?.default, true);
+  assert.equal(schema.properties.notifications?.properties?.sound?.minLength, 1);
+  assert.equal(schema.properties.notifications?.properties?.sound?.maxLength, 64);
+  assert.equal(schema.properties.notifications?.properties?.sound?.pattern, SOUND_NAME_PATTERN.source);
 });

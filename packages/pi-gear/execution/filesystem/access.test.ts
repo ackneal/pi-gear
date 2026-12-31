@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { FilesystemRule } from "../../config/index.ts";
-import { CONFIRMATION_TIMEOUT_MS } from "../confirmation-queue.ts";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
 import { FilesystemAccess } from "./access.ts";
 import { createEffectiveSandboxConfig } from "../sandbox/config.ts";
@@ -80,13 +79,13 @@ test("filesystem requests notify approval and denial and retain session authoriz
       const result = await access.request(outside, "read", "read", ctx);
 
       assert.deepEqual(result, { ...authorization, decision });
-      const options = confirmations[0]?.[2] as { timeout: number; signal: AbortSignal };
+      const options = confirmations[0]?.[2] as { timeout?: number; signal: AbortSignal; blockedKind?: string };
       assert.ok(options.signal instanceof AbortSignal);
       assert.equal(options.signal.aborted, false);
       assert.deepEqual(confirmations, [[
         "Outside workspace access",
         `Allow read access to ${authorization.path}? (Approved access applies to this session)`,
-        { timeout: CONFIRMATION_TIMEOUT_MS, signal: options.signal },
+        { signal: options.signal, blockedKind: "permission" },
       ]]);
       assert.deepEqual(notifications, [[
         `User ${status} outside-workspace access: read ${authorization.path}`,
@@ -607,6 +606,73 @@ test("externalRead/externalWrite deny modes, frozenModes, and approval read-only
     });
     assert.equal((await denyTempAccess.authorize(escapeLink, "read")).decision, "deny");
     assert.equal((await denyTempAccess.authorize(escapeLink, "write")).decision, "deny");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("FilesystemAccess notifies and clears around outside-workspace approval and forwards approvalTimeoutMs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-gear-fs-notify-"));
+  const workspace = join(root, "workspace");
+  const outsideFile = join(root, "outside.txt");
+  await mkdir(workspace, { recursive: true });
+  await writeFile(outsideFile, "secret\n");
+
+  const events: string[] = [];
+  let seenOptions: { timeout?: number; blockedKind?: string } | undefined;
+  const ctx = {
+    cwd: workspace,
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      confirm: async (_title: string, _message: string, options?: { timeout?: number; blockedKind?: string }) => {
+        seenOptions = options;
+        events.push("confirm");
+        return false;
+      },
+      notify: () => {},
+    },
+  } as unknown as ExtensionContext;
+
+  try {
+    const access = new FilesystemAccess(workspace, {
+      approvalTimeoutMs: 60_000,
+      notifier: {
+        status: () => ({ platform: "darwin", enabled: true, onAgentSettled: true, sshSession: false, available: true }),
+        notifyApproval: (_ctx, payload) => {
+          events.push(`notify:${payload.title}`);
+          return () => events.push("clear");
+        },
+      },
+      loadConfig: async () => policy(outsideFile, false),
+    });
+
+    const result = await access.request(outsideFile, "read", "read", ctx);
+    assert.equal(result.decision, "ask");
+    assert.deepEqual(events, ["notify:Outside workspace access", "confirm", "clear"]);
+    assert.equal(seenOptions?.timeout, 60_000);
+    assert.equal(seenOptions?.blockedKind, "permission");
+
+    // Verify select() path and finally cleanup when prompt rejects.
+    events.length = 0;
+    let selectOptions: { timeout?: number; blockedKind?: string } | undefined;
+    const selectCtx = {
+      cwd: workspace,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        select: async (_title: string, _choices: string[], options?: { timeout?: number; blockedKind?: string }) => {
+          selectOptions = options;
+          events.push("select-throw");
+          throw new Error("prompt failed");
+        },
+        notify: () => {},
+      },
+    } as unknown as ExtensionContext;
+    await assert.rejects(() => access.request(outsideFile, "read", "read", selectCtx), /prompt failed/);
+    assert.deepEqual(events, ["notify:Outside workspace access", "select-throw", "clear"]);
+    assert.equal(selectOptions?.timeout, 60_000);
+    assert.equal(selectOptions?.blockedKind, "permission");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

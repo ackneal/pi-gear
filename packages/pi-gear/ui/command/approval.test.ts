@@ -143,7 +143,8 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
           return lines;
         });
       }
-      const result = commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows);
+      const timeoutMs = row.countdownBoundary ? 30_000 : undefined;
+      const result = commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows, timeoutMs);
 
       if (row.boundedInput) assert.ok(maxMeasuredRows <= rows * 2, "native renderer never sees the discarded tail");
       assert.deepEqual(Object.keys(result), ["title"], "API has no forced-review flag");
@@ -161,9 +162,9 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
         assert.ok(result.title.includes("… Edit: full command"), "truncation explicitly offers Edit");
       }
 
-      const height = nativeHeight(result.title, columns);
+      const height = nativeHeight(result.title, columns, timeoutMs !== undefined ? " (30s)" : "");
       if (row.tiny) {
-        assert.ok(nativeHeight("$", columns) > Math.floor(rows / 2), "native minimum itself cannot fit half");
+        assert.ok(nativeHeight("$", columns, "") > Math.floor(rows / 2), "native minimum itself cannot fit half");
         assert.equal(result.title.split("\n").length, 1, "best effort uses a single logical title line");
       } else {
         assert.ok(height <= Math.floor(rows / 2), `${height} native rows exceed half of ${rows}`);
@@ -174,11 +175,30 @@ test("commandApprovalPrompt formats titles for the actual native selector", asyn
         assert.ok(nativeHeight(original, columns, "") <= Math.floor(rows / 2));
         assert.ok(nativeHeight(original, columns) > Math.floor(rows / 2));
         assert.notEqual(result.title, original);
+        // Without a finite timeout suffix, the exact same boundary command fits unchanged.
+        assert.equal(
+          commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows).title,
+          original,
+        );
+        assert.equal(
+          commandApprovalPrompt(row.command, row.reason, row.directory, row.columns, row.rows, 0).title,
+          original,
+        );
+        // A 70-char command ("$ " + 70 = 72 cols) fits 78 inner cols with " (30s)" (+6 = 78) but wraps with " (120s)" (+7 = 79).
+        const widerCmd = "x".repeat(70);
+        const widerOriginal = `Run command?\n\n$ ${widerCmd}`;
+        assert.equal(
+          commandApprovalPrompt(widerCmd, undefined, undefined, columns, rows, 30_000).title,
+          widerOriginal,
+        );
+        const wider120 = commandApprovalPrompt(widerCmd, undefined, undefined, columns, rows, 120_000).title;
+        assert.notEqual(wider120, widerOriginal);
+        assert.ok(nativeHeight(wider120, columns, " (120s)") <= Math.floor(rows / 2));
       }
       if (row.customKeys) {
-        const customized = nativeHeight("$", columns);
+        const customized = nativeHeight("$", columns, "");
         bindings.setUserBindings(saved);
-        assert.ok(customized > nativeHeight("$", columns), "custom keys really wrap the SDK hint");
+        assert.ok(customized > nativeHeight("$", columns, ""), "custom keys really wrap the SDK hint");
       }
     } finally {
       bindings.setUserBindings(saved);

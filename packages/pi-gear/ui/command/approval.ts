@@ -14,11 +14,14 @@ export function commandApprovalPrompt(
   directory: string | undefined,
   columns = process.stdout.columns ?? 80,
   rows = process.stdout.rows ?? 24,
+  timeoutMs?: number,
 ): { title: string } {
   columns = Math.max(1, columns);
   const width = Math.max(1, columns - 2 * Math.min(1, Math.floor((columns - 1) / 2)));
   const budget = Math.floor(rows / 2);
-  const suffix = " (30s)";
+  const suffix = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? ` (${Math.ceil(timeoutMs / 1000)}s)`
+    : "";
   const height = (title: string): number => new ExtensionSelectorComponent(
     title + suffix, ["Run", "Edit", "Cancel"], () => {}, () => {},
   ).render(columns).length;

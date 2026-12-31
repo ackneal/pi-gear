@@ -8,6 +8,7 @@ import { setupExecution } from "./execution/index.ts";
 import type { SandboxController } from "./execution/sandbox/controller.ts";
 import { setupLifecycle } from "./lifecycle/index.ts";
 import { setupLsp } from "./lsp/index.ts";
+import { setupNotifications } from "./notifications/index.ts";
 import { builtinAgentDefinitions } from "./agents/definitions.ts";
 import { loadResearcherProfile } from "./agents/researcher/profile.ts";
 import { setupSubagents } from "./team/index.ts";
@@ -34,12 +35,14 @@ export async function setupExtension(
 ): Promise<void> {
   const { child, readOnly, sharedController, frozenModes, fffEndpoint, metrics, childMetrics } = options;
   const config = await loadExtensionConfig();
+  const notifications = child ? undefined : setupNotifications(pi, { config: config.notifications });
   const execution = setupExecution(pi, config, {
     child,
     readOnly,
     sharedController,
     frozenModes,
     deferShutdown: !child,
+    notifier: notifications,
   });
   const lifecycle = setupLifecycle(pi, { child });
   const fffSource = fffEndpoint
@@ -105,7 +108,7 @@ export async function setupExtension(
       await execution.shutdown();
     });
     setupWorkspaceMonitor(pi, { runtime, team: subagents.teamWidget });
-    setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config });
+    setupCommands(pi, { execution, subagents, lsp, workspace, runtime, startupConfig: config, notifications });
   } catch (error) {
     detachMainMetrics?.();
     await execution.shutdown();

@@ -77,6 +77,8 @@ test("in-process child explicitly loads safety policies without host UI or recur
   const child = result.extensions[0]!;
   assert.ok(child.handlers.has("tool_call"));
   assert.ok(child.handlers.has("user_bash"));
+  assert.equal(child.handlers.get("agent_start")?.length, 1);
+  assert.equal(child.handlers.get("agent_settled")?.length, 1);
   assert.equal(child.commands.size, 0);
   for (const tool of ["researcher", "worker", "reviewer", "request_command"]) {
     assert.equal(child.tools.has(tool), false, tool);
@@ -98,6 +100,8 @@ test("Pi's extension loader loads gear with its package aliases", async () => {
     assert.equal(result.extensions.length, 1);
     assert.equal(result.extensions[0].tools.has("request_command"), true);
     assert.equal(result.extensions[0].commands.has("gear:sandbox"), true);
+    assert.equal(result.extensions[0].handlers.get("agent_start")?.length, 3);
+    assert.equal(result.extensions[0].handlers.get("agent_settled")?.length, 4);
   } finally {
     if (previous === undefined) delete process.env.PI_GEAR_CHILD;
     else process.env.PI_GEAR_CHILD = previous;

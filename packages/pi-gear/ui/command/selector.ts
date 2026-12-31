@@ -8,11 +8,13 @@ export async function selectCommand(
   reason: string | undefined,
   directory: string | undefined,
   signal: AbortSignal,
+  timeoutMs = CONFIRMATION_TIMEOUT_MS,
 ): Promise<string | undefined> {
-  const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS;
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const deadline = hasTimeout ? Date.now() + timeoutMs : undefined;
   const resized = Symbol("selector resized");
 
-  while (!signal.aborted && Date.now() < deadline) {
+  while (!signal.aborted && (deadline === undefined || Date.now() < deadline)) {
     const controller = new AbortController();
     const resize = () => controller.abort(resized);
     const selectionSignal = ctx.mode === "tui"
@@ -21,19 +23,22 @@ export async function selectCommand(
 
     if (ctx.mode === "tui") process.stdout.on("resize", resize);
     try {
+      const remainingBeforeFormat = deadline === undefined ? undefined : deadline - Date.now();
+      if (signal.aborted || (remainingBeforeFormat !== undefined && remainingBeforeFormat <= 0)) return undefined;
       const { title } = ctx.mode === "tui"
-        ? commandApprovalPrompt(command, reason, directory)
+        ? commandApprovalPrompt(command, reason, directory, undefined, undefined, remainingBeforeFormat)
         : { title: ["Run command?", reason, [directory, `$ ${command}`].filter(Boolean).join("\n")].filter(Boolean).join("\n\n") };
-      const timeout = deadline - Date.now();
-      if (signal.aborted || timeout <= 0) return undefined;
+      const timeout = deadline === undefined ? undefined : deadline - Date.now();
+      if (signal.aborted || (timeout !== undefined && timeout <= 0)) return undefined;
       const choice = await ctx.ui.select(title, ["Run", "Edit", "Cancel"], {
-        timeout,
+        ...(timeout !== undefined ? { timeout } : {}),
         signal: selectionSignal,
+        blockedKind: "permission",
       });
 
       // A choice from the old layout is never authorization, even if it won
       // the native promise race against resize cancellation.
-      if (signal.aborted || Date.now() >= deadline) return undefined;
+      if (signal.aborted || (deadline !== undefined && Date.now() >= deadline)) return undefined;
       if (controller.signal.reason === resized) continue;
       return choice;
     } finally {

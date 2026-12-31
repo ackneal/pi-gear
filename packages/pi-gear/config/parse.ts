@@ -1,8 +1,9 @@
 import { isIP } from "node:net";
 import { validFilesystemSelector } from "./selectors.ts";
-import { HOST_MEMBER_ID, MEMBER_ID_PATTERN } from "./types.ts";
+import { HOST_MEMBER_ID, MEMBER_ID_PATTERN, SOUND_NAME_PATTERN } from "./types.ts";
 import type {
   AccessPolicy,
+  ApprovalsConfig,
   ExtensionConfig,
   ExternalAccessMode,
   FilesystemAccess,
@@ -11,6 +12,7 @@ import type {
   LspServerConfig,
   NetworkMode,
   NetworkRule,
+  NotificationConfig,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
   TeamConfig,
@@ -18,6 +20,7 @@ import type {
 } from "./types.ts";
 export type {
   AccessPolicy,
+  ApprovalsConfig,
   ExtensionConfig,
   ExternalAccessMode,
   FilesystemAccess,
@@ -27,6 +30,7 @@ export type {
   NetworkAccess,
   NetworkMode,
   NetworkRule,
+  NotificationConfig,
   SubagentExtensionConfig,
   SubagentExtensionInheritMode,
   TeamConfig,
@@ -446,10 +450,63 @@ const teamsConfig = (value: unknown): Readonly<Record<string, TeamConfig>> => {
   return Object.freeze(result);
 };
 
+const MAX_APPROVAL_TIMEOUT_SECONDS = Math.floor(2_147_483_647 / 1000);
+
+const approvalsConfig = (value: unknown): ApprovalsConfig => {
+  const approvals = object(value, "approvals");
+  exactKeys(approvals, "approvals", [], ["timeoutSeconds"]);
+  let timeoutSeconds: number | undefined;
+  if (approvals.timeoutSeconds !== undefined) {
+    if (
+      typeof approvals.timeoutSeconds !== "number" ||
+      !Number.isFinite(approvals.timeoutSeconds) ||
+      approvals.timeoutSeconds < 0 ||
+      approvals.timeoutSeconds > MAX_APPROVAL_TIMEOUT_SECONDS
+    ) {
+      throw new Error(`approvals.timeoutSeconds must be between 0 and ${MAX_APPROVAL_TIMEOUT_SECONDS}`);
+    }
+    timeoutSeconds = approvals.timeoutSeconds;
+  }
+  return Object.freeze({
+    ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+  });
+};
+
+const notificationsConfig = (value: unknown): NotificationConfig => {
+  const notifications = object(value, "notifications");
+  exactKeys(notifications, "notifications", [], ["enabled", "onAgentSettled", "sound"]);
+  if (notifications.enabled !== undefined && typeof notifications.enabled !== "boolean") {
+    throw new Error("notifications.enabled must be a boolean");
+  }
+  if (notifications.onAgentSettled !== undefined && typeof notifications.onAgentSettled !== "boolean") {
+    throw new Error("notifications.onAgentSettled must be a boolean");
+  }
+  let sound: string | undefined;
+  if (notifications.sound !== undefined) {
+    const rawSound = string(notifications.sound, "notifications.sound");
+    if (!SOUND_NAME_PATTERN.test(rawSound)) {
+      throw new Error(
+        "notifications.sound must be 1 to 64 characters starting with a letter or digit, containing only letters, digits, '.', '_', or '-'",
+      );
+    }
+    sound = rawSound;
+  }
+  return Object.freeze({
+    ...(notifications.enabled === undefined ? {} : { enabled: notifications.enabled }),
+    ...(notifications.onAgentSettled === undefined ? {} : { onAgentSettled: notifications.onAgentSettled }),
+    ...(sound === undefined ? {} : { sound }),
+  });
+};
+
 export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
   try {
     const root = object(value, "config");
-    exactKeys(root, "config", ["version", "filesystem"], ["$schema", "sandbox", "lsp", "subagents", "teams", "firecrawl"]);
+    exactKeys(
+      root,
+      "config",
+      ["version", "filesystem"],
+      ["$schema", "sandbox", "lsp", "subagents", "teams", "approvals", "notifications", "firecrawl"],
+    );
     const filesystem = object(root.filesystem, "filesystem");
     exactKeys(filesystem, "filesystem", ["rules"], ["externalRead", "externalWrite"]);
     const externalRead = externalAccessMode(filesystem.externalRead, "filesystem.externalRead");
@@ -473,6 +530,8 @@ export const parseExtensionConfig = (value: unknown): ExtensionConfig => {
       ...(root.lsp === undefined ? {} : { lsp: lspConfig(root.lsp) }),
       ...(root.subagents === undefined ? {} : { subagents: subagentsConfig(root.subagents) }),
       ...(root.teams === undefined ? {} : { teams: teamsConfig(root.teams) }),
+      ...(root.approvals === undefined ? {} : { approvals: approvalsConfig(root.approvals) }),
+      ...(root.notifications === undefined ? {} : { notifications: notificationsConfig(root.notifications) }),
       ...(root.firecrawl === undefined ? {} : { firecrawl: firecrawlConfig(root.firecrawl) }),
     });
   } catch (error) {

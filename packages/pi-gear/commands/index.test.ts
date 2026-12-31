@@ -230,3 +230,115 @@ test("gear:agents command delegates to runtime when services.runtime is provided
   await cmd.handler("default", { ui: { notify: () => {}, setStatus: () => {} } });
   assert.equal(deactivated, true);
 });
+
+test("doctor reports terminal-notifier status and install or diagnose guidance", () => {
+  const installed = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: true,
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    sshSession: false,
+    available: true,
+    hostBundleId: "com.mitchellh.ghostty",
+  });
+  assert.match(installed, /\nNotifications:\n- terminal-notifier available · \/opt\/homebrew\/bin\/terminal-notifier/);
+  assert.match(installed, /host app: com\.mitchellh\.ghostty/);
+  assert.match(installed, /agent settled alerts: when unfocused/);
+  assert.match(installed, /System Settings → Notifications → terminal-notifier/);
+  assert.match(installed, /terminal-notifier -diagnose/);
+
+  const unknownHost = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: false,
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    sshSession: false,
+    available: true,
+  });
+  assert.match(unknownHost, /host app: unknown \(focus detection and click-to-focus unavailable\)/);
+  assert.match(unknownHost, /agent settled alerts: disabled/);
+
+  const unknownHostAlways = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: true,
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    sshSession: false,
+    available: true,
+  });
+  assert.match(unknownHostAlways, /host app: unknown \(focus detection and click-to-focus unavailable\)/);
+  assert.match(unknownHostAlways, /agent settled alerts: always \(host app unknown\)/);
+
+  const missing = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: true,
+    sshSession: false,
+    available: false,
+  });
+  assert.match(missing, /terminal-notifier not found \(install: brew install terminal-notifier\)/);
+
+  const ssh = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: true,
+    onAgentSettled: true,
+    binaryPath: "/opt/homebrew/bin/terminal-notifier",
+    sshSession: true,
+    available: false,
+  });
+  assert.match(ssh, /skipped in SSH session/);
+
+  const disabled = formatDoctor(sandboxStatus, [], [], "darwin", undefined, [], undefined, undefined, undefined, {
+    platform: "darwin",
+    enabled: false,
+    onAgentSettled: false,
+    sshSession: false,
+    available: false,
+  });
+  assert.match(disabled, /disabled by configuration/);
+
+  const linux = formatDoctor(sandboxStatus, [], [], "linux", undefined, [], undefined, undefined, undefined, {
+    platform: "linux",
+    enabled: true,
+    onAgentSettled: true,
+    sshSession: false,
+    available: false,
+  });
+  assert.match(linux, /unsupported on linux/);
+});
+
+test("setupCommands forwards notifications status to /gear:doctor", async () => {
+  const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+  let doctorOutput = "";
+  const pi = {
+    registerCommand: (name: string, definition: { handler: (args: string, ctx: any) => Promise<void> }) => {
+      commands.set(name, definition);
+    },
+    getActiveTools: () => [],
+    sendMessage: (message: { content: string }) => {
+      doctorOutput = message.content;
+    },
+  } as unknown as ExtensionAPI;
+  const services = {
+    execution: { sandbox: { status: () => sandboxStatus } },
+    lsp: { statuses: async () => [] },
+    subagents: { settings: { configure: async () => {}, resolve: () => ({}), summaries: () => [], settingsError: () => undefined } },
+    notifications: {
+      status: () => ({
+        platform: "darwin" as const,
+        enabled: true,
+        onAgentSettled: true,
+        binaryPath: "/opt/homebrew/bin/terminal-notifier",
+        sshSession: false,
+        available: true,
+        hostBundleId: "com.mitchellh.ghostty",
+      }),
+      notifyApproval: () => () => {},
+    },
+  } as unknown as CommandServices;
+
+  setupCommands(pi, services);
+  await commands.get(COMMANDS.doctor)?.handler("", { cwd: "/workspace" });
+  assert.match(doctorOutput, /Notifications:\n- terminal-notifier available · \/opt\/homebrew\/bin\/terminal-notifier/);
+  assert.match(doctorOutput, /host app: com\.mitchellh\.ghostty/);
+});
