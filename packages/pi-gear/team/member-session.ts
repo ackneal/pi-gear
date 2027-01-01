@@ -1,4 +1,5 @@
 import { InProcessSubagentRunner, isToolAllowed, type TeamRun, type RetainedMemberSession, type SubagentSessionOptions } from "pi-rostrix";
+import type { PlanActivity } from "../context/state/activity.ts";
 import { createTeamBoardTools } from "./board-tools.ts";
 
 export function openTeamMemberSession(
@@ -6,9 +7,10 @@ export function openTeamMemberSession(
   run: TeamRun,
   options: Omit<SubagentSessionOptions, "customTools">,
   createSession?: ConstructorParameters<typeof InProcessSubagentRunner>[1],
+  plan?: PlanActivity,
 ): Promise<RetainedMemberSession> {
   const { agent } = options;
-  const customTools = Object.values(createTeamBoardTools(run, member))
+  const customTools = Object.values(createTeamBoardTools(run, member, plan))
     .filter(({ name }) => isToolAllowed(name, undefined, agent.deniedTools));
   const boardNames = customTools.map(({ name }) => name);
 

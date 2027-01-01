@@ -63,7 +63,7 @@ export async function setupExtension(
     }
   }
 
-  if (!child) setupTaskState(pi);
+  const plan = child ? undefined : setupTaskState(pi, execution.filesystem);
   setupPromptComposer(pi);
 
   setupThinkingDisplay(pi);
@@ -79,6 +79,7 @@ export async function setupExtension(
     config,
     execution.sandbox.controller,
     execution.frozenModes,
+    plan,
   );
   // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.
   pi.on("session_shutdown", async () => {

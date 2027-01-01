@@ -73,7 +73,7 @@ test("in-process child explicitly loads safety policies without host UI or recur
   assert.ok(child.handlers.has("tool_call"));
   assert.ok(child.handlers.has("user_bash"));
   assert.equal(child.commands.size, 0);
-  for (const tool of ["researcher", "worker", "reviewer", "request_command"]) {
+  for (const tool of ["researcher", "worker", "reviewer", "request_command", "plan_check"]) {
     assert.equal(child.tools.has(tool), false, tool);
   }
   assert.equal(process.env.PI_GEAR_CHILD, previous);

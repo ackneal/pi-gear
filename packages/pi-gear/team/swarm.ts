@@ -1,3 +1,4 @@
+import type { PlanFollowUp } from "../context/state/activity.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
@@ -37,6 +38,7 @@ export interface SwarmMemberInfo {
   readonly role: TeammateRole | "coordinator";
   readonly status: TeamMemberStatus;
   readonly usage?: TaskSnapshot["usage"];
+  readonly queued?: number;
 }
 
 export interface SwarmStatusSnapshot {
@@ -45,6 +47,7 @@ export interface SwarmStatusSnapshot {
   readonly members: readonly SwarmMemberInfo[];
   readonly workflow?: WorkflowSnapshot;
   readonly recentPosts: readonly BoardPost[];
+  readonly planFollowUps?: readonly PlanFollowUp[];
 }
 
 export interface SessionSwarmOptions {
@@ -147,11 +150,13 @@ export class SessionSwarm {
     const team: TeamSnapshot = this.run.snapshot();
     const members: SwarmMemberInfo[] = team.members.map((id) => {
       const usage = this.memberUsage.get(id);
+      const queued = this.run.pendingCount(id);
       return {
         id,
         role: parseTeammateRole(id) ?? "worker",
         status: team.memberStates[id] ?? "waiting",
         ...(usage ? { usage } : {}),
+        ...(queued ? { queued } : {}),
       };
     });
 
@@ -642,6 +647,10 @@ export class SessionSwarm {
       `You are teammate "${member}" (role: ${role}) on the shared team board.`,
       "Respond by calling team_board_post({ summary, detail, assign: [\"<next-member>\" | \"coordinator\"] }) when ready.",
     ];
+
+    if (deliveries.some(({ post }) => post.contextRef !== undefined)) {
+      lines.push("For each assignment with a contextRef, post its report or handoff separately and set replyTo to that assignment's sequence so it stays linked to the plan step.");
+    }
 
     const wf = this.workflow?.snapshot();
     if (wf && wf.status === "active" && wf.currentStage) {

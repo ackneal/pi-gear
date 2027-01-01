@@ -193,6 +193,17 @@ A teammate hands off by assigning the next member or `coordinator` in a board po
 
 Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules. Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
 
+## Fix and verify with a team
+
+For a failing session-expiry test:
+
+1. Use `task_state` to create a step whose `doneWhen` says that expired sessions are rejected and the targeted test passes. Start the optional `fix-verify` workflow with `team`.
+2. Assign a worker with `team_board_post`. Pass the reference from `task_state` as `planStep` and declare the files the worker expects to edit in `targetFiles`. Ask the worker to set `replyTo` to the assignment's post number when reporting or handing off the fix.
+3. Advance the workflow to verification. Before running the test or assigning a reviewer, call `plan_check` with `action: "begin"`, the `step` reference, workspace-relative `files` covering the source and test inputs, and a `check` name such as the test command. After the check, record `action: "record"`, `captureId`, `result`, and `summary`. Reuse the check name on a rerun. Gear compares the selected file contents and records the outcome supplied by the coordinator.
+4. Open `/gear:plan` to see what was delivered and what needs attention. Expand it for results and acceptance criteria. Use `/gear:team` for live teammates, queues, and recent posts. Both commands show the same plan follow-ups. Once the acceptance criterion is met, complete the step with `task_state`.
+
+On resume, linked handoffs still show as delivered. A passive progress update stays visible without counting as a handoff. An unfinished assignment without a linked delivery needs reassignment when its team is gone. Use the reassignment reference from `task_state show` as `team_board_post.reassign` and assign one teammate. The replacement inherits the step and clears the old reminder. Changed or unreadable check inputs need re-verification, even for a completed step. Gear never restarts those turns automatically. A completed plan with linked activity stays visible until you replace or clear it.
+
 ## Developer API
 
 ```ts

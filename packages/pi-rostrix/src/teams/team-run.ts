@@ -47,6 +47,7 @@ export interface BoardPostInput {
   readonly targetFiles?: readonly string[];
   readonly workItemId?: string;
   readonly replyTo?: number;
+  readonly contextRef?: string;
   readonly refs?: readonly string[];
 }
 
@@ -149,6 +150,14 @@ export class TeamRun {
     });
   }
 
+  pendingCount(member: string): number {
+    return this.turns?.pendingCount(member) ?? 0;
+  }
+
+  getPost(sequence: number): BoardPost | undefined {
+    return this.posts[sequence - 1];
+  }
+
   memberState(member: string): TeamMemberStatus | undefined {
     return this.memberStates.get(member);
   }
@@ -244,7 +253,10 @@ export class TeamRun {
     if (authorState === undefined) throw new Error(`Unknown team member: ${author}`);
     if (authorState === "retired") throw new Error(`Team member is retired: ${author}`);
 
-    const { summary, detail, workItemId, replyTo } = input;
+    const { summary, detail, workItemId, replyTo, contextRef } = input;
+    if (contextRef !== undefined && (typeof contextRef !== "string" || !contextRef.trim() || contextRef.length > 128)) {
+      throw new Error("Invalid board context reference");
+    }
     if (typeof summary !== "string" || !summary.trim() || summary.length > 500) throw new Error("A board summary must contain 1–500 characters");
     // JSON Schema maxLength counts Unicode code points, not UTF-16 code units.
     if (detail !== undefined && (typeof detail !== "string" || detail.length > MAX_BOARD_DETAIL_CHARS * 2 ||
@@ -292,6 +304,7 @@ export class TeamRun {
       ...(targetFiles !== undefined ? { targetFiles: Object.freeze(targetFiles) } : {}),
       ...(workItemId !== undefined ? { workItemId } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
+      ...(contextRef !== undefined ? { contextRef } : {}),
       ...(detailRef !== undefined ? { detailRef } : {}),
     });
     const append = () => {

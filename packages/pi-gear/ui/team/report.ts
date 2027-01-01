@@ -7,6 +7,10 @@ const MEMBER_ICON = {
   retired: "×",
 } as const;
 
+export function formatPlanFollowUps(snapshot: SwarmStatusSnapshot): string[] {
+  return snapshot.planFollowUps?.map(item => `#${item.step} ${item.label} · ${item.detail}`) ?? [];
+}
+
 export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
   const lines: string[] = [];
   const wf = snapshot.workflow;
@@ -20,9 +24,12 @@ export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
 
   const members = snapshot.members.map((member) => {
     const usage = formatUsage(member.usage);
-    return `${member.id} ${MEMBER_ICON[member.status]} ${member.status}${usage ? ` (${usage})` : ""}`;
+    return `${member.id} ${MEMBER_ICON[member.status]} ${member.status}${member.queued ? `, ${member.queued} queued` : ""}${usage ? ` (${usage})` : ""}`;
   });
   lines.push(`Members: ${members.join(", ")}`);
+
+  const followUps = formatPlanFollowUps(snapshot);
+  if (followUps.length) lines.push("Plan follow-ups", ...followUps.map(line => `  ${line}`));
 
   if (snapshot.recentPosts.length === 0) {
     lines.push("Board: no posts yet.");
@@ -33,7 +40,8 @@ export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
   for (const post of snapshot.recentPosts) {
     const targets = post.assign.length > 0 ? ` -> ${post.assign.join(", ")}` : "";
     const refNote = post.detailRef ? ` [ref: ${post.detailRef}]` : "";
-    lines.push(`  #${post.sequence} ${post.author}${targets}: ${post.summary}${refNote}`);
+    const step = post.contextRef ? ` [plan step ${post.contextRef}]` : "";
+    lines.push(`  #${post.sequence} ${post.author}${targets}: ${post.summary}${step}${refNote}`);
   }
 
   return lines.join("\n");

@@ -4,6 +4,7 @@ export function cloneTaskState(state: TaskState | undefined): TaskState | undefi
   if (state === undefined) return undefined;
 
   return {
+    ...(state.planId === undefined ? {} : { planId: state.planId }),
     goal: state.goal,
     steps: state.steps.map((step) => ({ ...step })),
     constraints: [...state.constraints],
@@ -28,7 +29,8 @@ export function isTaskStateSnapshot(value: unknown): value is TaskStateSnapshot 
 export function isTaskState(value: unknown): value is TaskState {
   if (
     !isRecord(value)
-    || !hasExactKeys(value, ["goal", "steps", "constraints", "findings"])
+    || !hasExactKeys(value, value.planId === undefined ? ["goal", "steps", "constraints", "findings"] : ["planId", "goal", "steps", "constraints", "findings"])
+    || (value.planId !== undefined && (typeof value.planId !== "string" || !/^[0-9a-f-]{36}$/.test(value.planId)))
     || !nonblank(value.goal)
     || !Array.isArray(value.steps)
     || value.goal.length > TASK_STATE_LIMITS.goal
