@@ -71,7 +71,8 @@ export class WorkspaceAutocompleteProvider implements AutocompleteProvider {
   ) {
     const selected = this.selections.get(item.value);
     if (selected && !item.label.endsWith("/")) {
-      void this.search.trackQuery(selected.query, selected.path);
+      // Selection must still work if the ranking service disconnected.
+      void this.search.trackQuery(selected.query, selected.path).catch(() => undefined);
     }
     return this.current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
   }

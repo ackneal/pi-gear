@@ -41,6 +41,13 @@ export function setupSandbox(
   options: SandboxSetupOptions = {},
 ): SandboxDiagnostics {
   if (!config.sandbox.enabled) {
+    if (options.child) {
+      pi.on("tool_call", (event) => {
+        if (event.toolName === "bash" && isReadOnlySession(pi, options)) {
+          return { block: true, reason: "Read-only teammates cannot run host Bash." };
+        }
+      });
+    }
     pi.on("session_start", (_event, ctx) => {
       if (ctx.hasUI) {
         ctx.ui.setStatus?.("gear:sandbox", "Sandbox disabled (host Bash)");

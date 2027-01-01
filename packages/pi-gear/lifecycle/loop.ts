@@ -15,11 +15,12 @@ export function setupLoopGuard(pi: ExtensionAPI): void {
     hardWarned = false;
   };
 
-  pi.on("turn_end", async () => {
+  pi.on("turn_end", async (event) => {
+    // Steering a final answer can start another model turn.
+    if (event.outcome !== "completed" || event.toolResults.length === 0) return;
     turns += 1;
 
-    // Second, firmer nudge at 25 turns. Still advisory: sendMessage stays out
-    // of the conversation and never impersonates the user.
+    // Second, firmer nudge at 25 turns.
     if (turns >= HARD_TURN_LIMIT && !hardWarned) {
       hardWarned = true;
       await pi.sendMessage({

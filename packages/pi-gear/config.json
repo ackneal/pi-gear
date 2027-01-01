@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/ackneal/pi-gear/main/config.schema.json",
+  "$schema": "https://raw.githubusercontent.com/ackneal/pi-gear/main/packages/pi-gear/config.schema.json",
   "version": 1,
   "sandbox": {
     "network": {
@@ -59,6 +59,10 @@
   },
   "filesystem": {
     "rules": [
+      {
+        "path": "~/.agents/skills",
+        "access": "read-only"
+      },
       {
         "path": "**/.env",
         "access": "deny"

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { LspClient } from "./client.ts";
+import { LspManager } from "./manager.ts";
 
 const fakeServer = String.raw`
 import { appendFileSync } from "node:fs";
@@ -38,6 +39,11 @@ process.stdin.on("data", (chunk) => {
       appendFileSync(log, message.method + (message.method === "textDocument/didOpen" ? ":" + message.params.textDocument.languageId : "") + "\n");
       send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: new URL("other.ts", uri).href, diagnostics: [] } });
       const text = message.params.textDocument.text ?? message.params.contentChanges?.[0]?.text;
+      if (text === "stale" || text === "clean") {
+        const version = message.params.textDocument.version - (text === "stale" ? 1 : 0);
+        send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, version, diagnostics: [] } });
+        continue;
+      }
       const line = text === "invalid" ? -1 : 1;
       setTimeout(() => send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [{ range: { start: { line, character: 2 }, end: { line: 1, character: 3 } }, severity: 1, code: "E1", message: "broken" }] } }), 25);
     }
@@ -77,8 +83,7 @@ test("LSP client starts lazily, reuses one process, navigates, and shuts down", 
     await client.sync(source);
     assert.equal(client.running, true);
     assert.notEqual(childEnvironment, process.env);
-    await client.waitForDiagnostics(source, 0, 1_000);
-    assert.equal(client.diagnosticsFor(source)[0]?.message, "broken");
+    assert.equal((await client.waitForDiagnostics(source, 1_000))[0]?.message, "broken");
 
     await client.sync(source);
     const definitions = await client.navigate("textDocument/definition", source, { line: 0, character: 1 }) as unknown[];
@@ -99,11 +104,10 @@ test("LSP client starts lazily, reuses one process, navigates, and shuts down", 
     assert.equal((client as unknown as { pending: Map<number, unknown> }).pending.size, 0);
 
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const revision = client.diagnosticsRevision(source);
     await writeFile(source, "invalid");
     await client.sync(source);
     await assert.rejects(
-      client.waitForDiagnostics(source, revision, 1_000),
+      client.waitForDiagnostics(source, 1_000),
       /Invalid LSP 3\.17 payload: publishDiagnostics\.params\.diagnostics\[0\]\.range\.start\.line/,
     );
 
@@ -120,6 +124,32 @@ test("LSP client starts lazily, reuses one process, navigates, and shuts down", 
     assert.match(events, /shutdown/);
   } finally {
     await client.shutdown();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("diagnostics reject stale notifications and timeouts, then report errors on a new file", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-gear-lsp-feedback-"));
+  const script = join(cwd, "server.mjs");
+  const source = join(cwd, "source.ts");
+  await writeFile(script, fakeServer);
+  const server = {
+    extensions: [".ts"],
+    languageIds: { ".ts": "typescript" },
+    command: [process.execPath, script, join(cwd, "server.log")],
+  };
+  const manager = new LspManager([server], cwd);
+  try {
+    await manager.primeDiagnostics("source.ts");
+    await writeFile(source, "broken");
+    assert.equal((await manager.changedDiagnostics("source.ts"))[0]?.message, "broken");
+
+    await writeFile(source, "stale");
+    await assert.rejects(manager.sync(source), /diagnostics timed out/);
+    await writeFile(source, "clean");
+    assert.deepEqual(await manager.sync(source), []);
+  } finally {
+    await manager.shutdown();
     await rm(cwd, { recursive: true, force: true });
   }
 });

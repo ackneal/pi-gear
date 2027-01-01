@@ -3,7 +3,7 @@ import { WORKER_SYSTEM_PROMPT } from "./worker/prompt.ts";
 import { mcpServerConfigs } from "../capabilities/mcp/adapter.ts";
 import type { McpCapabilitySpec } from "../capabilities/mcp/types.ts";
 import { researcherProfile } from "./researcher/profile.ts";
-import { capabilityToolNames } from "../team/process.ts";
+import { mcpToolName } from "../capabilities/index.ts";
 import type { SubagentProfile } from "../team/types.ts";
 import { REVIEWER_SYSTEM_PROMPT } from "./reviewer/prompt.ts";
 
@@ -37,6 +37,9 @@ export const WORKER_DEFINITION: AgentDefinition = {
 };
 
 function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
+  const toolNames = profile.capabilities.flatMap(capability => capability.kind === "builtin"
+    ? [capability.name]
+    : capability.tools.map(tool => mcpToolName(capability.id, tool.name)));
   const mcp = profile.capabilities.filter((capability): capability is McpCapabilitySpec => capability.kind === "mcp");
 
   return {
@@ -53,7 +56,7 @@ function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
       inherit: "user",
     },
     tools: {
-      allow: [...capabilityToolNames(profile.capabilities), "fff_*", "github_*", "exa_*"],
+      allow: [...toolNames, "fff_*", "github_*", "exa_*"],
     },
     mcpServers: mcpServerConfigs(mcp),
     subagents: {
@@ -69,7 +72,7 @@ function createResearcherDefinition(profile: SubagentProfile): AgentDefinition {
   };
 }
 
-export const REVIEWER_DEFINITION: AgentDefinition = {
+export const REVIEWER_DEFINITION = {
   id: "gear:reviewer",
   label: "Gear Reviewer",
   description: "Focused read-only code reviewer.",
@@ -97,8 +100,15 @@ export const REVIEWER_DEFINITION: AgentDefinition = {
   extensions: {
     inherit: "user",
   },
-};
+} satisfies AgentDefinition;
 
-export function builtinAgentDefinitions(profile = researcherProfile): readonly AgentDefinition[] {
-  return [WORKER_DEFINITION, createResearcherDefinition(profile), REVIEWER_DEFINITION];
+export function builtinAgentDefinitions(profile = researcherProfile, sandboxEnabled = true): readonly AgentDefinition[] {
+  const reviewer = sandboxEnabled ? REVIEWER_DEFINITION : {
+    ...REVIEWER_DEFINITION,
+    tools: {
+      allow: REVIEWER_DEFINITION.tools.allow.filter(name => name !== "bash"),
+      deny: [...REVIEWER_DEFINITION.tools.deny, "bash"],
+    },
+  };
+  return [WORKER_DEFINITION, createResearcherDefinition(profile), reviewer];
 }

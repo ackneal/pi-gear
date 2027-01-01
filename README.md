@@ -48,19 +48,14 @@ pi-gear loads policy from:
 
 More precisely, it uses `<PI_CODING_AGENT_DIR>/gear/config.json`. If that file does not exist, the repository's [`config.json`](packages/pi-gear/config.json) is used as the default and copyable example. An invalid user config fails closed; pi-gear does not silently fall back to defaults.
 
-Start a user config from `config.json` and retain its schema reference for editor validation, autocomplete, and tooltips:
+Copy the **complete** [bundled config](packages/pi-gear/config.json) to the user config path before editing it. From the repository root, run the following to create a new file without replacing an existing one.
 
-```json
-{
-  "$schema": "https://raw.githubusercontent.com/ackneal/pi-gear/main/packages/pi-gear/config.schema.json",
-  "version": 1,
-  "sandbox": {
-    "enabled": true,
-    "network": { "strictAllowlist": false, "rules": [] }
-  },
-  "filesystem": { "rules": [] }
-}
+```sh
+gear_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/gear"
+mkdir -p "$gear_dir" && cp -n packages/pi-gear/config.json "$gear_dir/config.json"
 ```
+
+The user file replaces the bundled policy. Empty rule arrays remove the bundled sensitive-file and network rules. The examples below are fragments. Edit the corresponding fields in your copy and keep existing rules and risk domains. Compare your file with the bundled version after updates.
 
 `$schema` is optional metadata and does not affect runtime behavior. Unknown fields and invalid values are rejected. The complete contract is in [`config.schema.json`](packages/pi-gear/config.schema.json).
 
@@ -104,13 +99,15 @@ To intentionally use Pi's normal host Bash:
 }
 ```
 
-With sandboxing disabled, pi-gear does not initialize Sandbox Runtime or replace Pi's Bash behavior. **Bash commands execute directly on the host.** Each new interactive session shows one warning; headless sessions do not prompt. Filesystem guards for Pi's `read`, `edit`, and `write` tools and all other pi-gear capabilities remain active.
+With sandboxing disabled, pi-gear does not initialize Sandbox Runtime or replace Pi's Bash behavior. **Bash commands execute directly on the host.** Each new interactive session shows one warning; headless sessions do not prompt. Filesystem guards for Pi's `read`, `edit`, and `write` tools remain active. Read-only teammates lose Bash access. Ask the coordinator to run checks that require a shell.
 
 ## Filesystem and network policy
 
 Filesystem selectors may be workspace-relative, absolute, or begin with `~/`. Access is `deny`, `read-only`, or `read-write`; more restrictive matching rules take precedence. A rule with `"follow": true` also authorizes the symlink-resolved target, while explicit target deny rules still win.
 
-Outside-workspace file-tool access requires confirmation in interactive sessions and is denied in headless sessions. Sensitive credential paths are denied by the bundled policy. Review policy changes before use.
+The bundled file policy permits read-only access to global skills under `~/.agents/skills`. To enable this in an existing policy, append `{ "path": "~/.agents/skills", "access": "read-only" }` to `filesystem.rules`. This does not grant access to symlink targets outside the directory. Add a separate read-only rule for a trusted target if needed. Skill discovery alone does not grant file access.
+
+Unapproved outside-workspace file-tool access requires confirmation in interactive sessions and is denied in headless sessions. Sensitive credential paths are denied by the bundled policy. Review policy changes before use.
 
 Network rules live under `sandbox.network` and use a DNS host, optional wildcard subdomain, and optional port:
 
@@ -163,6 +160,7 @@ Each extension may belong to only one server. `languageIds` must map every confi
 - **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
+- **`/gear:agents`** — select the active agent.
 - **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
 - **`task_state`** — manages a goal, outcome steps, constraints, and decision-relevant findings.
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.

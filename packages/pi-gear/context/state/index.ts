@@ -167,7 +167,6 @@ export function setupTaskState(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     configureOutputPadding(pi);
-    if (ctx.hasUI && ctx.mode === "tui") ctx.ui.setWidget("pi-gear.plan", undefined);
     reconstruct(ctx);
   });
   pi.on("session_tree", (_event, ctx) => reconstruct(ctx));
@@ -177,11 +176,12 @@ export function setupTaskState(pi: ExtensionAPI): void {
     persistIfChanged(ctx);
   });
 
-  pi.on("agent_settled", (_event, ctx) => {
+  pi.on("agent_settled", () => {
     if (state === undefined || !isComplete(state)) return;
 
+    // Each completed plan has a newer tool result than any prior clear entry.
     state = undefined;
-    persistIfChanged(ctx);
+    pi.appendEntry(TASK_STATE_ENTRY, snapshotTaskState(state));
   });
   pi.registerMessageRenderer<ReturnType<typeof snapshotTaskState>>("pi-gear.plan", (message, options, theme) =>
     new PlanSnapshotComponent(message.details?.state ?? undefined, options.expanded, theme));

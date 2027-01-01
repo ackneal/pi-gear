@@ -15,6 +15,7 @@ test("LSP 3.17 diagnostics parser accepts the supported standard subset", () => 
     diagnostics: [{ range, severity: 1, code: 2322, source: "typescript", message: "broken", data: null }],
   }), {
     uri: "file:///workspace/source.ts",
+    version: 1,
     diagnostics: [{ range, severity: 1, code: 2322, source: "typescript", message: "broken" }],
   });
 });

@@ -111,3 +111,15 @@ test("FFF autocomplete discards a search aborted while it is in flight", async (
   assert.equal(await pending, null);
   assert.equal(fallbackCalls, 0);
 });
+
+test("FFF completion survives a disconnected ranking service", async () => {
+  const search = {
+    mixedSearch: async () => ({ items: [{ type: "file", item: { relativePath: "index.ts" } }] }),
+    trackQuery: async () => { throw new Error("disconnected"); },
+  } as unknown as WorkspaceSearch;
+  const provider = new WorkspaceAutocompleteProvider(fallback, search);
+  const result = await provider.getSuggestions(["@ind"], 0, 4, { signal: new AbortController().signal });
+  const item = result!.items[0]!;
+  assert.deepEqual(provider.applyCompletion(["@ind"], 0, 4, item, "@ind").lines, [item.value]);
+  await new Promise((resolve) => setImmediate(resolve));
+});

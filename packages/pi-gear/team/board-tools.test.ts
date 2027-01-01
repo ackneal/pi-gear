@@ -11,17 +11,15 @@ function setup() {
   return { run, other, tools };
 }
 
-test("lists summary records newest first, filtered and paginated within the bound run", async () => {
+test("lists summary records newest first, paginated within the bound run", async () => {
   const { run, other, tools: { list } } = setup();
-  const { id } = run.addWork({ title: "Review" });
-  const first = run.post("lead", { summary: "First", workItemId: id });
-  const latest = run.post("lead", { summary: "Latest", detail: "Hidden detail", workItemId: id });
-  run.post("lead", { summary: "Unrelated" });
+  const first = run.post("lead", { summary: "First" });
+  const latest = run.post("lead", { summary: "Latest", detail: "Hidden detail" });
   other.post("lead", { summary: "Another run" });
 
   for (const { input, expected } of [
-    { input: { workItemId: id, limit: 1 }, expected: [latest] },
-    { input: { workItemId: id, cursor: latest.sequence, limit: 1 }, expected: [first] },
+    { input: { limit: 1 }, expected: [latest] },
+    { input: { cursor: latest.sequence, limit: 1 }, expected: [first] },
   ]) {
     const result = await list.execute("call", input);
     assert.deepEqual(JSON.parse(result.content[0]!.text), expected);
@@ -43,10 +41,9 @@ test("reads detail refs only from the bound run without resolving evidence refs"
 
 test("posts under the bound identity and forwards board fields without interpreting refs", async () => {
   const { run, other, tools: { post } } = setup();
-  const { id } = run.addWork({ title: "Review" });
-  const parent = run.post("lead", { summary: "Request", workItemId: id });
+  const parent = run.post("lead", { summary: "Request" });
   const input = {
-    summary: "Done", detail: "Findings", assign: ["lead"], targetFiles: ["src/app.ts"], workItemId: id,
+    summary: "Done", detail: "Findings", assign: ["lead"], targetFiles: ["src/app.ts"],
     replyTo: parent.sequence, refs: [" file:///opaque#fragment ", "run:opaque"],
   };
 
@@ -58,7 +55,6 @@ test("posts under the bound identity and forwards board fields without interpret
   assert.equal(saved?.summary, input.summary);
   assert.deepEqual(saved?.assign, input.assign);
   assert.deepEqual(saved?.targetFiles, input.targetFiles);
-  assert.equal(saved?.workItemId, id);
   assert.equal(saved?.replyTo, parent.sequence);
   assert.deepEqual(saved?.refs, input.refs);
   assert.equal(run.readDetail(saved!.detailRef!), input.detail);
@@ -91,7 +87,7 @@ test("board detail uses the same character limit in the schema and runtime", asy
   }
 });
 
-test("tool schemas reject caller-supplied author and runId", () => {
+test("tool schemas reject caller-supplied author, runId and unsupported workItemId", () => {
   const { tools } = setup();
   for (const [schema, input] of [
     [tools.list.parameters, {}],
@@ -99,7 +95,7 @@ test("tool schemas reject caller-supplied author and runId", () => {
     [tools.post.parameters, { summary: "Update" }],
   ] as const) {
     assert.equal(Check(schema, input), true);
-    for (const key of ["author", "runId"]) {
+    for (const key of ["author", "runId", "workItemId"]) {
       assert.equal(Check(schema, { ...input, [key]: "spoofed" }), false, key);
     }
   }

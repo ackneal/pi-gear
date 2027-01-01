@@ -106,4 +106,3 @@ export interface SubagentPresentation { activity?: { starting?: string; complete
 export interface SubagentProfile { id: string; label: string; description: string; systemPrompt: string; capabilities: readonly CapabilitySpec[]; presentation?: SubagentPresentation; }
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export interface ModelSelection { model?: string; thinkingLevel?: ThinkingLevel; }
-export interface RunSubagentOptions { task: string; profile: SubagentProfile; modelSelection?: ModelSelection; signal?: AbortSignal; onUpdate: (run: TaskSnapshot) => void; }

@@ -256,6 +256,30 @@ test("completion deactivates only after settlement and persists one versioned nu
   assert.equal(harness.appended.length, 1);
 });
 
+test("each completed plan stays cleared after restoring the same branch", async () => {
+  const harness = createHarness();
+  setupTaskState(harness.pi);
+  for (const goal of ["First", "Second"]) {
+    const actions = [
+      { action: "set_plan", goal, steps: [{ outcome: goal, doneWhen: "Verified" }] },
+      { action: "update_step", id: 1, status: "done" },
+    ];
+    for (const action of actions) {
+      const result = await harness.tool!.execute("call", action, undefined, undefined, harness.ctx);
+      harness.branch.push(toolResult("task_state", result.details));
+    }
+    const before = harness.appended.length;
+    harness.agentSettled!({} as never, harness.ctx);
+    for (const entry of harness.appended.slice(before)) harness.branch.push({ type: "custom", ...entry });
+  }
+
+  for (const restore of [harness.sessionTree!, harness.sessionStart!]) {
+    restore({} as never, harness.ctx);
+    const result = await harness.tool!.execute("call", { action: "show" }, undefined, undefined, harness.ctx);
+    assert.equal(result.details.state, null);
+  }
+});
+
 test("replanning preserves knowledge for active and completed plans", () => {
   const active = applyAction(undefined, { ...plan, constraints: ["Keep scope narrow"] }).state!;
   const informed = applyAction(active, { action: "add_finding", finding: "Keep evidence" }).state!;
@@ -444,7 +468,7 @@ test("plan command registration and detached snapshots are independent of ambien
       harness.sessionStart!({}, harness.ctx);
       if (populated) await harness.tool!.execute("set", plan, undefined, undefined, harness.ctx);
       assert.equal(harness.commands.has("gear:plan"), !child);
-      assert.deepEqual(harness.widgetCalls, [{ key: "pi-gear.plan", content: undefined, options: undefined }]);
+      assert.deepEqual(harness.widgetCalls, []);
       if (child) {
         assert.deepEqual(harness.messages, []);
         continue;
@@ -468,7 +492,7 @@ test("plan command registration and detached snapshots are independent of ambien
         assert.equal(component.render(100).join("\n"), before);
         assert.deepEqual(message.details, saved);
       }
-      assert.deepEqual(harness.widgetCalls, [{ key: "pi-gear.plan", content: undefined, options: undefined }]);
+      assert.deepEqual(harness.widgetCalls, []);
     }
   } finally {
     if (previous === undefined) delete process.env.PI_GEAR_CHILD;

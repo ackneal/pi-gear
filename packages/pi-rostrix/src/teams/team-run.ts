@@ -165,17 +165,26 @@ export class TeamRun {
   }
 
   retireMember(member: string): void {
-    this.requireOpen();
-    if (member === this.hostMember) throw new Error(`Cannot retire host member: ${member}`);
-    const existing = this.memberStates.get(member);
-    if (existing === undefined) throw new Error(`Unknown team member: ${member}`);
-    if (existing === "retired") return;
+    this.retireMembers([member]);
+  }
 
-    this.memberStates.set(member, "retired");
-    this.turns?.retireMember(member);
-    if (this.onRetire) {
+  retireMembers(members: readonly string[]): void {
+    this.requireOpen();
+    const pending = new Set<string>();
+    for (const member of members) {
+      if (member === this.hostMember) throw new Error(`Cannot retire host member: ${member}`);
+      const existing = this.memberStates.get(member);
+      if (existing === undefined) throw new Error(`Unknown team member: ${member}`);
+      if (existing !== "retired") pending.add(member);
+    }
+    if (pending.size === 0) return;
+
+    // Abort callbacks must see the entire batch as retired.
+    for (const member of pending) this.memberStates.set(member, "retired");
+    for (const member of pending) {
+      this.turns?.retireMember(member);
       try {
-        const result = this.onRetire(member);
+        const result = this.onRetire?.(member);
         if (result !== undefined) void Promise.resolve(result).catch(() => {});
       } catch {
         // Retire cleanup failure must not prevent state transition.

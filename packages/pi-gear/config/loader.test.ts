@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import type { ExtensionConfig } from "./types.ts";
+import { parseExtensionConfig } from "./parse.ts";
+import { evaluateFilesystem } from "../execution/policy/filesystem.ts";
 
 const loadFrom = async (agentDir: string): Promise<ExtensionConfig> => {
   const loaderUrl = new URL("./loader.ts", import.meta.url).href;
@@ -167,4 +169,23 @@ test("appendAllowedFilesystemRule refuses to overwrite an existing explicit deny
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
+});
+
+test("bundled onboarding policy protects sensitive files and permits global skill reads only", async () => {
+  const raw = JSON.parse(await readFile(new URL("../config.json", import.meta.url), "utf8"));
+  const schema = JSON.parse(await readFile(new URL("../config.schema.json", import.meta.url), "utf8"));
+  assert.equal(raw.$schema, schema.$id);
+  assert.match(raw.$schema, /\/packages\/pi-gear\/config\.schema\.json$/);
+  const config = parseExtensionConfig(raw);
+  const cwd = join(tmpdir(), "gear-workspace");
+  for (const file of ["SKILL.md", "references/guide.md"]) {
+    const path = join(homedir(), ".agents/skills/example", file);
+    assert.equal(evaluateFilesystem(config, cwd, path, "read"), "allow");
+    assert.equal(evaluateFilesystem(config, cwd, path, "write"), "deny");
+  }
+  assert.equal(evaluateFilesystem(config, cwd, join(homedir(), ".agents/other"), "read"), "ask");
+  assert.equal(evaluateFilesystem(config, cwd, join(homedir(), ".agents/skills/example/.env"), "read"), "deny");
+  assert.equal(evaluateFilesystem(config, cwd, join(cwd, ".env"), "read"), "deny");
+  assert.ok(config.sandbox.network.rules.some(rule => rule.access === "deny"));
+  assert.ok(config.sandbox.network.riskDomains?.length);
 });

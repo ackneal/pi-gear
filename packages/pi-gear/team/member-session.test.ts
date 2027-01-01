@@ -3,22 +3,23 @@ import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { InProcessSubagentRunner, SubagentSessionOptions } from "pi-rostrix";
-import { openTeamMemberSession, startTeamRun } from "./member-session.ts";
+import { openTeamMemberSession } from "./member-session.ts";
+import { SessionSwarm } from "./swarm.ts";
 
 test("closing before the member opener runs does not allocate a session", async () => {
   const opened: string[] = [];
-  const team = startTeamRun({
-    goal: "Investigate output", members: ["a"], coordinator: "a",
+  const team = new SessionSwarm({
     async openMember(member) {
       opened.push(member);
       throw new Error("Unexpected session open");
     },
   });
 
-  await team.close();
+  team.currentRun().post("coordinator", { summary: "Investigate output", assign: ["worker-a"] });
+  await team.dispose();
 
   assert.deepEqual(opened, []);
-  assert.equal(team.run.snapshot().status, "closed");
+  assert.equal(team.currentRun().snapshot().status, "closed");
 });
 
 test("a team uses one session per member across board handoffs and closes both sessions", async (t) => {
@@ -32,9 +33,8 @@ test("a team uses one session per member across board handoffs and closes both s
     deniedSkills: [], mcpServers: {}, subagents: { maxDepth: 0, maxConcurrent: 0 },
     supervision: { wakeOn: new Set() },
   };
-  const team = startTeamRun({
-    goal: "Investigate output", members: ["a", "b", "idle"], coordinator: "a",
-    openMember(member, run, signal) {
+  const team = new SessionSwarm({
+    openMember(member, _role, run, signal) {
       const createSession: NonNullable<ConstructorParameters<typeof InProcessSubagentRunner>[1]> = async (options) => {
         const policy = options.resourceLoader!.getExtensions().extensions.at(-1)!.handlers.get("tool_call")![0]!;
         assert.deepEqual(options.customTools?.map(({ name }) => name), ["team_board_list", "team_board_post"]);
@@ -54,8 +54,8 @@ test("a team uses one session per member across board handoffs and closes both s
           subscribe: () => () => {},
           async prompt(text) {
             turns.push([member, text]);
-            const input = member === "b" ? { summary: "Trace ready", detail: "Output before exit", assign: ["a"] }
-              : turns.length === 1 ? { summary: "Need evidence", assign: ["b"] } : undefined;
+            const input = member === "worker-b" ? { summary: "Trace ready", detail: "Output before exit", assign: ["worker-a"] }
+              : turns.length === 1 ? { summary: "Need evidence", assign: ["worker-b"] } : undefined;
             if (input) await post.execute("call", input, signal, undefined, {} as ExtensionToolContext);
           },
           async abort() {},
@@ -66,13 +66,14 @@ test("a team uses one session per member across board handoffs and closes both s
       return openTeamMemberSession(member, run, { agent, signal }, createSession);
     },
   });
-  t.after(() => team.close());
+  t.after(() => team.dispose());
+  team.currentRun().post("coordinator", { summary: "Investigate output", assign: ["worker-a"] });
   await setImmediate();
-  assert.deepEqual(opened, ["a", "b"]);
-  assert.deepEqual(turns.map(([member]) => member), ["a", "b", "a"]);
+  assert.deepEqual(opened, ["worker-a", "worker-b"]);
+  assert.deepEqual(turns.map(([member]) => member), ["worker-a", "worker-b", "worker-a"]);
   assert.match(turns[2]![1], /Output before exit/);
   assert.doesNotMatch(turns[2]![1], /Need evidence/);
-  await team.close();
-  assert.deepEqual(closed.sort(), ["a", "b"]);
-  assert.equal(team.run.snapshot().status, "closed");
+  await team.dispose();
+  assert.deepEqual(closed.sort(), ["worker-a", "worker-b"]);
+  assert.equal(team.currentRun().snapshot().status, "closed");
 });

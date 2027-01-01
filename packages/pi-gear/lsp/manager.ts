@@ -129,15 +129,14 @@ export class LspManager {
     const config = this.match(absolute);
     if (!config) throw new Error(`No language server configured for ${extname(absolute) || "this file"}`);
     return this.withClient(config, async (client) => {
-      const revision = client.diagnosticsRevision(absolute);
       await client.sync(absolute);
-      await client.waitForDiagnostics(absolute, revision);
-      return normalizeDiagnostics(absolute, this.cwd, client.diagnosticsFor(absolute));
+      return normalizeDiagnostics(absolute, this.cwd, await client.waitForDiagnostics(absolute));
     });
   }
 
   async primeDiagnostics(path: string): Promise<void> {
-    const diagnostics = await this.sync(path);
+    this.clearDiagnosticsBaseline(path);
+    const diagnostics = await this.syncDiagnosticPath(path);
     this.diagnosticsBeforeEdit.set(resolve(this.cwd, path), new Set(diagnostics.map(diagnosticKey)));
   }
 
@@ -161,7 +160,8 @@ export class LspManager {
     try {
       return await this.sync(path);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      const cause = error as NodeJS.ErrnoException;
+      if (cause.code === "ENOENT" && cause.syscall === "open" && cause.path === resolve(this.cwd, path)) return [];
       throw error;
     }
   }

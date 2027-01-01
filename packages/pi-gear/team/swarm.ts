@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { normalizeToolPath } from "../execution/filesystem/paths.ts";
 import type { AgentSessionEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_STALL_TIMEOUT_MS,
@@ -240,12 +242,8 @@ export class SessionSwarm {
 
   retire(members: readonly string[]): readonly string[] {
     this.requireActive();
-    const retired: string[] = [];
-    for (const member of members) {
-      this.run.retireMember(member);
-      retired.push(member);
-    }
-    return retired;
+    this.run.retireMembers(members);
+    return [...new Set(members)];
   }
 
   async reset(goal?: string): Promise<SwarmStatusSnapshot> {
@@ -345,6 +343,9 @@ export class SessionSwarm {
     const closingSessions = this.closingSessions;
     const activeWorkerScopes = this.activeWorkerScopes;
     const runSignal = this.runController.signal;
+    // TeamRun freezes the validated target array into the committed post.
+    // Keep its exact reservation keys across validation and publication.
+    const reservations = new WeakMap<readonly string[], readonly string[]>();
     const run = new TeamRun(
       {
         goal,
@@ -354,7 +355,8 @@ export class SessionSwarm {
         validatePost: ({ author, assign, targetFiles }) => {
           this.workflow?.validateHandoff(author, assign);
           if (targetFiles && targetFiles.length > 0) {
-            this.validateWorkerWriteScope(activeWorkerScopes, assign, targetFiles);
+            const keys = this.validateWorkerWriteScope(activeWorkerScopes, assign, targetFiles);
+            if (keys) reservations.set(targetFiles, keys);
           }
         },
       },
@@ -391,8 +393,9 @@ export class SessionSwarm {
 
     this.run = run;
     this.unsubscribeRun = run.subscribe((_snapshot, post) => {
-      if (post?.targetFiles && post.targetFiles.length > 0) {
-        this.recordWorkerWriteScope(run, activeWorkerScopes, post);
+      if (post?.targetFiles) {
+        const keys = reservations.get(post.targetFiles);
+        if (keys) this.recordWorkerWriteScope(run, activeWorkerScopes, post, keys);
       }
       this.emit();
     });
@@ -402,7 +405,7 @@ export class SessionSwarm {
     activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
     assign: readonly string[],
     targetFiles: readonly string[],
-  ): void {
+  ): readonly string[] | undefined {
     const assignedWorkers = assign.filter((member) => parseTeammateRole(member) === "worker");
     if (assignedWorkers.length === 0) return;
     if (assignedWorkers.length > 1) {
@@ -415,16 +418,18 @@ export class SessionSwarm {
       if (otherWorker === targetWorker) continue;
       for (const scope of scopesBySeq.values()) {
         if (fileScopesOverlap(normalized, scope.files)) {
-          throw new Error(`Target files overlap with active worker ${otherWorker}: ${scope.files.join(", ")}`);
+          throw new Error(`Target files overlap with active worker ${otherWorker}`);
         }
       }
     }
+    return normalized;
   }
 
   private recordWorkerWriteScope(
     run: TeamRun,
     activeWorkerScopes: Map<string, Map<number, WorkerWriteScope>>,
     post: BoardPost,
+    normalized: readonly string[],
   ): void {
     if (!post.targetFiles || post.targetFiles.length === 0) return;
     const assignedWorkers = post.assign.filter((member) => parseTeammateRole(member) === "worker");
@@ -433,7 +438,6 @@ export class SessionSwarm {
     const worker = assignedWorkers[0]!;
     if (run.memberState(worker) === "retired") return;
 
-    const normalized = normalizeTargetFiles(post.targetFiles, this.cwd());
     let scopes = activeWorkerScopes.get(worker);
     if (!scopes) {
       scopes = new Map();
@@ -783,7 +787,53 @@ function toHostNotification({ post, detail }: BoardDelivery): HostNotification {
 }
 
 function normalizeTargetFiles(targetFiles: readonly string[], cwd: string): readonly string[] {
-  return targetFiles.map((file) => resolve(cwd, file));
+  const keys = new Set<string>();
+  for (const file of targetFiles) {
+    const lexical = normalizeToolPath(file, cwd);
+    keys.add(lexical);
+    let path = lexical;
+    const missing: string[] = [];
+    for (;;) {
+      // Follow live links through the OS, preserving the order of symlinks and "..".
+      // Only ENOENT counts as missing. ENOTDIR, ELOOP and access errors reject the post.
+      const stat = statSync(path, { throwIfNoEntry: false, bigint: true });
+      if (!stat) {
+        const parent = dirname(path);
+        if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+          const target = readlinkSync(path);
+          path = isAbsolute(target) ? target : parent + sep + target;
+          continue;
+        }
+        const name = basename(path);
+        if (parent === path || name === "..") throw new Error(`Cannot resolve target file: ${file}`);
+        missing.unshift(name);
+        path = parent;
+        continue;
+      }
+
+      // Resolve the existing ancestor before appending a not-yet-created suffix.
+      const ancestor = realpathSync.native(path);
+      const canonical = resolve(ancestor, ...missing);
+      keys.add(isCaseInsensitive(ancestor) ? canonical.normalize("NFC").toLowerCase() : canonical);
+      if (!missing.length && stat.isFile()) keys.add(`inode:${stat.dev}:${stat.ino}`);
+      break;
+    }
+  }
+  return [...keys];
+}
+
+// Probe an existing name without creating files, including on case-sensitive APFS.
+function isCaseInsensitive(path: string): boolean {
+  for (let current = path; current !== dirname(current); current = dirname(current)) {
+    const name = basename(current);
+    const alternate = name.replace(/[a-zA-Z]/, (c) => c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase());
+    if (alternate === name) continue;
+    const other = lstatSync(resolve(dirname(current), alternate), { throwIfNoEntry: false, bigint: true });
+    if (!other) return false;
+    const original = lstatSync(current, { bigint: true });
+    return original.dev === other.dev && original.ino === other.ino;
+  }
+  return process.platform === "darwin" || process.platform === "win32";
 }
 
 function collectMemberTurnPosts(run: TeamRun, member: string, afterSequence: number): BoardPost[] {

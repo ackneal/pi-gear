@@ -162,3 +162,20 @@ test("setupExecution preserves inherited frozenModes for child sessions and scop
     }
   }
 });
+
+test("read-only children block host Bash even when another extension supplies the tool", () => {
+  let check: ((event: { toolName: string }) => unknown) | undefined;
+  const pi = {
+    on(event: string, handler: typeof check) {
+      if (event === "tool_call") check = handler;
+    },
+  } as unknown as ExtensionAPI;
+  setupSandbox(pi, {
+    version: 1,
+    sandbox: { enabled: false, network: { rules: [], strictAllowlist: false } },
+    filesystem: { rules: [] },
+  }, { child: true, readOnly: true });
+  assert.ok(check);
+  assert.equal(check({ toolName: "read" }), undefined);
+  assert.deepEqual(check({ toolName: "bash" }), { block: true, reason: "Read-only teammates cannot run host Bash." });
+});
