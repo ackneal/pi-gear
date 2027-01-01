@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { RetainedMemberSession, TeamRun } from "pi-rostrix";
+import { SessionSwarm } from "../../team/swarm.ts";
 import {
+  aggregateSessionMetrics,
   attachSessionMetrics,
   computeCriticalPathMs,
   measureContentBytes,
+  observeAgentSessionEvent,
+  observeRetryEvent,
+  SessionMetricsCollector,
   SessionMetricsObserver,
 } from "./metrics.ts";
 import {
@@ -688,4 +694,416 @@ test("computeCriticalPathMs merges overlapping and disjoint intervals", () => {
     ]),
     210,
   );
+});
+
+test("aggregateSessionMetrics merges overlapping Main and child wall time, weighted cache hit rate, retries, and tool breakdowns without double-counting", () => {
+  const mainObs = new SessionMetricsObserver({
+    identity: { sessionId: "sess-main", branchId: "leaf-1", runId: "run-1", memberId: "coordinator", role: "coordinator" },
+    cacheSupported: true,
+  });
+  mainObs.onAgentStart(0);
+  mainObs.onTurnStart(0);
+  mainObs.onToolExecutionStart({ toolCallId: "m-1", toolName: "team_board_post" }, 10);
+  mainObs.onToolResult({ toolCallId: "m-1", toolName: "team_board_post", content: [{ type: "text", text: "posted" }] });
+  mainObs.onToolExecutionEnd({ toolCallId: "m-1", toolName: "team_board_post", isError: false, durationMs: 5 }, 15);
+  mainObs.onUsage({ input: 500, output: 100, cacheRead: 500, cacheWrite: 0, cost: { total: 0.05 } }, "assistant");
+  mainObs.onTurnEnd(false, 100);
+  mainObs.onAgentEnd(100);
+
+  const worker1 = new SessionMetricsObserver({
+    identity: { runId: "run-1", memberId: "worker-1", workId: "work-a", role: "worker" },
+    cacheSupported: true,
+  });
+  worker1.onAgentStart(20);
+  worker1.onTurnStart(20);
+  worker1.onRetryStart();
+  worker1.onRetryEnd(true);
+  worker1.onToolExecutionStart({ toolCallId: "w1-1", toolName: "codemode" }, 30);
+  worker1.onToolExecutionStart({ toolCallId: "w1-1/1", toolName: "read", parentToolCallId: "w1-1" }, 35);
+  worker1.onToolResult({ toolCallId: "w1-1/1", toolName: "read", parentToolCallId: "w1-1", content: [{ type: "text", text: "file-body" }] });
+  worker1.onToolExecutionEnd({ toolCallId: "w1-1/1", toolName: "read", parentToolCallId: "w1-1", isError: false, durationMs: 12 }, 47);
+  worker1.onToolResult({ toolCallId: "w1-1", toolName: "codemode", content: [{ type: "text", text: "ok" }] });
+  worker1.onToolExecutionEnd({ toolCallId: "w1-1", toolName: "codemode", isError: false, durationMs: 25 }, 55);
+  worker1.onUsage({ input: 200, output: 80, cacheRead: 800, cacheWrite: 0, cost: { total: 0.03 } }, "assistant");
+  worker1.onTurnEnd(false, 160);
+  worker1.onAgentEnd(160);
+
+  const worker2 = new SessionMetricsObserver({
+    identity: { runId: "run-1", memberId: "worker-2", workId: "work-b", role: "worker" },
+    cacheSupported: true,
+  });
+  worker2.onAgentStart(50);
+  worker2.onTurnStart(50);
+  worker2.onRetryStart();
+  worker2.onRetryEnd(false);
+  worker2.onToolExecutionStart({ toolCallId: "w2-1", toolName: "read" }, 60);
+  worker2.onToolResult({ toolCallId: "w2-1", toolName: "read", content: [{ type: "text", text: "blocked" }] });
+  worker2.onToolExecutionEnd({ toolCallId: "w2-1", toolName: "read", isError: true }, 70);
+  worker2.onUsage({ input: 1000, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 0.02 } }, "assistant");
+  worker2.onCompaction();
+  worker2.onTurnEnd(true, 120);
+  worker2.onAgentEnd(120);
+
+  const aggregated = aggregateSessionMetrics({
+    main: mainObs.snapshot(100),
+    children: [worker1.snapshot(160), worker2.snapshot(120)],
+  });
+
+  // Main [0, 100], worker1 [20, 160], worker2 [50, 120] -> merged wallTime is 160ms, cumulative is 100+140+70=310ms
+  assert.equal(aggregated.wallTimeMs, 160);
+  assert.equal(aggregated.cumulativeWallTimeMs, 310);
+  assert.equal(aggregated.sessionCount, 3);
+  assert.equal(aggregated.turns, 3);
+  assert.equal(aggregated.abortedTurns, 1);
+  assert.equal(aggregated.retries, 2);
+  assert.equal(aggregated.failedRetries, 1);
+  assert.equal(aggregated.compactions, 1);
+  assert.equal(aggregated.tools.outerTotal, 3);
+  assert.equal(aggregated.tools.outerErrors, 1);
+  assert.equal(aggregated.tools.outerBlocked, 1);
+  assert.equal(aggregated.tools.nestedTotal, 1);
+  assert.equal(aggregated.tools.byTool.team_board_post?.calls, 1);
+  assert.equal(aggregated.tools.byTool.codemode?.calls, 1);
+  assert.equal(aggregated.tools.byTool.read?.errors, 1);
+  assert.equal(aggregated.tools.byNestedTool.read?.calls, 1);
+  // Weighted cache hit rate: read=(500+800+0)=1300 / prompt=(1000+1000+1000)=3000 -> 43.333...%
+  assert.ok(Math.abs((aggregated.usage.cacheHitRate ?? 0) - (1300 / 3000) * 100) < 1e-9);
+  assert.ok(Math.abs(aggregated.usage.cost - 0.1) < 1e-9);
+  assert.equal(aggregated.children.length, 2);
+  assert.equal(aggregated.children[0]?.identity.workId, "work-a");
+  assert.equal(aggregated.children[1]?.identity.workId, "work-b");
+});
+
+test("SessionMetricsCollector prevents double-counting when ExtensionAPI hooks and AgentSessionEvents both fire and strips retry error text", () => {
+  let clock = 0;
+  const collector = new SessionMetricsCollector({ now: () => clock, maxChildObservers: 2 });
+  const { pi: mainPi, emit: emitMain } = createFakeExtensionApi();
+  const detachMain = collector.attachMain(mainPi);
+
+  emitMain(
+    "session_start",
+    {},
+    {
+      model: { cost: { cacheRead: 1, cacheWrite: 1 } },
+      sessionManager: {
+        getSessionId: () => "main-session-id",
+        getLeafId: () => "branch-leaf-9",
+        getBranch: () => [],
+        getEntries: () => [],
+      },
+    },
+  );
+  emitMain("agent_start", {});
+  emitMain("turn_start", {});
+  clock = 40;
+  emitMain("message_end", {
+    message: { role: "assistant", usage: { input: 200, output: 50, cacheRead: 200, cacheWrite: 0, cost: { total: 0.01 } } },
+  });
+  emitMain("turn_end", { message: { stopReason: "stop" } });
+  emitMain("agent_end", {});
+
+  // Child attached via ExtensionAPI AND also receiving full AgentSessionEvents via observeEvent
+  const child = collector.forChild({ runId: "run-42", memberId: "worker-1", role: "worker", workId: "work-1" });
+  const { pi: childPi, emit: emitChild } = createFakeExtensionApi();
+  const detachChild = child.attachExtension(childPi);
+
+  emitChild("session_start", {}, {
+    model: { cost: { cacheRead: 1, cacheWrite: 1 } },
+    sessionManager: { getBranch: () => [], getEntries: () => [] },
+  });
+  clock = 50;
+  emitChild("agent_start", {});
+  child.observeEvent({ type: "agent_start" } as AgentSessionEvent, clock);
+  emitChild("turn_start", {});
+  child.observeEvent({ type: "turn_start" } as AgentSessionEvent, clock);
+
+  // Retry events arrive only on AgentSessionEvent; sensitive error text must never be stored
+  child.observeEvent({
+    type: "auto_retry_start",
+    attempt: 1,
+    maxAttempts: 3,
+    delayMs: 100,
+    errorMessage: "429 secret Bearer sk-verysecret12345678 /Users/alice/.env",
+  } as AgentSessionEvent);
+  child.observeEvent({ type: "auto_retry_end", success: true, attempt: 1 } as AgentSessionEvent);
+
+  clock = 80;
+  emitChild("tool_execution_start", { toolCallId: "c1", toolName: "read" });
+  child.observeEvent({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: {} } as AgentSessionEvent, clock);
+  emitChild("tool_result", { toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "12345" }] });
+  clock = 95;
+  emitChild("tool_execution_end", { toolCallId: "c1", toolName: "read", isError: false, durationMs: 15 });
+  child.observeEvent({ type: "tool_execution_end", toolCallId: "c1", toolName: "read", isError: false, durationMs: 15, result: { content: [{ type: "text", text: "12345" }] } } as AgentSessionEvent, clock);
+
+  const usage = { input: 300, output: 40, cacheRead: 100, cacheWrite: 0, totalTokens: 440, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.02 } };
+  emitChild("message_end", { message: { role: "assistant", usage } });
+  child.observeEvent({ type: "message_end", message: { role: "assistant", usage } } as unknown as AgentSessionEvent, clock);
+
+  clock = 100;
+  emitChild("turn_end", { message: { stopReason: "stop" } });
+  child.observeEvent({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent, clock);
+  emitChild("agent_end", {});
+  child.observeEvent({ type: "agent_end", messages: [], willRetry: false } as AgentSessionEvent, clock);
+
+  // Also test bounded child observer cap (maxChildObservers = 2)
+  collector.forChild({ runId: "run-42", memberId: "worker-2", role: "worker" });
+  collector.forChild({ runId: "run-42", memberId: "worker-3", role: "worker" });
+
+  const snap = collector.snapshot(clock);
+  assert.equal(snap.truncated, true);
+  assert.equal(snap.children.length, 2);
+  assert.equal(snap.main?.identity.sessionId, "main-session-id");
+  assert.equal(snap.main?.identity.branchId, "branch-leaf-9");
+
+  // worker-1 was evicted when worker-3 arrived, so verify standalone child snapshot directly too:
+  const childSnap = child.observer.snapshot(clock);
+  assert.equal(childSnap.turns, 1, "turns must not be double-counted");
+  assert.equal(childSnap.tools.outerTotal, 1, "tools must not be double-counted");
+  assert.equal(childSnap.usage.input, 300, "usage must not be double-counted");
+  assert.equal(childSnap.retries, 1);
+  assert.equal(childSnap.failedRetries, 0);
+  const serialized = JSON.stringify(childSnap);
+  assert.ok(!serialized.includes("sk-verysecret12345678"), serialized);
+  assert.ok(!serialized.includes("/Users/alice/.env"), serialized);
+
+  // Detaching handlers stops further recording
+  detachMain();
+  detachChild();
+  emitMain("turn_start", {});
+  emitMain("turn_end", { message: { stopReason: "stop" } });
+  assert.equal(collector.main().snapshot(clock).turns, 1);
+});
+
+test("SessionSwarm wires #40 runId, memberId, and workItemId into SessionMetricsCollector across parallel workers and reset", async () => {
+  let clock = 0;
+  const collector = new SessionMetricsCollector({ now: () => clock, cacheSupported: true });
+  const swarm = new SessionSwarm({
+    metrics: collector,
+    async openMember(member, _role, run: TeamRun, _signal, onEvent): Promise<RetainedMemberSession> {
+      return {
+        async prompt() {
+          const start = clock;
+          clock += 10;
+          onEvent?.({ type: "agent_start" } as AgentSessionEvent);
+          onEvent?.({ type: "turn_start" } as AgentSessionEvent);
+          onEvent?.({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 5, errorMessage: "rate limit" } as AgentSessionEvent);
+          onEvent?.({ type: "auto_retry_end", success: true, attempt: 1 } as AgentSessionEvent);
+          onEvent?.({
+            type: "tool_execution_start",
+            toolCallId: `${member}-t1`,
+            toolName: "read",
+            args: { path: "src/index.ts" },
+          } as AgentSessionEvent);
+          clock += 20;
+          onEvent?.({
+            type: "tool_execution_end",
+            toolCallId: `${member}-t1`,
+            toolName: "read",
+            isError: false,
+            durationMs: 20,
+            result: { content: [{ type: "text", text: "ok-content" }] },
+          } as AgentSessionEvent);
+          onEvent?.({
+            type: "message_end",
+            message: {
+              role: "assistant",
+              usage: { input: 100, output: 25, cacheRead: 100, cacheWrite: 0, totalTokens: 225, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } },
+            },
+          } as unknown as AgentSessionEvent);
+          clock = Math.max(clock, start + 30);
+          onEvent?.({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent);
+          onEvent?.({ type: "agent_end", messages: [], willRetry: false } as AgentSessionEvent);
+          run.post(member, { summary: `${member} done`, detail: "completed", assign: ["coordinator"] });
+        },
+        async abort() {},
+        async close() {},
+      };
+    },
+  });
+
+  const run1Id = swarm.currentRun().snapshot().id;
+  const posted1 = swarm.currentRun().post("coordinator", {
+    summary: "Tracked task A",
+    detail: "inspect module A",
+    assign: ["worker-a"],
+    track: true,
+  });
+  const posted2 = swarm.currentRun().post("coordinator", {
+    summary: "Tracked task B",
+    detail: "inspect module B",
+    assign: ["worker-b"],
+    track: true,
+  });
+  assert.ok(posted1.workItemId);
+  assert.ok(posted2.workItemId);
+
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+
+  const snapAfterRun1 = collector.snapshot(clock);
+  assert.equal(snapAfterRun1.main?.identity.runId, run1Id);
+  assert.equal(snapAfterRun1.children.length, 2);
+  const byMember = new Map(snapAfterRun1.children.map((c) => [c.identity.memberId, c]));
+  assert.equal(byMember.get("worker-a")?.identity.runId, run1Id);
+  assert.equal(byMember.get("worker-a")?.identity.workId, posted1.workItemId);
+  assert.equal(byMember.get("worker-b")?.identity.workId, posted2.workItemId);
+  assert.equal(snapAfterRun1.turns, 2);
+  assert.equal(snapAfterRun1.tools.outerTotal, 2);
+  assert.equal(snapAfterRun1.retries, 2);
+  assert.equal(snapAfterRun1.failedRetries, 0);
+  assert.equal(snapAfterRun1.usage.cacheHitRate, 50);
+
+  // Resetting the swarm creates a new runId without erasing run-1 child metrics
+  await swarm.reset("Second run");
+  const run2Id = swarm.currentRun().snapshot().id;
+  assert.notEqual(run2Id, run1Id);
+  assert.equal(collector.snapshot(clock).main?.identity.runId, run2Id);
+  assert.equal(collector.snapshot(clock).children.length, 2);
+
+  await swarm.dispose();
+});
+
+test("observeRetryEvent and observeAgentSessionEvent handle compaction_end usage and failed retries", () => {
+  const observer = new SessionMetricsObserver();
+  observeRetryEvent(observer, { type: "auto_retry_start" });
+  observeRetryEvent(observer, { type: "auto_retry_end", success: false });
+  observeAgentSessionEvent(observer, {
+    type: "compaction_end",
+    reason: "threshold",
+    result: {
+      summary: "ok",
+      firstKeptEntryId: "1",
+      tokensBefore: 1000,
+      usage: {
+        input: 400,
+        output: 80,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 480,
+        cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+      },
+    },
+    aborted: false,
+    willRetry: false,
+  } as AgentSessionEvent);
+  observeAgentSessionEvent(observer, {
+    type: "compaction_end",
+    reason: "threshold",
+    result: undefined,
+    aborted: true,
+    willRetry: false,
+  } as AgentSessionEvent);
+
+  const snap = observer.snapshot();
+  assert.equal(snap.retries, 1);
+  assert.equal(snap.failedRetries, 1);
+  assert.equal(snap.compactions, 1);
+  assert.equal(snap.usage.input, 400);
+  assert.equal(snap.usage.output, 80);
+  assert.equal(snap.usage.cost, 0.003);
+});
+
+test("SessionMetricsCollector detaches child extension hooks idempotently, preserves LRU active children, and resets cleanly", () => {
+  let clock = 0;
+  const collector = new SessionMetricsCollector({ now: () => clock, maxChildObservers: 2 });
+  const mainHandlers: Record<string, Array<(ev: any, ctx?: any) => void>> = {};
+  const childHandlers: Record<string, Array<(ev: any, ctx?: any) => void>> = {};
+  const makePi = (map: typeof mainHandlers) => ({
+    on(event: string, fn: (ev: any, ctx?: any) => void) {
+      (map[event] ??= []).push(fn);
+    },
+  }) as unknown as ExtensionAPI;
+
+  collector.attachMain(makePi(mainHandlers));
+  const c1 = collector.forChild({ runId: "r1", memberId: "w1", role: "worker" });
+  const detachC1 = c1.attachExtension(makePi(childHandlers));
+  const c2 = collector.forChild({ runId: "r1", memberId: "w2", role: "worker" });
+
+  // Touch w1 again so w2 becomes the least recently used entry; adding w3 should evict w2, keeping w1
+  collector.forChild({ runId: "r1", memberId: "w1", role: "worker" });
+  collector.forChild({ runId: "r1", memberId: "w3", role: "worker" });
+  const retainedIds = collector.snapshot(clock).children.map((c) => c.identity.memberId);
+  assert.deepEqual(retainedIds, ["w1", "w3"]);
+  assert.equal(c2.observer.snapshot(clock).identity.memberId, "w2");
+
+  // Detaching c1 extension hooks (even twice) stops handler recording even when pi.on returns void, and restores observeEvent fallback
+  detachC1();
+  detachC1();
+  for (const fn of childHandlers.turn_start ?? []) fn({});
+  for (const fn of childHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  assert.equal(c1.observer.snapshot(clock).turns, 0, "detached extension handlers must not record after detach");
+  c1.observeEvent({ type: "turn_start" } as AgentSessionEvent, clock);
+  c1.observeEvent({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent, clock);
+  assert.equal(c1.observer.snapshot(clock).turns, 1);
+
+  // Main records a turn, then reset() clears turns and children while keeping Main AND retained child hooks active without split-brain
+  const retainedHandlers: Record<string, Array<(ev: any, ctx?: any) => void>> = {};
+  const retainedHandle = collector.forChild({ runId: "r1", memberId: "w-retained", role: "worker", workId: "work-1" });
+  const detachRetained = retainedHandle.attachExtension(makePi(retainedHandlers));
+
+  for (const fn of mainHandlers.turn_start ?? []) fn({});
+  for (const fn of mainHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  assert.equal(collector.snapshot(clock).turns, 2);
+
+  collector.reset();
+  const afterReset = collector.snapshot(clock);
+  assert.equal(afterReset.turns, 0);
+  assert.equal(afterReset.children.length, 0);
+  assert.equal(afterReset.truncated, false);
+
+  for (const fn of mainHandlers.turn_start ?? []) fn({});
+  for (const fn of mainHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  // Retained child fires next turn after reset() with untracked workId (undefined) -> no ghost zero record, workId cleared, retries tracked without double-counting
+  collector.forChild({ runId: "r1", memberId: "w-retained", role: "worker", workId: undefined });
+  for (const fn of retainedHandlers.turn_start ?? []) fn({});
+  retainedHandle.observeEvent({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 5, errorMessage: "rate limit" } as AgentSessionEvent, clock);
+  retainedHandle.observeEvent({ type: "auto_retry_end", success: true, attempt: 1 } as AgentSessionEvent, clock);
+  for (const fn of retainedHandlers.turn_end ?? []) fn({ message: { stopReason: "stop" } });
+  retainedHandle.observeEvent({ type: "turn_end", message: { stopReason: "stop" }, toolResults: [] } as unknown as AgentSessionEvent, clock);
+
+  const postResetSnap = collector.snapshot(clock);
+  assert.equal(postResetSnap.turns, 2);
+  assert.equal(postResetSnap.children.length, 1);
+  assert.equal(postResetSnap.children[0]!.identity.memberId, "w-retained");
+  assert.equal(postResetSnap.children[0]!.identity.workId, undefined, "explicit undefined workId must clear stale workId");
+  assert.equal(postResetSnap.children[0]!.turns, 1);
+  assert.equal(postResetSnap.children[0]!.retries, 1);
+
+  // Navigating Main session tree to root (getLeafId() === null) clears stale branchId
+  for (const fn of mainHandlers.session_start ?? []) {
+    fn({}, { sessionManager: { getSessionId: () => "s-main", getLeafId: () => "leaf-1", getBranch: () => [] } });
+  }
+  assert.equal(collector.main().snapshot(clock).identity.branchId, "leaf-1");
+  for (const fn of mainHandlers.session_tree ?? []) {
+    fn({}, { sessionManager: { getSessionId: () => "s-main", getLeafId: () => null, getBranch: () => [] } });
+  }
+  assert.equal(collector.main().snapshot(clock).identity.branchId, undefined, "root navigation must clear stale branchId");
+
+  detachRetained();
+});
+
+test("aggregateSessionMetrics floors wallTimeMs at maxWallTimeMs when activeSpans are capped or omitted", () => {
+  // 1. Session with >200 active spans where activeSpans array is capped at MAX_TURN_RECORDS (200)
+  const manySpans = new SessionMetricsObserver({ now: () => 0 });
+  for (let i = 0; i < 250; i++) {
+    manySpans.onAgentStart(i * 20);
+    manySpans.onAgentEnd(i * 20 + 10);
+  }
+  const cappedSnap = manySpans.snapshot(5000);
+  assert.equal(cappedSnap.wallTimeMs, 2500);
+  assert.equal(cappedSnap.activeSpans?.length, 200);
+  const aggregatedCapped = aggregateSessionMetrics({ main: cappedSnap, children: [] });
+  assert.equal(aggregatedCapped.wallTimeMs, 2500);
+
+  // 2. Spanned session (100ms) combined with spanless child snapshot (500ms)
+  const shortMain = new SessionMetricsObserver({ now: () => 0 });
+  shortMain.onAgentStart(0);
+  shortMain.onAgentEnd(100);
+  const spanlessChild = {
+    ...new SessionMetricsObserver({ now: () => 0 }).snapshot(0),
+    wallTimeMs: 500,
+    activeSpans: [],
+  };
+  const mixed = aggregateSessionMetrics({ main: shortMain.snapshot(100), children: [spanlessChild] });
+  assert.equal(mixed.wallTimeMs, 500);
+  assert.equal(mixed.cumulativeWallTimeMs, 600);
 });

@@ -14,17 +14,21 @@ export interface FilesystemPromptParams {
   readonly projectPattern: string | undefined;
   readonly ctx: ExtensionContext;
   readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export const promptFilesystemAccess = async (params: FilesystemPromptParams): Promise<FilesystemPromptChoice> => {
   if (params.signal?.aborted) return "deny";
 
-  const { path, label, projectPattern, ctx, signal } = params;
+  const { path, label, projectPattern, ctx, signal, timeoutMs = CONFIRMATION_TIMEOUT_MS } = params;
   const title = `Allow ${label} access to ${path}? (Approved access applies to this session)`;
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
 
-  const dialogOptions = signal !== undefined
-    ? { timeout: CONFIRMATION_TIMEOUT_MS, signal }
-    : { timeout: CONFIRMATION_TIMEOUT_MS };
+  const dialogOptions = {
+    ...(hasTimeout ? { timeout: timeoutMs } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+    blockedKind: "permission" as const,
+  };
 
   if (typeof ctx.ui?.select === "function") {
     const options = projectPattern !== undefined

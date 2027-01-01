@@ -13,16 +13,32 @@ const valid = {
   },
 } as const;
 
-test("runtime config parser accepts strict inherit and override settings", () => {
-  assert.deepEqual(parseModelSettings(valid), valid);
+test("runtime config parser migrates v1 to v2 and accepts strict canonical v2 settings", () => {
+  assert.deepEqual(parseModelSettings(valid), {
+    version: 2,
+    subagents: {
+      "gear:researcher": { mode: "inherit" },
+      "gear:worker": { mode: "override", provider: "provider", model: "org/model", thinkingLevel: "low" },
+    },
+  });
+
+  const canonicalV2 = {
+    version: 2,
+    subagents: {
+      "custom:sec-reviewer": { mode: "inherit" },
+    },
+  };
+  assert.deepEqual(parseModelSettings(canonicalV2), canonicalV2);
 
   const invalid = [
     {},
-    { version: 2 },
+    { version: 3 },
     { version: 1, extra: true },
     { version: 1, subagents: { other: { mode: "inherit" } } },
     { version: 1, subagents: { worker: { mode: "inherit", model: "x" } } },
     { version: 1, subagents: { worker: { mode: "override", provider: "p", model: "m" } } },
+    { version: 2, extra: true },
+    { version: 2, subagents: { "": { mode: "inherit" } } },
   ];
   for (const value of invalid) assert.throws(() => parseModelSettings(value));
 });
@@ -33,12 +49,20 @@ test("runtime config store persists updates and preserves invalid files", async 
     const path = join(root, "gear", "runtime.json");
     const store = new FileModelSettingsStore(path);
     await store.load();
-    await store.set("worker", valid.subagents.worker);
+    await store.set("gear:worker", valid.subagents.worker);
 
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-      version: 1,
-      subagents: { worker: valid.subagents.worker },
+      version: 2,
+      subagents: { "gear:worker": valid.subagents.worker },
     });
+
+    // Unprefixed v2 agent IDs remain independent from gear:* built-ins.
+    await store.set("worker", { mode: "inherit" });
+    assert.deepEqual(store.get("worker"), { mode: "inherit" });
+    assert.deepEqual(store.get("gear:worker"), valid.subagents.worker);
+    await store.set("worker", undefined);
+    assert.equal(store.get("worker"), undefined);
+    assert.deepEqual(store.get("gear:worker"), valid.subagents.worker);
 
     const invalidPath = join(root, "invalid.json");
     await writeFile(invalidPath, "not json");
@@ -53,6 +77,8 @@ test("runtime config store persists updates and preserves invalid files", async 
     await writeFile(join(root, "blocker"), "not a directory");
     await assert.rejects(() => blocked.set("worker", valid.subagents.worker));
     assert.equal(blocked.get("worker"), undefined);
+    assert.equal(store.get("constructor"), undefined);
+    assert.equal(store.get("toString"), undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

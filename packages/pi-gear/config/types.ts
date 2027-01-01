@@ -68,10 +68,41 @@ export interface FrozenSandboxModes {
   readonly externalWrite: ExternalAccessMode;
 }
 
+export const HOST_MEMBER_ID = "coordinator";
+export const MEMBER_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+export interface TeamMemberConfig {
+  readonly agent: string;
+  readonly role?: string;
+}
+
+export interface TeamConfig {
+  readonly members: Readonly<Record<string, TeamMemberConfig>>;
+}
+
+export interface ApprovalsConfig {
+  /** Timeout for interactive approval dialogs in seconds. 0 waits indefinitely until response, Esc, or shutdown. */
+  readonly timeoutSeconds?: number;
+}
+
+export const SOUND_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export interface NotificationConfig {
+  /** Enable macOS desktop notifications via optional system terminal-notifier. */
+  readonly enabled?: boolean;
+  /** Notify when an agent run settles while the host window is not frontmost. */
+  readonly onAgentSettled?: boolean;
+  /** Optional sound name from /System/Library/Sounds or "default". */
+  readonly sound?: string;
+}
+
 export interface ExtensionConfig extends AccessPolicy {
   readonly firecrawl?: { readonly apiKey?: SecretSource };
   readonly $schema?: string;
   readonly version: 1;
   readonly lsp?: LspConfig;
   readonly subagents?: SubagentExtensionConfig;
+  readonly teams?: Readonly<Record<string, TeamConfig>>;
+  readonly approvals?: ApprovalsConfig;
+  readonly notifications?: NotificationConfig;
 }

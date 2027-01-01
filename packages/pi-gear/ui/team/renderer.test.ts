@@ -231,7 +231,7 @@ test("renderBoardPostResult renders live Agent(member) cards in place when assig
   assert.ok(comp instanceof BoardAssignResultComponent);
   try {
     const runningText = comp.render(120).join("\n");
-    assert.match(runningText, /Team · Inspect renderer\s+1 running/);
+    assert.doesNotMatch(runningText, /^Team · /m);
     assert.match(runningText, /researcher-1 · Inspect renderer/);
     assert.match(runningText, /◌ Read/);
 
@@ -449,6 +449,7 @@ test("board and team tool renderers produce clean single-line collapsed and stru
 
   const snapshot: SwarmStatusSnapshot = {
     runId: "run-1",
+    teamId: "default",
     goal: "Ship feature",
     members: [
       { id: "coordinator", role: "coordinator", status: "waiting" },
@@ -691,7 +692,7 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
   );
 
   const collapsed = component.render(120).join("\n");
-  assert.match(collapsed, /Team · Peer handoff smoke test/);
+  assert.doesNotMatch(collapsed, /^Team · /m);
   assert.match(collapsed, /✓ researcher · Peer handoff smoke test/);
   assert.doesNotMatch(collapsed, /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
 
@@ -699,9 +700,9 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
     type: "click",
     button: "left",
     x: 4,
-    y: 1,
+    y: 0,
     screenX: 4,
-    screenY: 1,
+    screenY: 0,
     width: 120,
     height: 10,
     shift: false,
@@ -710,4 +711,101 @@ test("renderBoardPostResult restores historical teammate tree after restart and 
   });
   assert.deepEqual(click, { handled: true, render: true });
   assert.match(component.render(120).join("\n"), /Read packages\/pi-gear\/ui\/team\/tree\.ts/);
+});
+
+test("renderBoardPostResult labels multi-member assignments with Board #<seq> instead of Team", () => {
+  const run = new TeamRun({
+    goal: "Review auth changes",
+    members: ["coordinator", "reviewer-1", "reviewer-2"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
+    summary: "Parallel auth review",
+    assign: ["reviewer-1", "reviewer-2"],
+  });
+  const swarmStub = {
+    getTurnForPost: () => undefined,
+    subscribeTurns: () => () => {},
+    currentRun: () => run,
+  };
+
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { invalidate: () => {}, args: { assign: post.assign, summary: post.summary } },
+    swarmStub,
+  );
+  assert.ok(component instanceof BoardAssignResultComponent);
+  try {
+    const rendered = component.render(120).join("\n");
+    assert.match(rendered, new RegExp(`Board #${post.sequence} · Parallel auth review\\s+2 members`));
+    assert.doesNotMatch(rendered, /^Team · /m);
+    assert.match(rendered, /reviewer-1 · Parallel auth review/);
+    assert.match(rendered, /reviewer-2 · Parallel auth review/);
+  } finally {
+    component.dispose();
+  }
+});
+
+test("BoardAssignResultComponent resolves custom member role via swarm.resolveMember", () => {
+  const run = new TeamRun({
+    goal: "Audit",
+    members: ["coordinator", "sec-a"],
+    hostMember: "coordinator",
+  });
+  const post = run.post("coordinator", {
+    summary: "Security audit",
+    assign: ["sec-a"],
+  });
+  const resolvedRoles: string[] = [];
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: post },
+    { expanded: false, isPartial: false },
+    plainTheme,
+    { invalidate: () => {}, args: { assign: post.assign, summary: post.summary } },
+    {
+      getTurnForPost: () => undefined,
+      subscribeTurns: () => () => {},
+      currentRun: () => run,
+      resolveMember: (memberId: string) => {
+        resolvedRoles.push(memberId);
+        return memberId === "sec-a"
+          ? { memberId: "sec-a", alias: "sec-a", role: "reviewer", agentId: "custom:sec-reviewer" }
+          : undefined;
+      },
+    },
+  );
+  assert.ok(component instanceof BoardAssignResultComponent);
+  try {
+    assert.deepEqual(resolvedRoles, ["sec-a"]);
+    assert.match(component.render(120).join("\n"), /sec-a · Security audit/);
+  } finally {
+    component.dispose();
+  }
+});
+
+test("renderBoardPostResult expanded passive post shows workItemId and report metadata", () => {
+  const run = new TeamRun({
+    goal: "Track work",
+    members: ["coordinator", "worker-1"],
+    hostMember: "coordinator",
+  });
+  const tracked = run.post("coordinator", { summary: "Task", assign: ["worker-1"], track: true });
+  const reportPost = run.post("coordinator", {
+    workItemId: tracked.workItemId!,
+    report: "blocked",
+    summary: "Waiting on token",
+    detail: "Missing secret",
+  });
+
+  const component = renderBoardPostResult(
+    { content: [{ type: "text", text: "{}" }], details: reportPost },
+    { expanded: true, isPartial: false },
+    plainTheme,
+    { args: { summary: reportPost.summary, detail: "Missing secret" } },
+  );
+  const rendered = component.render(120).join("\n");
+  assert.match(rendered, new RegExp(`work ${tracked.workItemId!.slice(0, 8)}`));
+  assert.match(rendered, /report blocked/);
 });

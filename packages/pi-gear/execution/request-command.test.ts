@@ -9,7 +9,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { CONFIRMATION_TIMEOUT_MS, ConfirmationQueue } from "./confirmation-queue.ts";
+import { ConfirmationQueue } from "./confirmation-queue.ts";
 import { REQUEST_COMMAND_TOOL_NAME, setupRequestCommand } from "./request-command.ts";
 
 initTheme();
@@ -130,7 +130,7 @@ test("request_command approval, editing, cancellation, and UI requirement", asyn
 
   for (const row of cases) {
     const executedCalls: Array<{ cwd: string; input: { command: string; timeout?: number } }> = [];
-    const selectCalls: Array<{ title: string; options: string[]; timeout: number | undefined }> = [];
+    const selectCalls: Array<{ title: string; options: string[]; timeout: number | undefined; blockedKind: string | undefined }> = [];
     let editorCalls = 0;
 
     const { tool } = createRegisteredHostTool({
@@ -154,8 +154,8 @@ test("request_command approval, editing, cancellation, and UI requirement", asyn
       hasUI: row.hasUI,
       mode: "tui",
       ui: {
-        select: async (title: string, options: string[], opts?: { timeout?: number }) => {
-          selectCalls.push({ title, options, timeout: opts?.timeout });
+        select: async (title: string, options: string[], opts?: { timeout?: number; blockedKind?: string }) => {
+          selectCalls.push({ title, options, timeout: opts?.timeout, blockedKind: opts?.blockedKind });
           return row.choice;
         },
         custom: async () => {
@@ -187,7 +187,8 @@ test("request_command approval, editing, cancellation, and UI requirement", asyn
         [{ title: row.expectedPrompt, options: ["Run", "Edit", "Cancel"] }],
         row.name,
       );
-      assert.ok(selectCalls[0]!.timeout! > 0 && selectCalls[0]!.timeout! <= CONFIRMATION_TIMEOUT_MS, row.name);
+      assert.equal(selectCalls[0]!.timeout, undefined, row.name);
+      assert.equal(selectCalls[0]!.blockedKind, "permission", row.name);
     } else {
       assert.equal(selectCalls.length, 0, row.name);
     }
@@ -429,4 +430,59 @@ test("request_command never executes when aborted before or during approval or w
     assert.equal(prompted, stage === "approval" || stage === "editor", stage);
     assert.equal(updates.at(-1)?.details.status, "Cancelled");
   }
+});
+
+test("request_command notifies and clears around approval and honors approvalTimeoutMs", async () => {
+  const events: string[] = [];
+  let seenTimeout: number | undefined;
+  const { tool } = createRegisteredHostTool({
+    approvalTimeoutMs: 45_000,
+    notifier: {
+      status: () => ({ platform: "darwin", enabled: true, onAgentSettled: true, sshSession: false, available: true }),
+      notifyApproval: (_ctx, payload) => {
+        events.push(`notify:${payload.title}:${payload.message}`);
+        return () => events.push("clear");
+      },
+    },
+    createBashTool: (() => ({
+      name: "bash",
+      label: "bash",
+      description: "bash",
+      parameters: {} as never,
+      execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
+    })) as never,
+  });
+
+  const ctx = {
+    cwd: "/workspace/project",
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      select: async (_title: string, _options: string[], opts?: { timeout?: number }) => {
+        seenTimeout = opts?.timeout;
+        events.push("select");
+        return "Cancel";
+      },
+    },
+  } as unknown as ExtensionToolContext;
+
+  await tool.execute("id", { command: "git push" }, undefined, undefined, ctx);
+  assert.deepEqual(events, ["notify:Command approval required:git push", "select", "clear"]);
+  assert.ok(seenTimeout !== undefined && seenTimeout > 0 && seenTimeout <= 45_000);
+
+  events.length = 0;
+  const rejectCtx = {
+    cwd: "/workspace/project",
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      select: async () => {
+        events.push("select-throw");
+        throw new Error("selector failed");
+      },
+    },
+  } as unknown as ExtensionToolContext;
+  const failed = await tool.execute("id-err", { command: "git push" }, undefined, undefined, rejectCtx);
+  assert.equal(failed.isError, true);
+  assert.deepEqual(events, ["notify:Command approval required:git push", "select-throw", "clear"]);
 });

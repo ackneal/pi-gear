@@ -87,7 +87,7 @@ test("board detail uses the same character limit in the schema and runtime", asy
   }
 });
 
-test("tool schemas reject caller-supplied author, runId and unsupported workItemId", () => {
+test("tool schemas reject caller-supplied author and runId", () => {
   const { tools } = setup();
   for (const [schema, input] of [
     [tools.list.parameters, {}],
@@ -95,7 +95,7 @@ test("tool schemas reject caller-supplied author, runId and unsupported workItem
     [tools.post.parameters, { summary: "Update" }],
   ] as const) {
     assert.equal(Check(schema, input), true);
-    for (const key of ["author", "runId", "workItemId"]) {
+    for (const key of ["author", "runId"]) {
       assert.equal(Check(schema, { ...input, [key]: "spoofed" }), false, key);
     }
   }

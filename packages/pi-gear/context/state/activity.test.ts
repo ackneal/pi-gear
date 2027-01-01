@@ -43,7 +43,7 @@ function harness(cwd: string, initial: unknown[] = []) {
   return {
     entries, plan, emit, messages,
     async showTeam() {
-      const services = setupSubagents(pi, undefined, undefined, undefined, undefined, undefined, plan);
+      const services = setupSubagents(pi, undefined, undefined, undefined, undefined, undefined, undefined, plan);
       try {
         await commands.get("gear:team")!.handler("", ctx);
       } finally {
@@ -79,7 +79,11 @@ test("fix and verify links board replies, reports queued work, and restores stal
           const assignment = run.listPosts({ limit: 10 }).find(post => post.assign.includes(member))!;
           await createTeamBoardTools(run, member, h.plan).post.execute("reply", {
             summary: member === "worker" ? "Implemented fix" : "Reviewed fix",
-            assign: ["coordinator"],
+            ...(member === "worker" ? {
+              workItemId: assignment.workItemId!,
+              report: "completed" as const,
+              detail: "Implemented and checked the fix",
+            } : { assign: ["coordinator"] }),
             replyTo: assignment.sequence,
           });
         },
@@ -103,9 +107,10 @@ test("fix and verify links board replies, reports queued work, and restores stal
   });
   const fixed = nextTurn();
   const fork = [...h.entries];
-  await board.post.execute("assign", { summary: "Fix the feature", assign: ["worker"], targetFiles: ["feature.ts"], planStep: ref });
+  await board.post.execute("assign", { summary: "Fix the feature", assign: ["worker"], targetFiles: ["feature.ts"], planStep: ref, track: true });
   await fixed;
   assert.equal(queued, 1);
+  assert.equal(swarm.currentRun().snapshot().work[0]?.status, "completed");
   assert.equal(swarm.currentRun().listPosts().find(post => post.summary === "Implemented fix")?.contextRef, ref);
   const sibling = harness(cwd, fork);
   await assert.rejects(createTeamBoardTools(swarm.currentRun(), "worker", sibling.plan).post.execute("late", {

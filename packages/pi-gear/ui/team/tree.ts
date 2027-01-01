@@ -198,6 +198,7 @@ export function renderTeamActivityTree(options: {
   readonly expansionStore?: BranchExpansionStore;
   readonly showHeader?: boolean;
   readonly showFooter?: boolean;
+  readonly headerLabel?: string;
 }): { readonly lines: string[]; readonly hitMap: BranchHitRegion[] } {
   const {
     title,
@@ -210,6 +211,7 @@ export function renderTeamActivityTree(options: {
     expansionStore = sharedBranchExpansion,
     showHeader = true,
     showFooter = true,
+    headerLabel = "Team",
   } = options;
 
   const safeWidth = Math.max(12, Math.floor(width));
@@ -220,7 +222,7 @@ export function renderTeamActivityTree(options: {
 
   if (showHeader) {
     const rightStatus = runningCount > 0 ? `${runningCount} running` : `${branches.length} ${branches.length === 1 ? "member" : "members"}`;
-    const left = `${theme.bold(theme.fg("toolTitle", "Team"))}${title ? theme.fg("muted", ` · ${cleanLine(title)}`) : ""}`;
+    const left = `${theme.bold(theme.fg("toolTitle", headerLabel))}${title ? theme.fg("muted", ` · ${cleanLine(title)}`) : ""}`;
     const right = theme.fg(runningCount > 0 ? "accent" : "muted", rightStatus);
     const leftW = visibleWidth(left);
     const rightW = visibleWidth(right);

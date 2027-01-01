@@ -285,11 +285,13 @@ export function setupPlanActivity(pi: ExtensionAPI, getState: () => TaskState | 
     recordPost(run: TeamRun, post: BoardPost, replaces?: string) {
       if (!post.contextRef || !context) return;
       const members = post.assign.filter(member => member !== "coordinator");
+      const completedWork = post.report === "completed" && post.workItemId !== undefined
+        && post.replyTo !== undefined && run.getPost(post.replyTo)?.workItemId === post.workItemId;
       const activity = {
         ref: post.contextRef, runId: run.id, sequence: post.sequence, summary: post.summary, author: post.author,
         ...(members.length ? { members, ...(replaces ? { replaces } : {}) } : {}),
         ...(post.replyTo === undefined ? {} : { replyTo: post.replyTo }),
-        ...(post.assign.length ? { handoff: true as const } : {}),
+        ...(post.assign.length || completedWork ? { handoff: true as const } : {}),
       } satisfies Activity;
       pi.appendEntry(ENTRY, activity);
     },

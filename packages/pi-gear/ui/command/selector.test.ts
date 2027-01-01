@@ -9,7 +9,7 @@ type Select = ExtensionUIContext["select"];
 const command = Array.from({ length: 80 }, (_, i) => `echo command_line_${i}`).join("\n");
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture(t: TestContext, mode: "tui" | "rpc" = "tui") {
+function fixture(t: TestContext, mode: "tui" | "rpc" = "tui", timeoutMs = 30_000) {
   t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const dimensions = { columns: 120, rows: 60 };
   for (const key of ["columns", "rows"] as const) {
@@ -33,9 +33,15 @@ function fixture(t: TestContext, mode: "tui" | "rpc" = "tui") {
       assert.deepEqual(choices, ["Run", "Edit", "Cancel"]);
       assert.equal(process.stdout.listenerCount("resize"), listeners + (mode === "tui" ? 1 : 0));
       assert.ok(options?.signal);
-      assert.equal(options.timeout, 31_000 - Date.now(), "timeout uses the original deadline");
+      assert.equal(options.blockedKind, "permission");
+      if (timeoutMs > 0) {
+        assert.equal(options.timeout, 1000 + timeoutMs - Date.now(), "timeout uses the original deadline");
+      } else {
+        assert.equal(options.timeout, undefined, "indefinite wait omits timeout");
+      }
+      const suffix = options.timeout !== undefined ? ` (${Math.ceil(options.timeout / 1000)}s)` : "";
       const height = new ExtensionSelectorComponent(
-        title + ` (${Math.ceil(options.timeout! / 1000)}s)`, choices, () => {}, () => {},
+        title + suffix, choices, () => {}, () => {},
       ).render(dimensions.columns).length;
       if (mode === "tui") assert.ok(height <= Math.floor(dimensions.rows / 2), `${height} native rows exceed half-height`);
       active++;
@@ -45,7 +51,7 @@ function fixture(t: TestContext, mode: "tui" | "rpc" = "tui") {
   };
   // Only mode and ui.select are used by this helper; all UI calls retain SDK types.
   const ctx = { mode, ui } as ExtensionToolContext;
-  const run = () => selectCommand(ctx, command, "Review command", "/tmp", caller.signal);
+  const run = () => selectCommand(ctx, command, "Review command", "/tmp", caller.signal, timeoutMs);
   t.after(() => assert.equal(process.stdout.listenerCount("resize"), listeners));
   return {
     caller, dimensions, run,
@@ -56,7 +62,7 @@ function fixture(t: TestContext, mode: "tui" | "rpc" = "tui") {
 }
 
 type Fixture = ReturnType<typeof fixture>;
-const cases: { name: string; mode?: "rpc"; run: (f: Fixture, t: TestContext) => Promise<void> }[] = [
+const cases: { name: string; mode?: "rpc"; timeoutMs?: number; run: (f: Fixture, t: TestContext) => Promise<void> }[] = [
   ...(["Run", "Edit", "Cancel", undefined] as const).map((choice) => ({
     name: `native ${choice ?? "escape/timeout"} returns without reopening`,
     async run(f: Fixture) {
@@ -65,6 +71,55 @@ const cases: { name: string; mode?: "rpc"; run: (f: Fixture, t: TestContext) => 
       assert.equal(f.calls, 1);
     },
   })),
+  {
+    name: "default indefinite timeout waits past 30s and omits timeout option",
+    timeoutMs: 0,
+    async run(f, t) {
+      f.setSelect(async (_title, _choices, options) => {
+        assert.equal(options?.timeout, undefined);
+        t.mock.timers.tick(120_000);
+        return "Run";
+      });
+      assert.equal(await f.run(), "Run");
+      assert.equal(f.calls, 1);
+    },
+  },
+  {
+    name: "omitted timeoutMs defaults to indefinite wait with permission blockedKind",
+    timeoutMs: 0,
+    async run(f) {
+      const ctx = {
+        mode: "tui",
+        ui: {
+          select: async (_title: string, _choices: string[], options?: Parameters<Select>[2]) => {
+            assert.equal(options?.timeout, undefined);
+            assert.equal(options?.blockedKind, "permission");
+            return "Run";
+          },
+        },
+      } as ExtensionToolContext;
+      assert.equal(await selectCommand(ctx, "echo ok", "Check", "/tmp", f.caller.signal), "Run");
+      assert.equal(await selectCommand(ctx, "echo ok", "Check", "/tmp", f.caller.signal, Number.NaN), "Run");
+      assert.equal(await selectCommand(ctx, "echo ok", "Check", "/tmp", f.caller.signal, -1), "Run");
+    },
+  },
+  {
+    name: "resize during indefinite wait recalculates layout without adding timeout",
+    timeoutMs: 0,
+    async run(f) {
+      f.setSelect(async (_title, _choices, options) => {
+        assert.equal(options?.timeout, undefined);
+        if (f.calls === 1) {
+          f.dimensions.columns -= 20;
+          f.resize();
+          return undefined;
+        }
+        return "Run";
+      });
+      assert.equal(await f.run(), "Run");
+      assert.equal(f.calls, 2);
+    },
+  },
   {
     name: "repeated resizes recalculate native half-screen layout and remaining timeout",
     async run(f, t) {
@@ -196,7 +251,7 @@ const cases: { name: string; mode?: "rpc"; run: (f: Fixture, t: TestContext) => 
 
 test("selectCommand preserves native selection across resize", async (t) => {
   for (const row of cases) await t.test(row.name, async (t) => {
-    const f = fixture(t, row.mode);
+    const f = fixture(t, row.mode, row.timeoutMs);
     await row.run(f, t);
   });
 });

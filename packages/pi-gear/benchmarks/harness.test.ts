@@ -392,3 +392,69 @@ test("summarizeBenchmarkTrials ignores unmeasured passing trials in wallTimePerS
   assert.equal(noMeasuredPass.wallTimePerSuccessMs, null);
   assert.equal(noMeasuredPass.costPerSuccess, null);
 });
+
+test("summarizeBenchmarkTrials and formatBenchmarkJsonl preserve retries, failedRetries, sessionCount, and cumulativeWallTimeMs across single and aggregated snapshots", async () => {
+  const { aggregateSessionMetrics } = await import("../ui/monitor/metrics.ts");
+  const env = makeEnv("multi-session", "cold");
+  const fixture = { ...STANDARD_BENCHMARK_TASKS[0]!, verify: () => true };
+
+  // 1. Single-session snapshot with non-zero retries and failedRetries
+  let clock = 0;
+  const singleObs = new SessionMetricsObserver({ now: () => clock, cacheSupported: true });
+  singleObs.onAgentStart(0);
+  singleObs.onTurnStart(0);
+  singleObs.onRetryStart();
+  singleObs.onRetryEnd(false);
+  singleObs.onUsage({ input: 200, output: 20, cacheRead: 0, cacheWrite: 200, cost: { total: 0.02 } }, "assistant");
+  clock = 100;
+  singleObs.onTurnEnd(false, 100);
+  singleObs.onAgentEnd(100);
+  const singleSnap = singleObs.snapshot(100);
+
+  // 2. Aggregated Main + child snapshot with overlapping wallTime < cumulativeWallTimeMs and retries
+  const mainObs = new SessionMetricsObserver({ now: () => 0, cacheSupported: true });
+  mainObs.onAgentStart(0);
+  mainObs.onTurnStart(0);
+  mainObs.onRetryStart();
+  mainObs.onRetryEnd(true);
+  mainObs.onUsage({ input: 300, output: 30, cacheRead: 0, cacheWrite: 300, cost: { total: 0.03 } }, "assistant");
+  mainObs.onTurnEnd(false, 100);
+  mainObs.onAgentEnd(100);
+
+  const childObs = new SessionMetricsObserver({ now: () => 0, cacheSupported: true });
+  childObs.onAgentStart(20);
+  childObs.onTurnStart(20);
+  childObs.onRetryStart();
+  childObs.onRetryEnd(true);
+  childObs.onRetryStart();
+  childObs.onRetryEnd(false);
+  childObs.onUsage({ input: 100, output: 10, cacheRead: 100, cacheWrite: 0, cost: { total: 0.01 } }, "assistant");
+  childObs.onTurnEnd(false, 80);
+  childObs.onAgentEnd(80);
+  const aggSnap = aggregateSessionMetrics({ main: mainObs.snapshot(100), children: [childObs.snapshot(80)] });
+
+  const singleTrial = await runBenchmarkTrial(fixture, 0, env, async () => singleSnap);
+  const aggTrial = await runBenchmarkTrial(fixture, 1, env, async () => aggSnap);
+
+  const [summary] = summarizeBenchmarkTrials([singleTrial, aggTrial]);
+  assert.ok(summary);
+  assert.equal(summary.totalRetries, 4);
+
+  const rows = formatBenchmarkJsonl([singleTrial, aggTrial])
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(rows.length, 2);
+
+  // Single-session row includes retries/failedRetries and omits aggregated-only sessionCount/cumulativeWallTimeMs
+  assert.equal(rows[0]!.retries, 1);
+  assert.equal(rows[0]!.failedRetries, 1);
+  assert.equal("sessionCount" in rows[0]!, false);
+  assert.equal("cumulativeWallTimeMs" in rows[0]!, false);
+
+  // Aggregated row includes sessionCount, cumulativeWallTimeMs, retries, and failedRetries
+  assert.equal(rows[1]!.sessionCount, 2);
+  assert.equal(rows[1]!.wallTimeMs, 100);
+  assert.equal(rows[1]!.cumulativeWallTimeMs, 160);
+  assert.equal(rows[1]!.retries, 3);
+  assert.equal(rows[1]!.failedRetries, 1);
+});

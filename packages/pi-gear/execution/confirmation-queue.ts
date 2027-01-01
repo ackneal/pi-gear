@@ -1,4 +1,5 @@
-export const CONFIRMATION_TIMEOUT_MS = 30_000;
+/** Default approval timeout in milliseconds (0 waits indefinitely until response, Esc, or shutdown). */
+export const CONFIRMATION_TIMEOUT_MS = 0;
 
 export class ConfirmationQueue {
   private tail: Promise<void> = Promise.resolve();

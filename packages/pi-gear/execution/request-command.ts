@@ -9,6 +9,7 @@ import { editCommand } from "../ui/command/editor.ts";
 import { selectCommand } from "../ui/command/selector.ts";
 import { executionToolRenderers } from "../ui/tools/index.ts";
 import { ConfirmationQueue } from "./confirmation-queue.ts";
+import type { NotificationService } from "../notifications/index.ts";
 
 export const REQUEST_COMMAND_TOOL_NAME = "request_command";
 
@@ -36,6 +37,8 @@ export interface CommandDetails extends BashToolDetails {
 
 export interface RequestCommandOptions {
   readonly confirmationQueue?: ConfirmationQueue;
+  readonly approvalTimeoutMs?: number | undefined;
+  readonly notifier?: NotificationService | undefined;
   readonly createBashTool?: typeof createBashToolDefinition;
 }
 
@@ -124,7 +127,23 @@ export function setupRequestCommand(pi: ExtensionAPI, options: RequestCommandOpt
         const directory = cwd !== process.cwd() ? cwd : undefined;
         const approved = await confirmationQueue.confirm(async (approvalSignal) => {
           checkAbort();
-          const choice = await selectCommand(ctx, command, reason, directory, approvalSignal);
+          const clearApprovalNotification = options.notifier?.notifyApproval(ctx, {
+            title: "Command approval required",
+            message: command,
+          });
+          let choice: string | undefined;
+          try {
+            choice = await selectCommand(
+              ctx,
+              command,
+              reason,
+              directory,
+              approvalSignal,
+              options.approvalTimeoutMs,
+            );
+          } finally {
+            clearApprovalNotification?.();
+          }
           checkAbort();
           if (choice === "Run") return true;
           if (choice === "Edit") {

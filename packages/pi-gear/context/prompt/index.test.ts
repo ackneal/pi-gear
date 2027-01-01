@@ -178,11 +178,16 @@ test("team guidance defines coordinator role, teammate permissions, user skills,
   assert.match(section, /worker \(read-write implementation and shell commands\)/);
   assert.match(section, /reviewer \(read-only code inspection and verification\)/);
   assert.match(section, /All teammates inherit user skills/);
-  assert.match(section, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?/);
-  assert.match(section, /one worker per post with non-overlapping targetFiles/);
+  assert.match(section, /team\(action: "status"\) to see the active team's configured aliases, roles, and agent IDs/);
+  assert.match(section, /team_board_post\(\{ summary, detail\?, assign:[^}]+targetFiles\?, track\?/);
+  assert.match(section, /one managed member per post with non-overlapping targetFiles/);
+  assert.match(section, /overlapping declared scopes for different members/);
   assert.match(section, /does not restrict file access/);
+  assert.match(section, /track: true to create a single-owner Work Item atomically/);
+  assert.match(section, /report: "active" \| "blocked" \| "completed"/);
   assert.match(section, /start_workflow/);
   assert.match(section, /implement-review, fix-verify, research-synthesis/);
+  assert.match(section, /switching named teams \(reset with team\)/);
   assert.match(section, /end your turn/);
   assert.match(section, /assigning coordinator/);
   assert.match(section, /notifies you if a teammate turn fails or ends without a handoff/);
@@ -305,6 +310,201 @@ test("setupPromptComposer integrates with createAgentSession without spurious sy
     assert.doesNotMatch(session.systemPrompt, /<pi_gear_context>/);
 
     session.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("setupPromptComposer preserves extension ordering, reload, legacy resume, branch, and compaction behavior", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-gear-prompt-lifecycle-"));
+  const agentDir = dir;
+  writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "offline-key" } }));
+  const model = {
+    id: "offline-prompt-lifecycle",
+    name: "Offline Prompt Lifecycle",
+    api: "anthropic-messages",
+    provider: "anthropic",
+    baseUrl: "http://127.0.0.1:0",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 4096,
+  } as const;
+
+  const makeStreamFn = (observed: Array<{ systemPrompt: string; sections: Array<Record<string, string | null> | undefined> }>) =>
+    (_m: unknown, context: { systemPrompt?: string; messages: Array<Record<string, unknown>> }) => {
+      const sysMsgs = context.messages.filter((msg) => msg.role === "system");
+      observed.push({
+        systemPrompt: context.systemPrompt ?? "",
+        sections: sysMsgs.map((msg) => msg.sections as Record<string, string | null> | undefined),
+      });
+      const message = {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "ack" }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop" as const,
+        timestamp: Date.now(),
+      };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial: message };
+          yield { type: "done", reason: "stop", message };
+        },
+        result: async () => message,
+      };
+    };
+
+  const makeResourceLoader = async (gearFirst: boolean) => {
+    const otherExt = (pi: ExtensionAPI) => {
+      pi.on("before_agent_start", (event) => {
+        event.systemPromptOptions.sections.other_extension = "Other extension guidance.";
+      });
+    };
+    const gearExt = (pi: ExtensionAPI) => {
+      pi.registerTool({
+        name: "task_state",
+        label: "Plan",
+        description: "Manage task plan",
+        parameters: { type: "object", properties: {} } as any,
+        async execute() {
+          return { content: [{ type: "text", text: "ok" }], details: {} };
+        },
+      });
+      setupPromptComposer(pi);
+    };
+    const loader = new DefaultResourceLoader({
+      cwd: dir,
+      agentDir,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: gearFirst ? [gearExt, otherExt] : [otherExt, gearExt],
+    });
+    await loader.reload();
+    return loader;
+  };
+
+  try {
+    // 1. Extension ordering (both before and after) preserves both pi_gear_context and other_extension
+    for (const gearFirst of [true, false]) {
+      const observed: Array<{ systemPrompt: string; sections: Array<Record<string, string | null> | undefined> }> = [];
+      const { session } = await createAgentSession({
+        cwd: dir,
+        agentDir,
+        model: model as any,
+        sessionManager: SessionManager.inMemory(),
+        settingsManager: SettingsManager.inMemory(),
+        resourceLoader: await makeResourceLoader(gearFirst),
+      });
+      await session.bindExtensions({});
+      (session.agent as any).streamFunction = makeStreamFn(observed);
+
+      await session.prompt("check ordering");
+      await session.prompt("check stable repeat");
+
+      assert.equal(observed.length, 2);
+      assert.equal(observed[0]!.sections.length, 1);
+      assert.match(observed[0]!.sections[0]?.[GEAR_PROMPT_SECTION] ?? "", /^<pi_gear_context>\nPlan:/);
+      assert.match(observed[0]!.sections[0]?.other_extension ?? "", /Other extension guidance/);
+      assert.equal(observed[1]!.sections.length, 1, `gearFirst=${gearFirst}: repeat turn must not emit extra prompt patch`);
+      session.dispose();
+    }
+
+    // 2. Reload, branch, compaction, and resume (including a legacy transcript entry containing a prior Gear block)
+    const sessionManager = SessionManager.inMemory();
+    const observed: Array<{ systemPrompt: string; sections: Array<Record<string, string | null> | undefined> }> = [];
+    const { session } = await createAgentSession({
+      cwd: dir,
+      agentDir,
+      model: model as any,
+      sessionManager,
+      settingsManager: SettingsManager.inMemory(),
+      resourceLoader: await makeResourceLoader(true),
+    });
+    await session.bindExtensions({});
+    (session.agent as any).streamFunction = makeStreamFn(observed);
+
+    await session.prompt("turn A");
+    const leafAfterA = sessionManager.getLeafId();
+    assert.ok(leafAfterA);
+
+    // Reload extension resources and disable task_state on Turn B so navigateTree(leafAfterA) actually crosses a prompt-section boundary
+    await session.reload();
+    session.setActiveToolsByName(session.getActiveToolNames().filter((n) => n !== "task_state"));
+    await session.prompt("turn B after reload without task_state");
+    assert.equal(observed.length, 2);
+    assert.equal(observed[1]!.sections.length, 2);
+    assert.deepEqual(observed[1]!.sections[1], { [GEAR_PROMPT_SECTION]: null });
+
+    // Navigate back to leafAfterA using Pi's real navigateTree() (which restores tools & rebuilds messages)
+    const navResult = await session.navigateTree(leafAfterA, { summarize: false });
+    assert.equal(navResult.cancelled, false);
+    session.setActiveToolsByName(session.getActiveToolNames().filter((n) => n !== "task_state"));
+    await session.prompt("turn C on navigated branch without task_state");
+    assert.equal(observed.length, 3);
+    assert.equal(observed[2]!.sections.length, 2);
+    assert.deepEqual(observed[2]!.sections[1], { [GEAR_PROMPT_SECTION]: null });
+    assert.match(observed[2]!.sections[0]?.other_extension ?? "", /Other extension guidance/);
+
+    // Append compaction entry and refresh session context so Pi rebuilds messages from the compacted branch
+    sessionManager.appendCompaction("Compacted summary", leafAfterA, 120);
+    session.refreshContext();
+    session.setActiveToolsByName([...session.getActiveToolNames(), "task_state"]);
+    await session.prompt("turn D after compaction");
+    assert.equal(observed.length, 4);
+    const turnDSections = observed[3]!.sections.reduce<Record<string, string | null>>(
+      (acc, patch) => ({ ...acc, ...(patch ?? {}) }),
+      {},
+    );
+    assert.match(turnDSections[GEAR_PROMPT_SECTION] ?? "", /^<pi_gear_context>\nPlan:/);
+    assert.match(turnDSections.other_extension ?? "", /Other extension guidance/);
+    session.dispose();
+
+    // Resume a separate legacy transcript containing an unstructured forced system prompt (no `sections` object)
+    const legacyManager = SessionManager.inMemory();
+    legacyManager.appendMessage({
+      role: "system",
+      content: "Legacy Pi system prompt\n\nPlan:\nUse task_state for tracking.",
+      timestamp: Date.now() - 2000,
+    } as any);
+    legacyManager.appendMessage({
+      role: "user",
+      content: "earlier legacy question",
+      timestamp: Date.now() - 1000,
+    });
+    const resumedObserved: Array<{ systemPrompt: string; sections: Array<Record<string, string | null> | undefined> }> = [];
+    const { session: resumed } = await createAgentSession({
+      cwd: dir,
+      agentDir,
+      model: model as any,
+      sessionManager: legacyManager,
+      settingsManager: SettingsManager.inMemory(),
+      resourceLoader: await makeResourceLoader(true),
+    });
+    await resumed.bindExtensions({});
+    (resumed.agent as any).streamFunction = makeStreamFn(resumedObserved);
+    await resumed.prompt("turn E after legacy resume");
+    assert.equal(resumedObserved.length, 1);
+    const resumedSections = resumedObserved[0]!.sections.reduce<Record<string, string | null>>(
+      (acc, patch) => ({ ...acc, ...(patch ?? {}) }),
+      {},
+    );
+    assert.match(resumedSections[GEAR_PROMPT_SECTION] ?? "", /^<pi_gear_context>\nPlan:/);
+    assert.match(resumedSections.other_extension ?? "", /Other extension guidance/);
+    resumed.dispose();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

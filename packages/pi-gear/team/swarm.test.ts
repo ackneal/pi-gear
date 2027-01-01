@@ -55,7 +55,7 @@ test("parseTeammateRole maps role and role-slug IDs and rejects unknown roles", 
 
 test("SessionSwarm lazily provisions parallel teammates, reuses retained sessions across handoffs, and wakes coordinator", async () => {
   const fakePi = createFakePi();
-  const opened: Array<{ member: string; role: TeammateRole }> = [];
+  const opened: Array<{ member: string; role: string }> = [];
   const closed: string[] = [];
   const promptCounts = new Map<string, number>();
 
@@ -242,7 +242,7 @@ test("SessionSwarm rejects overlapping declared worker targetFiles scopes until 
       assign: ["worker-2"],
       targetFiles: ["src/auth/../auth/login.ts"],
     }),
-    /Target files overlap with active worker worker-1/,
+    /Target files overlap with active member worker-1/,
   );
   assert.throws(
     () => swarm.currentRun().post("coordinator", {
@@ -250,7 +250,7 @@ test("SessionSwarm rejects overlapping declared worker targetFiles scopes until 
       assign: ["worker-2"],
       targetFiles: ["src/auth"],
     }),
-    /Target files overlap with active worker worker-1/,
+    /Target files overlap with active member worker-1/,
   );
 
   // Reject assigning the same targetFiles to multiple workers in a single post
@@ -260,7 +260,7 @@ test("SessionSwarm rejects overlapping declared worker targetFiles scopes until 
       assign: ["worker-2", "worker-3"],
       targetFiles: ["src/other.ts"],
     }),
-    /Cannot assign overlapping targetFiles to multiple workers/,
+    /Cannot assign targetFiles to multiple members/,
   );
 
   // Non-overlapping worker-2 is allowed in parallel
@@ -615,7 +615,7 @@ test("SessionSwarm retains active write scope across retire until prompt drains 
       assign: ["worker-2"],
       targetFiles: ["src/auth/login.ts"],
     }),
-    /Target files overlap with active worker worker-1/,
+    /Target files overlap with active member worker-1/,
   );
 
   // Dropped queued assignment scope is released immediately

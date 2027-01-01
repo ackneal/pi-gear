@@ -13,20 +13,35 @@ export function formatPlanFollowUps(snapshot: SwarmStatusSnapshot): string[] {
 
 export function formatSwarmBoardReport(snapshot: SwarmStatusSnapshot): string {
   const lines: string[] = [];
+  const teamLabel = snapshot.teamId && snapshot.teamId !== "default" ? ` [${snapshot.teamId}]` : "";
   const wf = snapshot.workflow;
   if (wf) {
     const stageText = wf.status === "completed" ? "completed" : (wf.currentStage ?? "active");
-    lines.push(`Team Workflow: ${wf.workflowId} (${stageText})`);
+    lines.push(`Team Workflow${teamLabel}: ${wf.workflowId} (${stageText})`);
     lines.push(`Goal: ${wf.goal}`);
   } else {
-    lines.push(`Team: ${snapshot.goal}`);
+    lines.push(`Team${teamLabel}: ${snapshot.goal}`);
   }
 
   const members = snapshot.members.map((member) => {
     const usage = formatUsage(member.usage);
-    return `${member.id} ${MEMBER_ICON[member.status]} ${member.status}${member.queued ? `, ${member.queued} queued` : ""}${usage ? ` (${usage})` : ""}`;
+    const agentSuffix = member.agentId && member.agentId !== `gear:${member.role}` ? ` [${member.agentId}]` : "";
+    return `${member.id}${agentSuffix} ${MEMBER_ICON[member.status]} ${member.status}${member.queued ? `, ${member.queued} queued` : ""}${usage ? ` (${usage})` : ""}`;
   });
   lines.push(`Members: ${members.join(", ")}`);
+
+  if (snapshot.work && snapshot.work.length > 0) {
+    lines.push("Work:");
+    for (const item of snapshot.work) {
+      const owner = item.assignee ? ` (${item.assignee})` : "";
+      const outcome = item.status === "completed"
+        ? ` [result: ${item.resultRef}]`
+        : item.status === "blocked"
+          ? ` — ${item.reason}`
+          : "";
+      lines.push(`  [${item.status}] ${item.id} ${item.title}${owner}${outcome}`);
+    }
+  }
 
   const followUps = formatPlanFollowUps(snapshot);
   if (followUps.length) lines.push("Plan follow-ups", ...followUps.map(line => `  ${line}`));

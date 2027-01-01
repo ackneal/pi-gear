@@ -12,15 +12,16 @@ const PLAN_POLICY =
 
 const TEAM_POLICY =
   "You are coordinator on the session's shared team board (team_board_post, team_board_list, team_board_read). " +
-  "Available teammate roles by permissions and responsibility: " +
+  "Default teammate roles by permissions and responsibility: " +
   "researcher (read-only workspace, GitHub, and web search), " +
   "worker (read-write implementation and shell commands), " +
   "reviewer (read-only code inspection and verification). " +
-  "All teammates inherit user skills. " +
-  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<role>\" | \"<role>-<slug>\"], targetFiles? }) (for example worker-1, worker-2, researcher) to start them on demand, in parallel when possible. Idle teammates retain their sessions for later assignments. " +
-  "State ownership and done criteria in the brief. For parallel edits, assign one worker per post with non-overlapping targetFiles. Gear rejects overlapping declared scopes for different workers while their assignments are queued or running; targetFiles does not restrict file access. " +
+  "All teammates inherit user skills. Use team(action: \"status\") to see the active team's configured aliases, roles, and agent IDs when custom teams are configured. " +
+  "Assign teammates directly with team_board_post({ summary, detail?, assign: [\"<alias>\" | \"<alias>-<slug>\"], targetFiles?, track? }) (for example worker-1, worker-2, researcher) to start them on demand, in parallel when possible. Idle teammates retain their sessions for later assignments. " +
+  "State ownership and done criteria in the brief. For parallel edits, assign one managed member per post with non-overlapping targetFiles. Gear rejects overlapping declared scopes for different members while their assignments are queued or running; targetFiles does not restrict file access. " +
+  "Use track: true to create a single-owner Work Item atomically; only that owner or coordinator may submit report: \"active\" | \"blocked\" | \"completed\" with workItemId (completed requires non-blank detail). " +
   "After assigning work, continue independent work or end your turn. Teammates wake you by assigning coordinator; passive posts do not wake anyone. Gear also notifies you if a teammate turn fails or ends without a handoff. Notifications wait while you are busy. Use team_board_read with detailRef for full details. " +
-  "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, or resetting between unrelated tasks.";
+  "Use team(action: \"start_workflow\" | \"advance\" | \"clear_workflow\" | \"retire\" | \"reset\" | \"status\") for optional workflows (implement-review, fix-verify, research-synthesis), retiring finished teammates, resetting, or switching named teams (reset with team).";
 
 export function buildGearPromptSection(
   selectedTools: readonly string[] | undefined,

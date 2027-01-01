@@ -7,8 +7,12 @@ import {
   type FilesystemRule,
   type FrozenSandboxModes,
 } from "../../config/index.ts";
-import { realpath } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute } from "node:path";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
+import type { NotificationService } from "../../notifications/index.ts";
 import { normalizeTempAlias } from "../sandbox/config.ts";
 import {
   evaluateFilesystemDetailed,
@@ -53,10 +57,15 @@ export const formatUnapprovedAskReason = (options: {
 };
 
 const GLOB_METACHAR_PATTERN = /[*?[\]{}]/;
+const MAX_SESSION_OUTPUT_FILES = 128;
+/** Matches Pi 1.11.0 output-files.js filenames: `<prefix>-<16 hex chars>.<ext>`. */
+const PI_OUTPUT_FILENAME_PATTERN = /^pi-(?:bash|powershell|codemode|mcp|output)-[0-9a-f]{16}\.[a-z0-9]+$/i;
 
 export interface FilesystemAccessOptions {
   readonly sessionTempDir?: string | undefined;
   readonly frozenModes?: FrozenSandboxModes | undefined;
+  readonly approvalTimeoutMs?: number | undefined;
+  readonly notifier?: NotificationService | undefined;
   readonly loadConfig?: () => Promise<AccessPolicy>;
   readonly confirmationQueue?: ConfirmationQueue;
   readonly persistRule?: (rule: FilesystemRule) => Promise<void>;
@@ -101,6 +110,8 @@ export class FilesystemAccess {
   private readonly options: FilesystemAccessOptions;
   private readonly workspace: Promise<CanonicalWorkspace>;
   private tempPrefixes: Promise<readonly string[]> | undefined;
+  private osTempDir: Promise<string | undefined> | undefined;
+  private readonly sessionOutputFiles = new Set<string>();
   private readonly confirmationQueue: ConfirmationQueue;
   private readonly pendingPrompts = new Map<string, PendingPrompt>();
   private generation = 0;
@@ -112,7 +123,65 @@ export class FilesystemAccess {
     this.confirmationQueue = options.confirmationQueue ?? new ConfirmationQueue();
   }
 
-  async authorize(path: string, operation: FilesystemOperation): Promise<FilesystemAuthorization> {
+  /**
+   * Registers a Pi-created output spill file in `os.tmpdir()` as read-only for this session
+   * so authorized self-retrieval works under #39 without widening access across sessions.
+   */
+  async registerSessionOutputFile(rawPath: string): Promise<boolean> {
+    if (!rawPath || !isAbsolute(rawPath)) return false;
+    if (!PI_OUTPUT_FILENAME_PATTERN.test(basename(rawPath))) return false;
+
+    const startGeneration = this.generation;
+    const canonicalTmp = await this.canonicalOsTempDir();
+    if (canonicalTmp === undefined) return false;
+
+    try {
+      const stats = await lstat(rawPath);
+      if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) return false;
+      if (typeof process.getuid === "function" && stats.uid !== process.getuid()) return false;
+
+      const canonicalParent = normalizeTempAlias(await realpath(dirname(rawPath)));
+      if (canonicalParent !== canonicalTmp) return false;
+
+      const canonicalPath = normalizeTempAlias(await realpath(rawPath));
+      if (dirname(canonicalPath) !== canonicalTmp) return false;
+
+      const existing = await this.evaluateAuthorization(rawPath, "read");
+      if (existing.explicitDeny) return false;
+
+      if (this.generation !== startGeneration) {
+        try {
+          rmSync(canonicalPath, { force: true });
+        } catch {
+          // Best-effort cleanup of a verified spill whose session cleared mid-registration.
+        }
+        return false;
+      }
+
+      if (!this.sessionOutputFiles.has(canonicalPath)) {
+        if (this.sessionOutputFiles.size >= MAX_SESSION_OUTPUT_FILES) {
+          const oldest = this.sessionOutputFiles.values().next().value;
+          if (oldest !== undefined) {
+            this.sessionOutputFiles.delete(oldest);
+            try {
+              rmSync(oldest, { force: true });
+            } catch {
+              // Best-effort cleanup of evicted session spill file.
+            }
+          }
+        }
+        this.sessionOutputFiles.add(canonicalPath);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async evaluateAuthorization(
+    path: string,
+    operation: FilesystemOperation,
+  ): Promise<FilesystemAuthorization & { readonly explicitDeny: boolean }> {
     const [config, workspace] = await Promise.all([
       (this.options.loadConfig ?? loadExtensionConfig)(),
       this.workspace,
@@ -139,17 +208,25 @@ export class FilesystemAccess {
       operation,
       followFallbackAccess(effectiveConfig, workspace.cwd, target.path),
     );
+    const explicitDeny = lexical.explicitDeny || canonical.explicitDeny;
     let decision = target.path !== target.canonicalPath && !lexical.explicitDeny && canonical.matchedRule && canonical.decision === "allow"
       ? "allow"
       : mostRestrictiveFilesystemDecision([lexical.decision, canonical.decision]);
 
-    if (decision !== "allow" && !lexical.explicitDeny && !canonical.explicitDeny) {
+    if (decision !== "allow" && !explicitDeny) {
       if (await this.withinRuntimeTemp(target)) {
+        decision = "allow";
+      } else if (operation === "read" && this.hasSessionOutputFile(target.canonicalPath)) {
         decision = "allow";
       }
     }
 
-    return { ...target, decision };
+    return { ...target, decision, explicitDeny };
+  }
+
+  async authorize(path: string, operation: FilesystemOperation): Promise<FilesystemAuthorization> {
+    const { explicitDeny: _explicitDeny, ...authorization } = await this.evaluateAuthorization(path, operation);
+    return authorization;
   }
 
   async filter(paths: readonly string[], operation: FilesystemOperation = "read"): Promise<string[]> {
@@ -228,13 +305,27 @@ export class FilesystemAccess {
         ? (await resolveAccessTarget(projectRoot, workspace)).canonicalPath
         : undefined;
 
-      const choice = await promptFilesystemAccess({
-        path: authorization.path,
-        label,
-        projectPattern,
-        ctx,
-        signal: queueSignal,
+      if (queueSignal.aborted || this.generation !== promptGeneration) return authorization;
+
+      const clearApprovalNotification = this.options.notifier?.notifyApproval(ctx, {
+        title: "Outside workspace access",
+        message: `${label} ${authorization.path}`,
       });
+      let choice: FilesystemPromptChoice;
+      try {
+        choice = await promptFilesystemAccess({
+          path: authorization.path,
+          label,
+          projectPattern,
+          ctx,
+          signal: queueSignal,
+          ...(this.options.approvalTimeoutMs !== undefined
+            ? { timeoutMs: this.options.approvalTimeoutMs }
+            : {}),
+        });
+      } finally {
+        clearApprovalNotification?.();
+      }
 
       if (queueSignal.aborted || this.generation !== promptGeneration) return authorization;
 
@@ -364,6 +455,18 @@ export class FilesystemAccess {
       target.canonicalPath === prefix || target.canonicalPath.startsWith(`${prefix}/`));
   }
 
+  private canonicalOsTempDir(): Promise<string | undefined> {
+    if (this.osTempDir === undefined) {
+      this.osTempDir = realpath(tmpdir()).then((canonical) => normalizeTempAlias(canonical), () => undefined);
+    }
+    return this.osTempDir;
+  }
+
+  private hasSessionOutputFile(canonicalPath: string): boolean {
+    if (this.sessionOutputFiles.size === 0) return false;
+    return this.sessionOutputFiles.has(normalizeTempAlias(canonicalPath));
+  }
+
   getEffectiveRules(
     baseRules: readonly FilesystemRule[] = [],
     operation?: FilesystemOperation,
@@ -393,6 +496,14 @@ export class FilesystemAccess {
   clear(): void {
     ++this.generation;
     this.sessionApprovals.length = 0;
+    for (const outputPath of this.sessionOutputFiles) {
+      try {
+        rmSync(outputPath, { force: true });
+      } catch {
+        // Best-effort cleanup of session-owned native output spill files.
+      }
+    }
+    this.sessionOutputFiles.clear();
     for (const prompt of this.pendingPrompts.values()) prompt.controller.abort();
     this.pendingPrompts.clear();
   }

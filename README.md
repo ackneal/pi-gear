@@ -154,19 +154,40 @@ LSP support is enabled only when `lsp` is present. Servers start lazily and are 
 
 Each extension may belong to only one server. `languageIds` must map every configured extension and no others. Commands run with `shell: false` from the workspace root. `idleTimeoutMinutes` defaults to 15; use `0` to disable idle shutdown. An empty `servers` array disables all servers.
 
+## Approvals and macOS notifications
+
+Configure optional approval wait limits and macOS desktop notifications in `~/.pi/agent/gear/config.json`:
+
+```json
+{
+  "approvals": {
+    "timeoutSeconds": 0
+  },
+  "notifications": {
+    "enabled": true,
+    "onAgentSettled": true,
+    "sound": "default"
+  }
+}
+```
+
+- `approvals.timeoutSeconds` defaults to `0` (wait indefinitely until you reply, press `Esc`, or end the session). Set a positive number to enforce a deadline across `request_command` and outside-workspace file approvals. Both dialogs report OSC 7501 `blockedKind: "permission"` on supporting terminals.
+- On macOS interactive `tui` sessions outside SSH, Gear uses optional system `terminal-notifier` (`brew install terminal-notifier`) with per-session `-group` IDs to notify on pending approvals and on `agent_settled` when the host window is not frontmost (checked via `lsappinfo`). Clicking a banner activates the originating terminal or opens the VS Code / Cursor / Zed workspace; Gear does not use `osascript` / `Script Editor.app` fallback or expose direct Approve buttons on banners.
+- Persistent banners require setting System Settings → Notifications → `terminal-notifier` to **Alerts**. Clicking focuses the app/project window rather than an individual terminal tab. If the host app bundle ID cannot be detected, focus detection and click-to-focus are unavailable (shown in `/gear:doctor`).
+
 ## Commands and tools
 
 - **`/gear:sandbox`** — opens an interactive selection UI to toggle sandbox, network (`observe`/`strict`), and external read/write (`ask`/`deny`) modes (applied on restart) or authorize an external path.
-- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, and LSP availability.
+- **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, LSP availability, and `terminal-notifier` notification status.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
-- **`/gear:subagent-model`** — sets persistent model and thinking defaults in `~/.pi/agent/gear/runtime.json`.
+- **`/gear:agent-model`** — sets persistent model and thinking defaults by canonical agent definition ID in `~/.pi/agent/gear/runtime.json` (schema v2; legacy v1 `researcher`/`worker`/`reviewer` keys migrate in memory to `gear:*`).
 - **`/gear:agents`** — select the active agent.
-- **`/gear:team`** — shows the current team, workflow, and recent board posts without starting a model turn.
+- **`/gear:team`** — shows the current team, workflow, tracked work items, and recent board posts without starting a model turn.
 - **`task_state`** — manages a goal, outcome steps, constraints, and decision-relevant findings.
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.
 - **`navigation`** — resolves definitions or references with 1-based positions.
-- **`team`** — shows team status, manages optional workflows, retires members, and resets the team.
-- **`team_board_post`** — posts an update or assigns work to named teammates. `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
+- **`team`** — shows team status, manages optional workflows, retires members, and resets or switches named teams (`reset(goal?, team?)`).
+- **`team_board_post`** — posts an update, assigns work to named teammates, optionally creates a tracked Work Item (`track: true`), or reports an outcome (`workItemId` + `report: "active" | "blocked" | "completed"`). `detail` accepts up to 16,000 Unicode characters. For longer reports, summarize the findings in `detail` and put shared artifact paths in `refs` when available.
 - **`team_board_list`** — lists recent summaries and detail references. Use `cursor` to page through older posts.
 - **`team_board_read`** — opens the full text for a post using its `detailRef`.
 
@@ -174,7 +195,7 @@ Successful Pi `edit` and `write` calls synchronize matching LSP files and report
 
 ## Session team
 
-Pi acts as the coordinator. It can assign work to `researcher` for read-only research, `worker` for implementation, or `reviewer` for read-only code inspection and verification. Use an ID such as `worker-auth` or `reviewer-tests` to give separate assignments to multiple teammates of the same role. There is no team startup step. For example, the coordinator can call:
+Pi acts as the coordinator. By default it can assign work to `researcher` (`gear:researcher`) for read-only research, `worker` (`gear:worker`) for implementation, or `reviewer` (`gear:reviewer`) for read-only code inspection and verification. Use an ID such as `worker-auth` or `reviewer-tests` to give separate assignments to multiple teammates of the same alias. There is no team startup step. For example, the coordinator can call:
 
 ```js
 team_board_post({
@@ -182,16 +203,21 @@ team_board_post({
   detail: "Add a regression test for an expired session. Stop when the focused test passes.",
   assign: ["worker-auth"],
   targetFiles: ["src/auth/login.test.ts"],
+  track: true,
 })
 ```
 
-For parallel edits, use one post per worker and declare non-overlapping paths in `targetFiles`. Gear rejects overlapping declared scopes between different workers while their assignments are queued or running. Omitted scopes are not checked, and `targetFiles` does not grant or restrict file access; filesystem and sandbox policy still apply.
+For parallel edits, use one post per managed member and declare non-overlapping paths in `targetFiles`. Gear rejects overlapping declared scopes between different members while their assignments are queued or running, and rejects multi-writer assignments in one post. Omitted scopes are not checked, and `targetFiles` does not grant or restrict file access; filesystem and sandbox policy still apply.
 
-Teammates start on demand and retain their own in-memory child sessions. They receive only the new assignments, not the coordinator's conversation. Different members can work in parallel within the team and agent limits; an already busy member queues new assignments. Turn duration limits apply to active turns, not idle sessions. Teammates inherit user skills and use the main model and thinking level by default. Use `/gear:subagent-model` to override these defaults by role. Child sessions have their own tools and extensions, but run in the same OS process.
+With `track: true`, `team_board_post` atomically creates a single-owner Work Item and returns its `workItemId`. Only the owner or `coordinator` may report its outcome with `report: "active" | "blocked" | "completed"`; `completed` requires a non-blank `detail` and binds `resultRef` to that post's `detailRef`. Retiring an owner or failing before reporting marks unresolved owned work as `blocked` without overwriting already submitted outcomes; a turn that settles cleanly without a handoff or report leaves owned work `active` (unresolved) and notifies `coordinator`. Reassigning a `blocked` item to its owner transitions it back to `active` when the retry turn starts (unless a newer `report: "blocked"` was committed).
+
+You can also define custom named rosters in `~/.pi/agent/gear/config.json` under `teams` (mapping member aliases to discovered Agent Definition IDs and optional non-`coordinator` workflow roles), then switch with `team({ action: "reset", team: "<team-id>" })`. The initial active team (including an overridden `teams.default`) is validated at startup; other named teams are validated before resetting the active run so project-scoped agents in other teams do not block startup, and `/gear:doctor` lists all known agents along with active/inactive/disabled and missing-agent status.
+
+Teammates start on demand and retain their own in-memory child sessions. They receive only the new assignments, not the coordinator's conversation. Different members can work in parallel within the team and agent limits; an already busy member queues new assignments. Turn duration limits apply to active turns, not idle sessions. Teammates inherit user skills. Model resolution follows: `/gear:agent-model` override > explicit `/gear:agent-model` inherit-main > `AgentDefinition.model.preferred` > main model. Settings changes apply to newly opened sessions, not already retained sessions. Child sessions have their own tools and extensions, but run in the same OS process.
 
 A teammate hands off by assigning the next member or `coordinator` in a board post. A post without `assign` is a passive update and does not wake anyone. Gear notifies the coordinator when assigned to a post or when a teammate turn fails, stalls, or ends without a handoff. These notifications queue while the coordinator is busy. The coordinator can end its turn without stopping teammates. Use `team_board_read` for full post details when a notification includes a `detailRef`.
 
-Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules. Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
+Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules (validated against the active team's roles). Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` (with optional `goal` and `team`) to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
 
 ## Fix and verify with a team
 
@@ -224,10 +250,10 @@ Shutdown cancels active tasks and disposes the runtime; reload creates a new run
 
 pi-gear uses Pi 1.11.0's native primitives rather than replacing Pi's agent loop, tools, or compaction:
 
-- **Cache-aware prompt composition:** Gear writes its static Plan/Team policy into Pi's native `systemPromptOptions.sections.pi_gear_context` (removing it when inactive) instead of forcing a full system prompt replacement, preserving prompt-cache prefixes and explicit external `forceSystemPrompt` overrides.
-- **Session metrics and benchmark harness:** The live monitor (`ui/monitor/state.ts`, `footer.ts`, `index.ts`) tracks weighted session cache hit rate (returning `undefined` on non-caching providers or when cache fields are unavailable) and separates outer model-visible tool calls from nested executions (`nestedCalls`). `SessionMetricsObserver` + `attachSessionMetrics` (`ui/monitor/metrics.ts`) and `packages/pi-gear/benchmarks/harness.ts` provide opt-in, bounded-memory, non-sensitive measurement and local cold/warm benchmark helpers tracking wall time, request-to-first-delta latency, outer vs nested duration, parallel critical path, result bytes, and compaction counts; live Main + child session aggregation remains deferred until child metrics wiring lands.
-- **Opt-in Code Mode:** Native Code Mode remains opt-in in Main sessions (for example `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, `codemode.inlineBudget: 0` in Pi settings), preserving direct tools rather than defaulting to `"only"`. Child sessions decouple Code Mode eligibility from MCP presence, default to `models: false`, enforce resolver-authorized default-hidden MCP exposure, mark mutating control-plane tools (`team`, `team_board_post`, `task_state`, `request_command`, `delegate`, `task_cancel`, `task_wait`) as `model-only`, and fail closed on nested outside-workspace Ask prompts (`read`, `edit`, `write`, `find`, `grep`). Subagent Code Mode remains opt-in and disabled by default for roles whose ownership boundaries are still tracked under #40. Note that Pi's native Bash/MCP/Code Mode output spills write to `os.tmpdir()`, which remains a rollout-gate caveat under `#39` filesystem policy for external reads until spill paths are explicitly scoped.
-- **Tool output efficiency (narrow TAP 13/14 projection):** `execution/output-projection.ts` deterministically folds benign passing cases in large top-level `bash` outputs validated as TAP 13/14 test reports while preserving every failure, diagnostic YAML block, warning, skip/todo directive, bail-out, summary, exit code, verified `fullOutputPath`, and Pi's `structuredContent` for programmatic/Code Mode consumers. Small outputs, unknown formats, >1MB truncated streams, images, non-`bash` tools, and nested Code Mode calls pass through untouched; Gear intentionally does not include a generic output compressor or LLM summarizer.
+- **Cache-aware prompt composition:** Gear writes its static Plan/Team policy into Pi's native `systemPromptOptions.sections.pi_gear_context` (removing it when inactive) instead of forcing a full system prompt replacement, preserving prompt-cache prefixes and explicit external `forceSystemPrompt` overrides across reload, branch, compaction, and resume.
+- **Session metrics and benchmark runner:** The live monitor (`ui/monitor/state.ts`, `footer.ts`, `index.ts`) tracks weighted session cache hit rate (returning `undefined` on non-caching providers or when cache fields are unavailable) and separates outer model-visible tool calls from nested executions (`nestedCalls`) without adding extra hook overhead to ordinary TUI sessions. `SessionMetricsObserver`, `SessionMetricsCollector`, and `aggregateSessionMetrics` (`ui/monitor/metrics.ts`) provide opt-in, bounded-memory, non-sensitive measurement across Main and retained `SessionSwarm` child sessions (tagged with `#40` `runId`, `memberId`, and `workId` carrying the active `workItemId`, tracking wall time vs cumulative multi-session wall time, request-to-first-delta latency, outer vs nested duration, parallel critical path, result bytes, compaction counts, and retries — captured automatically for `SessionSwarm` children, and for Main when SDK hosts forward `AgentSessionEvent`s to `observeRetryEvent`) when callers pass `{ metrics }` to `setupExtension`. `packages/pi-gear/benchmarks/fixtures.ts` and `runner.ts` run repeatable offline Phase 1–4 comparisons (`node --experimental-strip-types packages/pi-gear/benchmarks/runner.ts`) as well as opt-in live provider runs (`--live --provider <provider> --model <model>`, with optional `--extension <path>` for custom provider extensions such as `pi-agy-bridge`).
+- **Opt-in Code Mode:** Native Code Mode remains opt-in in Main sessions (for example `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, `codemode.inlineBudget: 0` in Pi settings), preserving direct tools rather than defaulting to `"only"`. Child sessions decouple Code Mode eligibility from MCP presence, default to `models: false`, enforce resolver-authorized default-hidden MCP exposure (including dynamic MCP `list_changed` updates), mark mutating control-plane tools (`team`, `team_board_post`, `task_state`, `request_command`, `delegate`, `task_cancel`, `task_wait`) as `model-only`, and fail closed on nested outside-workspace Ask prompts (`read`, `edit`, `write`, `find`, `grep`). Subagent Code Mode remains opt-in and disabled by default pending live multi-provider evidence and per-role rollout criteria.
+- **Tool output efficiency (narrow TAP 13/14 projection):** `execution/output-projection.ts` deterministically folds benign passing cases in large top-level `bash` outputs validated as TAP 13/14 test reports while preserving every failure, diagnostic YAML block, warning, skip/todo directive, bail-out, summary, exit code, readable `fullOutputPath` reference, and Pi's `structuredContent` for programmatic/Code Mode consumers. Small outputs, unknown formats, >1MB truncated streams, images, non-`bash` tools, nested Code Mode calls, and explicit full-result requests (`PI_GEAR_RAW_OUTPUT=1` in the command or `PI_GEAR_DISABLE_OUTPUT_PROJECTION=1` in the environment) pass through untouched; Gear intentionally does not include a generic output compressor or LLM summarizer.
 
 ## Security behavior and limitations
 
@@ -239,7 +265,7 @@ pi-gear uses Pi 1.11.0's native primitives rather than replacing Pi's agent loop
 - Sandboxed Bash launches via `/bin/sh -c` with a sanitized runtime environment (stripping secret-like variables and shell startup hooks); an active `SSH_AUTH_SOCK` Unix socket is forwarded automatically so `git` / `ssh` can authenticate through `ssh-agent` without exposing SSH private key files (`~/.ssh/id_*`, `~/.ssh/*_key`, `**/*.pem`, `**/*.key`). Avoid passing sensitive credentials through environment overrides.
 - `sandbox.network.allowLocalBinding: true` enables wildcard local bind/inbound on macOS Seatbelt; `allowLocalPorts` permits outbound localhost connections on the listed ports; `allowUnixSockets` permits explicit literal socket paths. `enableWeakerNetworkIsolation` is enabled so Go-based CLIs (such as `gh`) can reach macOS `com.apple.trustd.agent` for TLS verification while network traffic remains routed through the SRT proxy.
 - `filesystem.externalRead` and `filesystem.externalWrite` (`"ask"` or `"deny"`) and `sandbox.enabled` / `sandbox.network.mode` are frozen at session startup so `/gear:sandbox` changes take effect only after restart. Approval-derived rules are tagged `source: "approval"` and cannot override explicit `deny` or configured `read-only` restrictions.
-- Pi's native Bash/MCP/Code Mode output files are written by the host process to `os.tmpdir()` with `0o600` permissions; Gear isolates sandboxed Bash writes to the workspace and a per-session scratch directory (`TMPDIR` / `XDG_CACHE_HOME`), while enforcing explicit `deny` rules on sensitive paths (`~/.ssh/id_*`, `~/.ssh/*_key`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gcloud`, `~/.pi/agent/{auth.json,settings.json,gear/config.json,extensions}`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`). Native file tools (`read`/`edit`/`write`/`find`/`grep`) remain application-guarded for outside-workspace access, and `request_command` remains available in the main interactive session for one-shot, explicitly approved host commands (never in child sessions).
+- Pi's native Bash/MCP/Code Mode spill files are written by the host process to `os.tmpdir()` with `0o600` permissions. Gear's filesystem guard tracks regular non-symlink Pi spill files created by that session's own tool results, allows read-only file-tool access (`read`) to those session-owned spills (still never overriding explicit `deny`, and keeping writes and cross-session file-tool reads blocked under `externalRead: "deny"`), and removes tracked files best-effort on session shutdown. Because Pi 1.11.0 still allocates spill paths in the shared `os.tmpdir()`, same-process agents and macOS Seatbelt sandboxed `bash` (which does not deny-read `os.tmpdir()`) are not OS-isolated from `os.tmpdir()`. Gear isolates sandboxed Bash writes to the workspace and a per-session scratch directory (`TMPDIR` / `XDG_CACHE_HOME`), while enforcing explicit `deny` rules on sensitive paths (`~/.ssh/id_*`, `~/.ssh/*_key`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gcloud`, `~/.pi/agent/{auth.json,settings.json,gear/config.json,extensions}`, `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`). Native file tools (`read`/`edit`/`write`/`find`/`grep`) remain application-guarded for outside-workspace access, and `request_command` remains available in the main interactive session for one-shot, explicitly approved host commands (never in child sessions).
 - Sandbox Runtime currently supports macOS. LSP uses one session working directory as its workspace root and does not discover monorepo roots.
 
 ## Development

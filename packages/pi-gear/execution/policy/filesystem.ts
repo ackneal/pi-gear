@@ -5,6 +5,12 @@ import type { AccessPolicy, FilesystemAccess, FilesystemRule } from "../../confi
 export type FilesystemOperation = "read" | "write";
 export type FilesystemDecision = "allow" | "ask" | "deny";
 
+/** macOS aliases /tmp -> /private/tmp and /var -> /private/var; canonicalize so alias spellings cannot bypass policy rules. */
+export const normalizeTempAlias = (path: string, platform: NodeJS.Platform = process.platform): string =>
+  platform === "darwin" && (path === "/tmp" || path.startsWith("/tmp/") || path === "/var" || path.startsWith("/var/"))
+    ? `/private${path}`
+    : path;
+
 export const selectorPath = (selector: string, workspace: string): string =>
   selector === "~"
     ? homedir()
@@ -64,10 +70,13 @@ const matchingRules = (
   workspaceRoot: string,
   path: string,
   workspacePath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
 ): FilesystemRule[] => {
   const rootRelativePath = path.replace(/^\/+/, "");
+  const normalizedPath = normalizeTempAlias(path, platform);
   return policy.filesystem.rules.filter((rule) => isHostSelector(rule.path)
     ? matchesFilesystemSelector(selectorPath(rule.path, workspaceRoot), path)
+      || matchesFilesystemSelector(normalizeTempAlias(selectorPath(rule.path, workspaceRoot), platform), normalizedPath)
     : (workspacePath !== undefined && matchesFilesystemSelector(rule.path, workspacePath))
       || (rule.access === "deny" && rule.path.startsWith("**/") && matchesFilesystemSelector(rule.path, rootRelativePath)));
 };
@@ -94,10 +103,11 @@ export const evaluateFilesystemDetailed = (
   path: string,
   operation: FilesystemOperation,
   followFallback?: FilesystemAccess,
+  platform: NodeJS.Platform = process.platform,
 ): FilesystemEvaluation => {
   const workspacePath = relativeWorkspacePath(workspaceRoot, path);
   const withinWorkspace = workspacePath !== undefined;
-  const matches = matchingRules(policy, workspaceRoot, path, workspacePath);
+  const matches = matchingRules(policy, workspaceRoot, path, workspacePath, platform);
   const externalMode = operation === "read"
     ? (policy.filesystem.externalRead ?? "ask")
     : (policy.filesystem.externalWrite ?? "ask");

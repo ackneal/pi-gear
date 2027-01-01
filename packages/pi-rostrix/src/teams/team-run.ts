@@ -40,18 +40,22 @@ export interface TeamSnapshot {
   readonly work: readonly TeamWorkItem[];
 }
 
+export type TeamWorkReportStatus = "active" | "blocked" | "completed";
+
 export interface BoardPostInput {
   readonly summary: string;
   readonly detail?: string;
   readonly assign?: readonly string[];
   readonly targetFiles?: readonly string[];
   readonly workItemId?: string;
+  readonly track?: boolean;
+  readonly report?: TeamWorkReportStatus;
   readonly replyTo?: number;
   readonly contextRef?: string;
   readonly refs?: readonly string[];
 }
 
-export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "refs" | "targetFiles"> {
+export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "refs" | "targetFiles" | "track" | "report"> {
   readonly sequence: number;
   readonly author: string;
   readonly createdAt: number;
@@ -59,6 +63,7 @@ export interface BoardPost extends Omit<BoardPostInput, "detail" | "assign" | "r
   readonly targetFiles?: readonly string[];
   readonly refs: readonly string[];
   readonly detailRef?: string;
+  readonly report?: TeamWorkReportStatus;
 }
 
 export interface BoardQuery {
@@ -191,6 +196,17 @@ export class TeamRun {
     // Abort callbacks must see the entire batch as retired.
     for (const member of pending) this.memberStates.set(member, "retired");
     for (const member of pending) {
+      for (const item of this.work.values()) {
+        if (item.assignee === member && (item.status === "pending" || item.status === "active")) {
+          this.work.set(item.id, Object.freeze({
+            id: item.id,
+            title: item.title,
+            assignee: item.assignee,
+            status: "blocked" as const,
+            reason: `Owner retired: ${member}`,
+          }));
+        }
+      }
       this.turns?.retireMember(member);
       try {
         const result = this.onRetire?.(member);
@@ -225,6 +241,14 @@ export class TeamRun {
     return this.saveWork({ id: randomUUID(), title, ...(assignee !== undefined ? { assignee } : {}), status: "pending" });
   }
 
+  getWork(id: string): TeamWorkItem | undefined {
+    return this.work.get(id);
+  }
+
+  listWork(): readonly TeamWorkItem[] {
+    return Object.freeze([...this.work.values()]);
+  }
+
   updateWork(id: string, state: TeamWorkState): TeamWorkItem {
     this.requireOpen();
     const item = this.work.get(id);
@@ -253,7 +277,7 @@ export class TeamRun {
     if (authorState === undefined) throw new Error(`Unknown team member: ${author}`);
     if (authorState === "retired") throw new Error(`Team member is retired: ${author}`);
 
-    const { summary, detail, workItemId, replyTo, contextRef } = input;
+    const { summary, detail, workItemId, track, report, replyTo, contextRef } = input;
     if (contextRef !== undefined && (typeof contextRef !== "string" || !contextRef.trim() || contextRef.length > 128)) {
       throw new Error("Invalid board context reference");
     }
@@ -266,8 +290,38 @@ export class TeamRun {
     if (input.assign !== undefined && !Array.isArray(input.assign)) throw new Error("Board assign must be an array");
     if (input.targetFiles !== undefined && !Array.isArray(input.targetFiles)) throw new Error("Board targetFiles must be an array");
     if (input.refs !== undefined && !Array.isArray(input.refs)) throw new Error("Board refs must be an array");
+    if (track !== undefined && typeof track !== "boolean") throw new Error("Board track must be a boolean");
+    if (report !== undefined && report !== "active" && report !== "blocked" && report !== "completed") {
+      throw new Error('Board report must be "active", "blocked", or "completed"');
+    }
 
     const assign = [...new Set(input.assign ?? [])];
+    const managedAssign = this.hostMember === undefined ? assign : assign.filter((member) => member !== this.hostMember);
+    const shouldNotifyHost = this.hostMember !== undefined && assign.includes(this.hostMember);
+
+    if (track) {
+      if (workItemId !== undefined) throw new Error("Cannot combine track: true with an existing workItemId");
+      if (report !== undefined) throw new Error("Cannot combine track: true with report");
+      if (managedAssign.length !== 1) {
+        throw new Error("A tracked assignment requires exactly one managed member in assign");
+      }
+    }
+
+    const existingWork = workItemId !== undefined ? this.work.get(workItemId) : undefined;
+    if (workItemId !== undefined && !existingWork) throw new Error(`Unknown work item: ${workItemId}`);
+    if (report !== undefined) {
+      if (!existingWork) throw new Error("Reporting a work outcome requires workItemId");
+      const isOwner = existingWork.assignee !== undefined && author === existingWork.assignee;
+      const isHost = this.hostMember !== undefined && author === this.hostMember;
+      if (!isOwner && !isHost) {
+        const hostSuffix = this.hostMember !== undefined ? ` or ${this.hostMember}` : "";
+        throw new Error(`Only the work owner (${existingWork.assignee ?? "unassigned"})${hostSuffix} may report outcome for work item ${existingWork.id}`);
+      }
+      if (report === "completed" && (detail === undefined || !detail.trim())) {
+        throw new Error("Completed work report requires a non-blank detail");
+      }
+    }
+
     const rawTargetFiles = input.targetFiles === undefined
       ? undefined
       : [...new Set(input.targetFiles.map((file) => (typeof file === "string" ? file.trim() : file)))];
@@ -287,7 +341,6 @@ export class TeamRun {
         resolvedNew.push(member);
       }
     }
-    if (workItemId !== undefined && !this.work.has(workItemId)) throw new Error(`Unknown work item: ${workItemId}`);
     if (replyTo !== undefined && (!Number.isSafeInteger(replyTo) || replyTo < 1 || replyTo > this.posts.length)) {
       throw new Error(`Unknown reply sequence: ${replyTo}`);
     }
@@ -298,22 +351,43 @@ export class TeamRun {
     for (const member of resolvedNew) this.registerMember(member);
 
     const detailRef = detail === undefined ? undefined : randomUUID();
+    const effectiveWorkItemId = track ? randomUUID() : workItemId;
     const post: BoardPost = Object.freeze({
       sequence: this.posts.length + 1, author, createdAt: Date.now(), summary,
       assign: Object.freeze(assign), refs: Object.freeze(refs),
       ...(targetFiles !== undefined ? { targetFiles: Object.freeze(targetFiles) } : {}),
-      ...(workItemId !== undefined ? { workItemId } : {}),
+      ...(effectiveWorkItemId !== undefined ? { workItemId: effectiveWorkItemId } : {}),
+      ...(report !== undefined ? { report } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
       ...(contextRef !== undefined ? { contextRef } : {}),
       ...(detailRef !== undefined ? { detailRef } : {}),
     });
     const append = () => {
       if (detailRef !== undefined && detail !== undefined) this.details.set(detailRef, detail);
+      if (track && effectiveWorkItemId !== undefined) {
+        this.work.set(effectiveWorkItemId, Object.freeze({
+          id: effectiveWorkItemId,
+          title: summary,
+          assignee: managedAssign[0]!,
+          status: "pending" as const,
+        }));
+      } else if (report !== undefined && existingWork) {
+        const identity = {
+          id: existingWork.id,
+          title: existingWork.title,
+          ...(existingWork.assignee !== undefined ? { assignee: existingWork.assignee } : {}),
+        };
+        if (report === "completed") {
+          this.work.set(existingWork.id, Object.freeze({ ...identity, status: "completed" as const, resultRef: detailRef! }));
+        } else if (report === "blocked") {
+          this.work.set(existingWork.id, Object.freeze({ ...identity, status: "blocked" as const, reason: detail?.trim() || summary.trim() }));
+        } else {
+          this.work.set(existingWork.id, Object.freeze({ ...identity, status: "active" as const }));
+        }
+      }
       this.posts.push(post);
     };
     const delivery = Object.freeze({ post, ...(detail !== undefined ? { detail } : {}) });
-    const managedAssign = this.hostMember === undefined ? assign : assign.filter((member) => member !== this.hostMember);
-    const shouldNotifyHost = this.hostMember !== undefined && assign.includes(this.hostMember);
 
     if (this.turns && managedAssign.length > 0) {
       try {

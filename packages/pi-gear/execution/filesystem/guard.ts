@@ -3,6 +3,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type ToolCallEvent,
+  type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { FilesystemOperation } from "../policy/filesystem.ts";
 import type { FilesystemRule } from "../../config/index.ts";
@@ -25,6 +26,60 @@ type GuardedToolEvent = ToolCallEvent & {
   toolName: GuardedTool;
   input: { path?: string };
 };
+
+const SPILL_SOURCE_TOOLS = new Set([
+  "bash",
+  "powershell",
+  "codemode",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
+const CODEMODE_SAVED_IMAGE_LINE_RE =
+  /^\[Image saved to (\/.+\/pi-codemode-[0-9a-f]{16}\.(?:png|jpg|gif|webp)) \(image\/(?:png|jpeg|gif|webp), [^)]+\)\]$/;
+
+export function extractNativeOutputPaths(
+  event: Pick<ToolResultEvent, "toolName" | "details" | "structuredContent" | "content">,
+): readonly string[] {
+  if (!SPILL_SOURCE_TOOLS.has(event.toolName) && !event.toolName.startsWith("mcp__")) {
+    return [];
+  }
+
+  const paths = new Set<string>();
+  const details = event.details && typeof event.details === "object"
+    ? (event.details as { fullOutputPath?: unknown })
+    : undefined;
+  if (typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0) {
+    paths.add(details.fullOutputPath);
+  }
+
+  // Only Pi's native shell tools emit Pi-authored structuredContent.full_output_path;
+  // mcp__* structuredContent comes from remote MCP servers and must not be trusted.
+  if (event.toolName === "bash" || event.toolName === "powershell") {
+    const structured = event.structuredContent && typeof event.structuredContent === "object" && !Array.isArray(event.structuredContent)
+      ? (event.structuredContent as { full_output_path?: unknown })
+      : undefined;
+    if (typeof structured?.full_output_path === "string" && structured.full_output_path.length > 0) {
+      paths.add(structured.full_output_path);
+    }
+  }
+
+  // Pi's saveImages + joinAdjacentText always places its generated image label as the
+  // final line of the text part immediately preceding the corresponding image block.
+  if (event.toolName === "codemode" && Array.isArray(event.content)) {
+    for (let i = 0; i + 1 < event.content.length; i++) {
+      const part = event.content[i];
+      const next = event.content[i + 1];
+      if (part?.type !== "text" || typeof part.text !== "string" || next?.type !== "image") continue;
+      const lastLine = part.text.trimEnd().split("\n").at(-1)?.trim() ?? "";
+      const match = CODEMODE_SAVED_IMAGE_LINE_RE.exec(lastLine);
+      if (match?.[1]) paths.add(match[1]);
+    }
+  }
+
+  return [...paths];
+}
 
 const block = (operation: string, path: string, reason: string, ctx: ExtensionContext) => {
   if (ctx.hasUI) ctx.ui.notify(`Blocked ${operation} on ${path}`, "warning");
@@ -99,6 +154,19 @@ export function setupFilesystemGuard(
       }
     } catch {
       return block(guarded.toolName, path, "File access policy is unavailable.", ctx);
+    }
+  });
+
+  pi.on("tool_result", async (event, ctx) => {
+    const paths = extractNativeOutputPaths(event);
+    if (paths.length === 0) return;
+    try {
+      const access = forWorkspace(ctx.cwd);
+      for (const outputPath of paths) {
+        await access.registerSessionOutputFile(outputPath);
+      }
+    } catch {
+      // Never break tool results if spill registration fails; access simply stays fail-closed.
     }
   });
 

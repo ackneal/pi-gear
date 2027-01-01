@@ -18,7 +18,10 @@ const postParameters = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 500, description: "Short update shown on the board." }),
   detail: Type.Optional(Type.String({ maxLength: MAX_BOARD_DETAIL_CHARS, description: postDetailGuidance })),
   assign: Type.Optional(Type.Array(Type.String(), { description: "Member IDs that should act on this post. Omit for a passive update." })),
-  targetFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { description: "Optional declared write-scope paths for an assigned worker; overlapping active worker scopes are rejected." })),
+  targetFiles: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { description: "Optional declared write-scope paths for a single assigned member; overlapping active scopes are rejected." })),
+  workItemId: Type.Optional(Type.String({ description: "Related work item ID." })),
+  track: Type.Optional(Type.Boolean({ description: "Create a tracked Work Item atomically with this single-member assignment." })),
+  report: Type.Optional(Type.Union([Type.Literal("active"), Type.Literal("blocked"), Type.Literal("completed")], { description: "Report outcome for workItemId (owner or coordinator only). completed requires non-blank detail." })),
   reassign: Type.Optional(Type.String({ minLength: 1, maxLength: 512, description: "Coordinator only. Replace the outstanding assignment identified by task_state show. Assign one teammate." })),
   planStep: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Step reference from task_state show. A reply inherits the linked step." })),
   replyTo: Type.Optional(Type.Integer({ minimum: 1, description: "Sequence of the post this replies to in this run." })),
@@ -54,7 +57,7 @@ export function createTeamBoardTools(runOrGetter: TeamRun | (() => TeamRun), mem
       name: "team_board_post",
       label: "Post to team board",
       exposure: "model-only",
-      description: "Publish a team board post. Params: summary (required, short title), detail? (" + postDetailGuidance + "), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for an assigned worker), replyTo? (post sequence), planStep? (step reference from task_state show), reassign? (outstanding assignment reference), refs? (string[]).",
+      description: "Publish a team board post. Params: summary (required, short title), detail? (" + postDetailGuidance + "), assign? (string[] of member IDs like [\"researcher\"], [\"worker-1\", \"worker-2\"], or [\"coordinator\"]), targetFiles? (string[] declared write-scope paths for a single assigned member), workItemId? (related work item ID), track? (create a tracked Work Item atomically with a single-member assignment), report? (\"active\" | \"blocked\" | \"completed\" outcome for workItemId; owner or coordinator only; completed requires non-blank detail), replyTo? (post sequence), planStep? (step reference), reassign? (outstanding assignment reference), refs? (string[]).",
       parameters: postParameters,
       async execute(_toolCallId, { planStep, reassign, ...input }) {
         const run = getRun();

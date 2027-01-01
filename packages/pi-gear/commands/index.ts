@@ -4,6 +4,7 @@ import { registerAgentControls } from "pi-rostrix";
 import { loadExtensionConfig, type ExtensionConfig } from "../config/index.ts";
 import type { ExecutionServices } from "../execution/index.ts";
 import type { LspServices } from "../lsp/index.ts";
+import type { NotificationService } from "../notifications/index.ts";
 import type { SubagentServices } from "../team/index.ts";
 import { formatDoctor } from "./doctor.ts";
 import { handleSandboxCommand } from "./sandbox.ts";
@@ -12,7 +13,7 @@ import type { WorkspaceServices } from "../workspace/setup.ts";
 export const COMMANDS = {
   doctor: "gear:doctor",
   sandbox: "gear:sandbox",
-  subagentModel: "gear:subagent-model",
+  agentModel: "gear:agent-model",
   agents: "gear:agents",
 } as const;
 
@@ -23,6 +24,7 @@ export interface CommandServices {
   workspace?: WorkspaceServices;
   runtime?: Runtime;
   startupConfig?: ExtensionConfig;
+  notifications?: NotificationService | undefined;
 }
 
 export function setupCommands(pi: ExtensionAPI, services: CommandServices): void {
@@ -33,8 +35,8 @@ export function setupCommands(pi: ExtensionAPI, services: CommandServices): void
     }),
   });
 
-  pi.registerCommand(COMMANDS.subagentModel, {
-    description: "Set the persistent model and thinking default for a subagent",
+  pi.registerCommand(COMMANDS.agentModel, {
+    description: "Set the persistent model and thinking default for an agent definition",
     handler: (args, ctx) => services.subagents.settings.configure(args, ctx),
   });
 
@@ -55,6 +57,7 @@ export function setupCommands(pi: ExtensionAPI, services: CommandServices): void
         await services.workspace?.status(ctx.cwd),
         services.startupConfig,
         configured,
+        services.notifications?.status(),
       );
       pi.sendMessage({ customType: COMMANDS.doctor, content: output, display: true });
     },

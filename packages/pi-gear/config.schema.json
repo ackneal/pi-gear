@@ -187,6 +187,50 @@
           "description": "Seconds without subagent activity before the task monitor aborts a stalled task."
         }
       }
+    },
+    "teams": {
+      "type": "object",
+      "description": "Optional named session team rosters mapping member aliases to Agent Definition IDs and optional workflow roles.",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+      "additionalProperties": { "$ref": "#/$defs/teamDefinition" }
+    },
+    "approvals": {
+      "type": "object",
+      "description": "Optional interactive approval prompt behavior.",
+      "additionalProperties": false,
+      "properties": {
+        "timeoutSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2147483,
+          "default": 0,
+          "description": "Seconds to wait for interactive approval prompts before timing out. Use 0 to wait indefinitely."
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "description": "Optional macOS desktop notification settings using terminal-notifier.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enables macOS desktop notifications via terminal-notifier when running locally in TUI mode."
+        },
+        "onAgentSettled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sends a macOS notification when an agent run settles while the host window is not frontmost."
+        },
+        "sound": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "Optional macOS system sound name passed to terminal-notifier -sound (for example, Glass or Ping)."
+        }
+      }
     }
   },
   "$defs": {
@@ -252,6 +296,30 @@
           "minItems": 1,
           "description": "Executable and arguments as an argv array. The command runs without a shell and is not installed automatically.",
           "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "teamDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["members"],
+      "properties": {
+        "members": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "not": { "const": "coordinator" }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["agent"],
+            "properties": {
+              "agent": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "role": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$", "not": { "const": "coordinator" } }
+            }
+          }
         }
       }
     }

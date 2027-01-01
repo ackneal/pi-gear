@@ -12,6 +12,7 @@
     "execution/**/*.ts",
     "capabilities/**/*.ts",
     "lifecycle/**/*.ts",
+    "notifications/**/*.ts",
     "team/**/*.ts",
     "ui/**/*.ts",
     "workspace/**/*.ts"
