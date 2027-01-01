@@ -479,9 +479,14 @@ test("board and team tool renderers produce clean single-line collapsed and stru
   ).render(120).join("\n");
   assert.match(teamCollapsed, /● Team status · 1 teammate · implement-review \(review\)/);
 
-  const report = renderTeamReportMessage({ details: snapshot }, { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" }, plainTheme).render(120).join("\n");
+  const report = renderTeamReportMessage({ details: {
+    ...snapshot,
+    members: snapshot.members.map(member => ({ ...member, queued: 2 })),
+    recentPosts: [{ ...post, contextRef: "test-plan/3" }],
+  } }, { expanded: false, outputPad: 0, keyText: () => "", keyHint: () => "" }, plainTheme).render(120).join("\n");
   assert.match(report, /Implement ✓ → Review ● → Verify ○/);
-  assert.match(report, /worker-1 waiting · ↑500 ↓100 Σ600 · \$0\.003/);
+  assert.match(report, /plan step 3/);
+  assert.match(report, /worker-1 waiting · 2 queued · ↑500 ↓100 Σ600 · \$0\.003/);
 });
 
 test("renderMemberTurnMessage degrades unsettled historical anchors to unknown while resolving settled history", () => {

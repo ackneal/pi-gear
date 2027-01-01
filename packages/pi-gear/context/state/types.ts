@@ -1,3 +1,5 @@
+import type { PlanFollowUp } from "./activity.ts";
+
 export const TASK_STATE_VERSION = 2 as const;
 
 export const TASK_STATE_LIMITS = {
@@ -21,6 +23,7 @@ export interface PlanStep {
 }
 
 export interface TaskState {
+  planId?: string;
   goal: string;
   steps: PlanStep[];
   constraints: string[];
@@ -45,4 +48,6 @@ export interface TaskStateDetails extends TaskStateSnapshot {
   tool: "task_state";
   action: string;
   params: Record<string, unknown>;
+  activity?: Record<number, string[]>;
+  followUps?: PlanFollowUp[];
 }

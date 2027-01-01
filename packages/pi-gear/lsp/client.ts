@@ -33,7 +33,6 @@ export class LspClient {
   private pending = new Map<number, PendingRequest>();
   private versions = new Map<string, number>();
   private diagnostics = new Map<string, readonly LspDiagnostic[]>();
-  private diagnosticsRevisions = new Map<string, number>();
   private stderr = "";
   private failure: Error | undefined;
   readonly config: LspServerConfig;
@@ -64,7 +63,6 @@ export class LspClient {
       this.startPromise = undefined;
       this.versions.clear();
       this.diagnostics.clear();
-      this.diagnosticsRevisions.clear();
       if (child?.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       throw error;
     });
@@ -103,7 +101,6 @@ export class LspClient {
       this.startPromise = undefined;
       this.versions.clear();
       this.diagnostics.clear();
-      this.diagnosticsRevisions.clear();
       this.fail(new Error(`Language server exited with code ${code ?? "unknown"}${this.stderr.trim() ? `: ${this.stderr.trim()}` : ""}`));
     });
 
@@ -111,7 +108,7 @@ export class LspClient {
       processId: process.pid,
       rootUri: pathToFileURL(this.cwd).href,
       workspaceFolders: [{ uri: pathToFileURL(this.cwd).href, name: this.cwd }],
-      capabilities: { textDocument: { publishDiagnostics: { relatedInformation: false } } },
+      capabilities: { textDocument: { publishDiagnostics: { relatedInformation: false, versionSupport: true } } },
     });
     this.notify("initialized", {});
   }
@@ -119,8 +116,8 @@ export class LspClient {
   private receive(message: JsonRpcMessage): void {
     if (message.method === "textDocument/publishDiagnostics") {
       const params = parsePublishDiagnostics(message.params);
+      if (params.version !== undefined && params.version !== this.versions.get(params.uri)) return;
       this.diagnostics.set(params.uri, params.diagnostics);
-      this.diagnosticsRevisions.set(params.uri, (this.diagnosticsRevisions.get(params.uri) ?? 0) + 1);
       return;
     }
 
@@ -191,12 +188,13 @@ export class LspClient {
   }
 
   async sync(path: string): Promise<void> {
-    await this.start();
     const text = await readFile(path, "utf8");
+    await this.start();
     const uri = pathToFileURL(path).href;
     const previous = this.versions.get(uri);
     const version = (previous ?? 0) + 1;
     this.versions.set(uri, version);
+    this.diagnostics.delete(uri);
 
     if (previous === undefined) {
       const extension = extname(path);
@@ -213,22 +211,16 @@ export class LspClient {
     }
   }
 
-  diagnosticsFor(path: string): readonly LspDiagnostic[] {
-    return this.diagnostics.get(pathToFileURL(path).href) ?? [];
-  }
-
-  async waitForDiagnostics(path: string, previousRevision: number, timeoutMs = 300): Promise<void> {
+  async waitForDiagnostics(path: string, timeoutMs = 300): Promise<readonly LspDiagnostic[]> {
     const uri = pathToFileURL(path).href;
     const deadline = Date.now() + timeoutMs;
-    while ((this.diagnosticsRevisions.get(uri) ?? 0) === previousRevision && Date.now() < deadline) {
+    for (;;) {
       if (this.failure) throw this.failure;
+      const diagnostics = this.diagnostics.get(uri);
+      if (diagnostics) return diagnostics;
+      if (Date.now() >= deadline) throw new Error(`LSP diagnostics timed out after ${timeoutMs}ms for ${path}`);
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    if (this.failure) throw this.failure;
-  }
-
-  diagnosticsRevision(path: string): number {
-    return this.diagnosticsRevisions.get(pathToFileURL(path).href) ?? 0;
   }
 
   async navigate(
@@ -260,7 +252,6 @@ export class LspClient {
     this.startPromise = undefined;
     this.versions.clear();
     this.diagnostics.clear();
-    this.diagnosticsRevisions.clear();
     this.fail(new Error("Language server shut down"));
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     await new Promise<void>((resolve) => {

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/ackneal/pi-gear/main/config.schema.json",
+  "$id": "https://raw.githubusercontent.com/ackneal/pi-gear/main/packages/pi-gear/config.schema.json",
   "title": "pi-gear configuration",
   "description": "Configuration for pi-gear sandboxing, filesystem and network policy, and language servers.",
   "type": "object",

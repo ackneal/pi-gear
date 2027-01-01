@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { FilesystemRule } from "../../config/index.ts";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
+import { useFixtureHome } from "./access-fixture.ts";
 import { FilesystemAccess } from "./access.ts";
 import { createEffectiveSandboxConfig } from "../sandbox/config.ts";
 
@@ -157,8 +158,9 @@ test("project approval options allow session-wide and persistent project access"
   }
 });
 
-test("file choices distinguish session approval vs persistent approval and upgrade access", async () => {
+test("file choices distinguish session approval vs persistent approval and upgrade access", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-file-scopes-")));
+  useFixtureHome(t, root);
   const workspace = join(root, "workspace");
   const fileOnce = join(root, "once.txt");
   const fileAlways = join(root, "always.txt");
@@ -328,6 +330,7 @@ test("concurrent request with abort signal does not abort independent concurrent
 
 test("prompt callback delayed return after reset/clear does not apply approval or persist rule", { timeout: 5_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-gear-delayed-prompt-"));
+  useFixtureHome(t, root);
   const workspace = join(root, "workspace");
   const outsideFile = join(root, "outside.txt");
 

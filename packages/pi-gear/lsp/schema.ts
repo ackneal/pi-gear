@@ -60,14 +60,14 @@ const diagnostic = (value: unknown, path: string): LspDiagnostic => {
   };
 };
 
-export const parsePublishDiagnostics = (value: unknown): { uri: string; diagnostics: LspDiagnostic[] } => {
+export const parsePublishDiagnostics = (value: unknown): { uri: string; version?: number; diagnostics: LspDiagnostic[] } => {
   const input = record(value, "publishDiagnostics.params");
-  if (input.version !== undefined) integer(input.version, "publishDiagnostics.params.version");
   const diagnostics = input.diagnostics;
   if (!Array.isArray(diagnostics)) invalid("publishDiagnostics.params.diagnostics", "an array");
   const entries = diagnostics as unknown[];
   return {
     uri: string(input.uri, "publishDiagnostics.params.uri"),
+    ...(input.version === undefined ? {} : { version: integer(input.version, "publishDiagnostics.params.version") }),
     diagnostics: entries.map((value, index) => diagnostic(value, `publishDiagnostics.params.diagnostics[${index}]`)),
   };
 };

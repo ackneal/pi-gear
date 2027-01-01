@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { startTeamRun } from "./member-session.ts";
+import { SessionSwarm } from "./swarm.ts";
 
 test("close waits for an in-flight opener and disposes its session without prompting", async () => {
   let opened!: () => void;
@@ -10,8 +10,7 @@ test("close waits for an in-flight opener and disposes its session without promp
   const pending = new Promise<void>((resolve) => { release = resolve; });
   let prompted = 0;
   let disposed = 0;
-  const team = startTeamRun({
-    goal: "Investigate output", members: ["lead"], coordinator: "lead",
+  const team = new SessionSwarm({
     async openMember() {
       opened();
       await pending;
@@ -23,8 +22,9 @@ test("close waits for an in-flight opener and disposes its session without promp
     },
   });
 
+  team.currentRun().post("coordinator", { summary: "Investigate output", assign: ["worker-a"] });
   await opening;
-  const closing = team.close();
+  const closing = team.dispose();
   await setImmediate();
   release();
   await closing;
@@ -32,10 +32,9 @@ test("close waits for an in-flight opener and disposes its session without promp
   assert.equal(disposed, 1);
 });
 
-test("a failed member turn adds a passive board update", async (t) => {
+test("a failed member turn reports its error to the coordinator", async (t) => {
   const opened: string[] = [];
-  const team = startTeamRun({
-    goal: "Investigate output", members: ["lead", "other"], coordinator: "lead",
+  const team = new SessionSwarm({
     async openMember(member) {
       opened.push(member);
       return {
@@ -45,12 +44,13 @@ test("a failed member turn adds a passive board update", async (t) => {
       };
     },
   });
-  t.after(() => team.close());
+  t.after(() => team.dispose());
 
+  team.currentRun().post("coordinator", { summary: "Investigate output", assign: ["worker-a"] });
   await setImmediate();
-  const [notice] = team.run.listPosts({ limit: 1 });
-  assert.equal(notice?.summary, "Member turn failed");
-  assert.deepEqual(notice?.assign, []);
-  assert.match(team.run.readDetail(notice!.detailRef!) ?? "", /Model stopped/);
-  assert.deepEqual(opened, ["lead"]);
+  const [notice] = team.currentRun().listPosts({ limit: 1 });
+  assert.equal(notice?.summary, "worker-a turn failed");
+  assert.deepEqual(notice?.assign, ["coordinator"]);
+  assert.match(team.currentRun().readDetail(notice!.detailRef!) ?? "", /Model stopped/);
+  assert.deepEqual(opened, ["worker-a"]);
 });

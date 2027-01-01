@@ -32,7 +32,12 @@ export function buildGearPromptSection(
   if (!plan && !team) return undefined;
 
   const sections: string[] = [];
-  if (plan) sections.push(`Plan:\n${PLAN_POLICY}`);
+  if (plan) {
+    const linking = selectedTools.includes("plan_check")
+      ? " For planned team work, pass the step reference from task_state to team_board_post as planStep. Teammates should reply to their assignments. Use plan_check before and after a test or reviewer handoff to tie the reported result to the files checked."
+      : "";
+    sections.push(`Plan:\n${PLAN_POLICY}${linking}`);
+  }
   if (team) sections.push(`Team:\n${TEAM_POLICY}`);
   return sections.join("\n\n");
 }

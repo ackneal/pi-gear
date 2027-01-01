@@ -51,6 +51,7 @@ export interface BoardPostInput {
   readonly track?: boolean;
   readonly report?: TeamWorkReportStatus;
   readonly replyTo?: number;
+  readonly contextRef?: string;
   readonly refs?: readonly string[];
 }
 
@@ -154,6 +155,14 @@ export class TeamRun {
     });
   }
 
+  pendingCount(member: string): number {
+    return this.turns?.pendingCount(member) ?? 0;
+  }
+
+  getPost(sequence: number): BoardPost | undefined {
+    return this.posts[sequence - 1];
+  }
+
   memberState(member: string): TeamMemberStatus | undefined {
     return this.memberStates.get(member);
   }
@@ -170,28 +179,37 @@ export class TeamRun {
   }
 
   retireMember(member: string): void {
-    this.requireOpen();
-    if (member === this.hostMember) throw new Error(`Cannot retire host member: ${member}`);
-    const existing = this.memberStates.get(member);
-    if (existing === undefined) throw new Error(`Unknown team member: ${member}`);
-    if (existing === "retired") return;
+    this.retireMembers([member]);
+  }
 
-    this.memberStates.set(member, "retired");
-    for (const item of this.work.values()) {
-      if (item.assignee === member && (item.status === "pending" || item.status === "active")) {
-        this.work.set(item.id, Object.freeze({
-          id: item.id,
-          title: item.title,
-          assignee: item.assignee,
-          status: "blocked" as const,
-          reason: `Owner retired: ${member}`,
-        }));
-      }
+  retireMembers(members: readonly string[]): void {
+    this.requireOpen();
+    const pending = new Set<string>();
+    for (const member of members) {
+      if (member === this.hostMember) throw new Error(`Cannot retire host member: ${member}`);
+      const existing = this.memberStates.get(member);
+      if (existing === undefined) throw new Error(`Unknown team member: ${member}`);
+      if (existing !== "retired") pending.add(member);
     }
-    this.turns?.retireMember(member);
-    if (this.onRetire) {
+    if (pending.size === 0) return;
+
+    // Abort callbacks must see the entire batch as retired.
+    for (const member of pending) this.memberStates.set(member, "retired");
+    for (const member of pending) {
+      for (const item of this.work.values()) {
+        if (item.assignee === member && (item.status === "pending" || item.status === "active")) {
+          this.work.set(item.id, Object.freeze({
+            id: item.id,
+            title: item.title,
+            assignee: item.assignee,
+            status: "blocked" as const,
+            reason: `Owner retired: ${member}`,
+          }));
+        }
+      }
+      this.turns?.retireMember(member);
       try {
-        const result = this.onRetire(member);
+        const result = this.onRetire?.(member);
         if (result !== undefined) void Promise.resolve(result).catch(() => {});
       } catch {
         // Retire cleanup failure must not prevent state transition.
@@ -259,7 +277,10 @@ export class TeamRun {
     if (authorState === undefined) throw new Error(`Unknown team member: ${author}`);
     if (authorState === "retired") throw new Error(`Team member is retired: ${author}`);
 
-    const { summary, detail, workItemId, track, report, replyTo } = input;
+    const { summary, detail, workItemId, track, report, replyTo, contextRef } = input;
+    if (contextRef !== undefined && (typeof contextRef !== "string" || !contextRef.trim() || contextRef.length > 128)) {
+      throw new Error("Invalid board context reference");
+    }
     if (typeof summary !== "string" || !summary.trim() || summary.length > 500) throw new Error("A board summary must contain 1–500 characters");
     // JSON Schema maxLength counts Unicode code points, not UTF-16 code units.
     if (detail !== undefined && (typeof detail !== "string" || detail.length > MAX_BOARD_DETAIL_CHARS * 2 ||
@@ -338,6 +359,7 @@ export class TeamRun {
       ...(effectiveWorkItemId !== undefined ? { workItemId: effectiveWorkItemId } : {}),
       ...(report !== undefined ? { report } : {}),
       ...(replyTo !== undefined ? { replyTo } : {}),
+      ...(contextRef !== undefined ? { contextRef } : {}),
       ...(detailRef !== undefined ? { detailRef } : {}),
     });
     const append = () => {

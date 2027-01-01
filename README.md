@@ -48,19 +48,14 @@ pi-gear loads policy from:
 
 More precisely, it uses `<PI_CODING_AGENT_DIR>/gear/config.json`. If that file does not exist, the repository's [`config.json`](packages/pi-gear/config.json) is used as the default and copyable example. An invalid user config fails closed; pi-gear does not silently fall back to defaults.
 
-Start a user config from `config.json` and retain its schema reference for editor validation, autocomplete, and tooltips:
+Copy the **complete** [bundled config](packages/pi-gear/config.json) to the user config path before editing it. From the repository root, run the following to create a new file without replacing an existing one.
 
-```json
-{
-  "$schema": "https://raw.githubusercontent.com/ackneal/pi-gear/main/packages/pi-gear/config.schema.json",
-  "version": 1,
-  "sandbox": {
-    "enabled": true,
-    "network": { "strictAllowlist": false, "rules": [] }
-  },
-  "filesystem": { "rules": [] }
-}
+```sh
+gear_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/gear"
+mkdir -p "$gear_dir" && cp -n packages/pi-gear/config.json "$gear_dir/config.json"
 ```
+
+The user file replaces the bundled policy. Empty rule arrays remove the bundled sensitive-file and network rules. The examples below are fragments. Edit the corresponding fields in your copy and keep existing rules and risk domains. Compare your file with the bundled version after updates.
 
 `$schema` is optional metadata and does not affect runtime behavior. Unknown fields and invalid values are rejected. The complete contract is in [`config.schema.json`](packages/pi-gear/config.schema.json).
 
@@ -104,13 +99,15 @@ To intentionally use Pi's normal host Bash:
 }
 ```
 
-With sandboxing disabled, pi-gear does not initialize Sandbox Runtime or replace Pi's Bash behavior. **Bash commands execute directly on the host.** Each new interactive session shows one warning; headless sessions do not prompt. Filesystem guards for Pi's `read`, `edit`, and `write` tools and all other pi-gear capabilities remain active.
+With sandboxing disabled, pi-gear does not initialize Sandbox Runtime or replace Pi's Bash behavior. **Bash commands execute directly on the host.** Each new interactive session shows one warning; headless sessions do not prompt. Filesystem guards for Pi's `read`, `edit`, and `write` tools remain active. Read-only teammates lose Bash access. Ask the coordinator to run checks that require a shell.
 
 ## Filesystem and network policy
 
 Filesystem selectors may be workspace-relative, absolute, or begin with `~/`. Access is `deny`, `read-only`, or `read-write`; more restrictive matching rules take precedence. A rule with `"follow": true` also authorizes the symlink-resolved target, while explicit target deny rules still win.
 
-Outside-workspace file-tool access requires confirmation in interactive sessions and is denied in headless sessions. Sensitive credential paths are denied by the bundled policy. Review policy changes before use.
+The bundled file policy permits read-only access to global skills under `~/.agents/skills`. To enable this in an existing policy, append `{ "path": "~/.agents/skills", "access": "read-only" }` to `filesystem.rules`. This does not grant access to symlink targets outside the directory. Add a separate read-only rule for a trusted target if needed. Skill discovery alone does not grant file access.
+
+Unapproved outside-workspace file-tool access requires confirmation in interactive sessions and is denied in headless sessions. Sensitive credential paths are denied by the bundled policy. Review policy changes before use.
 
 Network rules live under `sandbox.network` and use a DNS host, optional wildcard subdomain, and optional port:
 
@@ -184,6 +181,7 @@ Configure optional approval wait limits and macOS desktop notifications in `~/.p
 - **`/gear:doctor`** — reports sandbox state (enabled and available, enabled but unavailable, or disabled by configuration), SRT version, filesystem/network modes and observation coverage, subagent settings, LSP availability, and `terminal-notifier` notification status.
 - **`/gear:plan`** — shows the current task plan without starting a model turn.
 - **`/gear:agent-model`** — sets persistent model and thinking defaults by canonical agent definition ID in `~/.pi/agent/gear/runtime.json` (schema v2; legacy v1 `researcher`/`worker`/`reviewer` keys migrate in memory to `gear:*`).
+- **`/gear:agents`** — select the active agent.
 - **`/gear:team`** — shows the current team, workflow, tracked work items, and recent board posts without starting a model turn.
 - **`task_state`** — manages a goal, outcome steps, constraints, and decision-relevant findings.
 - **`diagnostics`** — returns LSP diagnostics for changed files or the workspace.
@@ -220,6 +218,17 @@ Teammates start on demand and retain their own in-memory child sessions. They re
 A teammate hands off by assigning the next member or `coordinator` in a board post. A post without `assign` is a passive update and does not wake anyone. Gear notifies the coordinator when assigned to a post or when a teammate turn fails, stalls, or ends without a handoff. These notifications queue while the coordinator is busy. The coordinator can end its turn without stopping teammates. Use `team_board_read` for full post details when a notification includes a `detailRef`.
 
 Use `team` with `action: "start_workflow"`, a `goal`, and a workflow ID (`implement-review`, `fix-verify`, or `research-synthesis`) to apply stage-specific handoff rules (validated against the active team's roles). Use `advance` to move stages and `clear_workflow` to remove those rules without clearing the board. Use `retire` with member IDs to close selected teammates, or `reset` (with optional `goal` and `team`) to close all teammates and start a fresh board with no workflow. The board and retained teammate sessions do not carry over to a new or resumed Pi session.
+
+## Fix and verify with a team
+
+For a failing session-expiry test:
+
+1. Use `task_state` to create a step whose `doneWhen` says that expired sessions are rejected and the targeted test passes. Start the optional `fix-verify` workflow with `team`.
+2. Assign a worker with `team_board_post`. Pass the reference from `task_state` as `planStep` and declare the files the worker expects to edit in `targetFiles`. Ask the worker to set `replyTo` to the assignment's post number when reporting or handing off the fix.
+3. Advance the workflow to verification. Before running the test or assigning a reviewer, call `plan_check` with `action: "begin"`, the `step` reference, workspace-relative `files` covering the source and test inputs, and a `check` name such as the test command. After the check, record `action: "record"`, `captureId`, `result`, and `summary`. Reuse the check name on a rerun. Gear compares the selected file contents and records the outcome supplied by the coordinator.
+4. Open `/gear:plan` to see what was delivered and what needs attention. Expand it for results and acceptance criteria. Use `/gear:team` for live teammates, queues, and recent posts. Both commands show the same plan follow-ups. Once the acceptance criterion is met, complete the step with `task_state`.
+
+On resume, linked handoffs still show as delivered. A passive progress update stays visible without counting as a handoff. An unfinished assignment without a linked delivery needs reassignment when its team is gone. Use the reassignment reference from `task_state show` as `team_board_post.reassign` and assign one teammate. The replacement inherits the step and clears the old reminder. Changed or unreadable check inputs need re-verification, even for a completed step. Gear never restarts those turns automatically. A completed plan with linked activity stays visible until you replace or clear it.
 
 ## Developer API
 

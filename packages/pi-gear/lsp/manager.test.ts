@@ -33,13 +33,13 @@ class FakeClient {
     this.target = target;
     this.shutdownGate = shutdownGate;
   }
-  diagnosticsRevision(): number { return 0; }
   async sync(): Promise<void> { this.running = true; this.syncCount++; }
-  async waitForDiagnostics(): Promise<void> {
+  async waitForDiagnostics() {
     this.activeWaits++;
     this.maxActiveWaits = Math.max(this.maxActiveWaits, this.activeWaits);
     await new Promise((resolve) => setTimeout(resolve, 5));
     this.activeWaits--;
+    return this.diagnosticsFor();
   }
   diagnosticsFor() {
     return [
@@ -588,7 +588,7 @@ test("idle timeout shuts down and removes a client, then the next use starts a r
     cwd,
     () => {
       const client = new FakeClient(source, clients.length === 0 ? shutdownGate : undefined);
-      client.waitForDiagnostics = async () => {};
+      client.waitForDiagnostics = async () => client.diagnosticsFor();
       clients.push(client);
       return client as unknown as LspClient;
     },
@@ -659,6 +659,24 @@ test("unsupported extensions fail without starting a client", async () => {
   try {
     await assert.rejects(manager.sync(source), /No language server configured/);
     assert.equal(clients, 0);
+  } finally {
+    await manager.shutdown();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("diagnostics skip disappeared inputs but report a missing language server", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-gear-lsp-missing-"));
+  const command = join(cwd, "no-server");
+  const manager = new LspManager(
+    [{ extensions: [".ts"], languageIds: { ".ts": "typescript" }, command: [command] }],
+    cwd, undefined, undefined, 0, undefined, workspaceInventory(["source.ts"]),
+  );
+  try {
+    assert.deepEqual(await manager.diagnostics("workspace"), []);
+    await writeFile(join(cwd, "source.ts"), "const n = 1;");
+    await assert.rejects(manager.diagnostics("changed"), { code: "ENOENT", path: command });
+    await assert.rejects(manager.primeDiagnostics("source.ts"), { code: "ENOENT", path: command });
   } finally {
     await manager.shutdown();
     await rm(cwd, { recursive: true, force: true });

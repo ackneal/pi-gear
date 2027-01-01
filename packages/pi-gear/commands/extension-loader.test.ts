@@ -6,11 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { setupExtension } from "../index.ts";
-import { childArgs } from "../team/process.ts";
-import { researcherProfile } from "../agents/researcher/profile.ts";
 import { FIRECRAWL_RESEARCHER_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../agents/researcher/prompt.ts";
-import { reviewerProfile } from "../agents/reviewer/profile.ts";
-import { workerProfile } from "../agents/worker/profile.ts";
 import type { Runtime } from "pi-rostrix";
 
 const agentDir = mkdtempSync(join(tmpdir(), "gear-extension-loader-"));
@@ -22,27 +18,26 @@ after(() => {
   rmSync(agentDir, { recursive: true, force: true });
 });
 
-for (const { profile, extension, expectedServers } of [
-  { profile: researcherProfile, extension: new URL("../agents/researcher/extension.ts", import.meta.url), expectedServers: ["exa", "gh_grep"] },
-  { profile: workerProfile, extension: new URL("../index.ts", import.meta.url), expectedServers: [] },
-  { profile: reviewerProfile, extension: new URL("../index.ts", import.meta.url), expectedServers: [] },
+const gearEntry = fileURLToPath(new URL("../index.ts", import.meta.url));
+const researcherEntry = fileURLToPath(new URL("../agents/researcher/extension.ts", import.meta.url));
+
+for (const { paths, expectedServers } of [
+  { paths: [gearEntry, researcherEntry], expectedServers: ["exa", "gh_grep"] },
+  { paths: [gearEntry], expectedServers: [] },
 ]) {
-  test(`${profile.id} child loads one shared runtime without recursive subagents`, async () => {
+  test(`child loads one shared runtime without recursive subagents (extensions: ${paths.length})`, async () => {
     const previous = process.env.PI_GEAR_CHILD;
     process.env.PI_GEAR_CHILD = "1";
     try {
       const root = fileURLToPath(new URL("../", import.meta.url));
-      const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
-      const args = childArgs(profile, "test", extension);
-      const paths = args.flatMap((arg, index) => arg === "--extension" ? [args[index + 1]] : []);
       const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
       const { loadExtensions } = await import(loaderUrl.href);
 
       const result = await loadExtensions(paths, root);
 
       assert.deepEqual(result.errors, []);
-      assert.equal(result.extensions.filter((loaded: { path: string }) => loaded.path === entry).length, 1);
-      const runtime = result.extensions.find((loaded: { path: string }) => loaded.path === entry);
+      assert.equal(result.extensions.filter((loaded: { path: string }) => loaded.path === gearEntry).length, 1);
+      const runtime = result.extensions.find((loaded: { path: string }) => loaded.path === gearEntry);
       assert.ok(runtime.handlers.has("tool_call"));
       assert.ok(runtime.handlers.has("user_bash"));
       assert.ok(runtime.handlers.has("session_start"));
@@ -52,7 +47,7 @@ for (const { profile, extension, expectedServers } of [
       assert.equal(runtime.tools.has("reviewer"), false);
       assert.equal(runtime.tools.has("request_command"), false);
       for (const loaded of result.extensions) {
-        if (loaded.path !== entry) assert.equal(loaded.handlers.size, 0);
+        if (loaded.path !== gearEntry) assert.equal(loaded.handlers.size, 0);
       }
       assert.deepEqual(result.runtime.mcpServers.list().map(({ name }: { name: string }) => name), expectedServers);
     } finally {
@@ -80,7 +75,7 @@ test("in-process child explicitly loads safety policies without host UI or recur
   assert.equal(child.handlers.get("agent_start")?.length, 1);
   assert.equal(child.handlers.get("agent_settled")?.length, 1);
   assert.equal(child.commands.size, 0);
-  for (const tool of ["researcher", "worker", "reviewer", "request_command"]) {
+  for (const tool of ["researcher", "worker", "reviewer", "request_command", "plan_check"]) {
     assert.equal(child.tools.has(tool), false, tool);
   }
   assert.equal(process.env.PI_GEAR_CHILD, previous);
@@ -195,8 +190,7 @@ test("researcher child removes stale Firecrawl prompt instructions if the key di
     else process.env.PI_GEAR_CHILD = previousChild;
   });
   const root = fileURLToPath(new URL("../", import.meta.url));
-  const entry = new URL("../agents/researcher/extension.ts", import.meta.url);
-  const paths = childArgs(researcherProfile, "test", entry).flatMap((arg, index, args) => arg === "--extension" ? [args[index + 1]!] : []);
+  const paths = [gearEntry, researcherEntry];
   const loaderUrl = new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
   const { loadExtensions } = await import(loaderUrl.href);
   const runnerUrl = new URL("./core/extensions/runner.js", import.meta.resolve("@earendil-works/pi-coding-agent"));

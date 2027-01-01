@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AccessPolicy, FilesystemRule } from "../../config/index.ts";
 import { ConfirmationQueue } from "../confirmation-queue.ts";
+import { useFixtureHome } from "./access-fixture.ts";
 import { FilesystemAccess } from "./access.ts";
 
 const deferred = <T>() => {
@@ -25,6 +26,7 @@ type Choice = typeof choices[number];
 
 const fixture = async (t: TestContext, choice: Choice) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-gear-access-abort-")));
+  useFixtureHome(t, root);
   const queue = new ConfirmationQueue();
   const response = deferred<string | undefined>();
   t.after(async () => {

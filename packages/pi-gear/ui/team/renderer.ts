@@ -1,3 +1,4 @@
+import { formatPlanFollowUps } from "./report.ts";
 import type {
   AgentToolResult,
   MessageRenderOptions,
@@ -460,7 +461,8 @@ function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme)
     const usage = formatUsage(member.usage);
     const agentSuffix = member.agentId && member.agentId !== `gear:${member.role}` ? theme.fg("dim", ` [${member.agentId}]`) : "";
     const usageSuffix = usage ? theme.fg("muted", ` · ${usage}`) : "";
-    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)}${agentSuffix} ${theme.fg("muted", member.status)}${usageSuffix}`);
+    const queued = member.queued ? theme.fg("muted", ` · ${member.queued} queued`) : "";
+    lines.push(`  ${theme.fg(iconColor, MEMBER_ICON[member.status])} ${theme.fg("text", member.id)}${agentSuffix} ${theme.fg("muted", member.status)}${queued}${usageSuffix}`);
   }
 
   if (snapshot.work && snapshot.work.length > 0) {
@@ -476,12 +478,16 @@ function formatTeamSnapshotExpanded(snapshot: SwarmStatusSnapshot, theme: Theme)
     }
   }
 
+  const followUps = formatPlanFollowUps(snapshot);
+  if (followUps.length) lines.push(theme.fg("muted", "Plan follow-ups"), ...followUps.map(line => `  ${oneLine(line, 160)}`));
+
   if (snapshot.recentPosts.length > 0) {
     lines.push(theme.fg("muted", "Recent posts"));
     for (const post of snapshot.recentPosts) {
       const targets = post.assign.length > 0 ? theme.fg("accent", ` → ${post.assign.join(", ")}`) : "";
       const refTag = post.detailRef ? theme.fg("dim", ` [${shortRef(post.detailRef)}]`) : "";
-      lines.push(`  ${theme.fg("dim", `#${post.sequence}`)} ${theme.fg("text", post.author)}${targets} ${theme.fg("muted", `· ${oneLine(post.summary, 80)}`)}${refTag}`);
+      const step = post.contextRef ? theme.fg("dim", ` · plan step ${oneLine(post.contextRef.split("/").at(-1) ?? "", 20)}`) : "";
+      lines.push(`  ${theme.fg("dim", `#${post.sequence}`)} ${theme.fg("text", post.author)}${targets} ${theme.fg("muted", `· ${oneLine(post.summary, 80)}`)}${step}${refTag}`);
     }
   }
 

@@ -1,3 +1,4 @@
+import type { PlanFollowUp } from "../../context/state/activity.ts";
 import { keyText } from "@earendil-works/pi-coding-agent";
 import type { StepStatus, TaskState } from "../../context/state/types.ts";
 import { sanitizeDisplayText, truncateToWidth, visibleWidth, wrapDisplayText } from "./display.ts";
@@ -24,9 +25,17 @@ function collapsed(state: TaskState | undefined, width: number): string {
   return truncateToWidth(prefix + suffix.trimStart(), width, "…");
 }
 
-export function formatPlanSnapshotLines(state: TaskState | undefined, expanded: boolean, width: number): string[] {
+export function formatPlanSnapshotLines(state: TaskState | undefined, expanded: boolean, width: number, activity?: Record<number, string[]>, followUps?: readonly PlanFollowUp[]): string[] {
   width = Math.max(0, Math.floor(width));
-  if (!expanded) return [collapsed(state, width)];
+  if (!expanded) {
+    const lines = [collapsed(state, width)];
+    const first = followUps?.[0];
+    if (first && state) {
+      const remaining = (followUps?.length ?? 0) - 1;
+      lines.push(truncateToWidth(`Next · #${first.step} ${first.label}${remaining ? ` · +${remaining} more` : ""}`, width, "…"));
+    }
+    return lines;
+  }
   const lines: string[] = [];
   const text = (value: string, prefix = "", continuation = "") => {
     lines.push(...wrapDisplayText(value, prefix, continuation, width).map((line) => truncateToWidth(line, width, "…")));
@@ -46,6 +55,7 @@ export function formatPlanSnapshotLines(state: TaskState | undefined, expanded: 
     text(`#${step.id} ${step.outcome}`, `${symbol(step.status)} `, "  ");
     text(`Status: ${step.status}`, "  ", "  ");
     text(`Done when: ${step.doneWhen}`, "  ", "  ");
+    for (const line of activity?.[step.id] ?? []) text(line, "  ", "  ");
     if (step !== state.steps.at(-1)) lines.push("");
   }
   for (const [heading, values] of [["Constraints", state.constraints], ["Findings", state.findings]] as const) {
@@ -57,8 +67,8 @@ export function formatPlanSnapshotLines(state: TaskState | undefined, expanded: 
   return lines;
 }
 
-export function formatPlanSnapshot(state: TaskState | undefined, expanded: boolean, theme: PlanTheme, width: number = 76): string {
-  return formatPlanSnapshotLines(state, expanded, width).map((line, index) => {
+export function formatPlanSnapshot(state: TaskState | undefined, expanded: boolean, theme: PlanTheme, width: number = 76, activity?: Record<number, string[]>, followUps?: readonly PlanFollowUp[]): string {
+  return formatPlanSnapshotLines(state, expanded, width, activity, followUps).map((line, index) => {
     if (index === 0) {
       const label = line.startsWith("[plan]") ? "[plan]" : line;
       const rest = line.slice(label.length);

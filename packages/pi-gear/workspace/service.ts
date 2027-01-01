@@ -109,7 +109,7 @@ export class WorkspaceSearch {
     this.focusFile = absolute;
     for (const [query, candidates] of this.pendingQueries) {
       if (!candidates.has(absolute)) continue;
-      void this.trackQuery(query, absolute);
+      void this.trackQuery(query, absolute).catch(() => undefined);
       this.pendingQueries.delete(query);
     }
   }

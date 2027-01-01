@@ -6,6 +6,7 @@ import test from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AccessPolicy, FilesystemRule } from "../../config/index.ts";
 import { createEffectiveSandboxConfig } from "../sandbox/config.ts";
+import { useFixtureHome } from "./access-fixture.ts";
 import { FilesystemAccess } from "./access.ts";
 
 const policy = (rules: readonly FilesystemRule[]): AccessPolicy => ({
@@ -20,6 +21,7 @@ for (const operation of ["read", "write"] as const) {
       try {
         // On macOS tmpdir may itself be an alias; ordinary files must not look linked.
         const root = await realpath(temporary);
+        useFixtureHome(t, root);
         const workspace = join(root, "workspace");
         const directory = join(root, "outside");
         const canonical = join(root, "external.txt");
@@ -135,10 +137,11 @@ for (const operation of ["read", "write"] as const) {
   }
 }
 
-test("failed persistence leaves session and durable state unchanged without false approval", async () => {
+test("failed persistence leaves session and durable state unchanged without false approval", async (t) => {
   const temporary = await mkdtemp(join(tmpdir(), "pi-gear-persist-fail-"));
   try {
     const root = await realpath(temporary);
+    useFixtureHome(t, root);
     const workspace = join(root, "workspace");
     const target = join(root, "external.txt");
     await mkdir(workspace);
@@ -169,10 +172,11 @@ test("failed persistence leaves session and durable state unchanged without fals
   }
 });
 
-test("retargeting symlink while prompt is pending rejects grant", async () => {
+test("retargeting symlink while prompt is pending rejects grant", async (t) => {
   const temporary = await mkdtemp(join(tmpdir(), "pi-gear-retarget-pending-"));
   try {
     const root = await realpath(temporary);
+    useFixtureHome(t, root);
     const workspace = join(root, "workspace");
     const targetA = join(root, "target-a.txt");
     const targetB = join(root, "target-b.txt");

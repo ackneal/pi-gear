@@ -1,3 +1,4 @@
+import type { PlanFollowUp } from "../../context/state/activity.ts";
 import type { AgentToolResult, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text, type Component } from "@earendil-works/pi-tui";
 import type { TaskState, TaskStateDetails } from "../../context/state/types.ts";
@@ -46,9 +47,13 @@ export class PlanSnapshotComponent {
   private state: TaskState | string | undefined;
   private expanded: boolean;
   private theme: TranscriptTheme;
+  private activity: Record<number, string[]> | undefined;
+  private readonly followUps: readonly PlanFollowUp[] | undefined;
 
-  constructor(state: TaskState | string | undefined, expanded: boolean, theme: TranscriptTheme) {
+  constructor(state: TaskState | string | undefined, expanded: boolean, theme: TranscriptTheme, activity?: Record<number, string[]>, followUps?: readonly PlanFollowUp[]) {
     this.state = state;
+    this.activity = activity;
+    this.followUps = followUps;
     this.expanded = expanded;
     this.theme = theme;
   }
@@ -65,7 +70,7 @@ export class PlanSnapshotComponent {
     const inset = available >= 3 ? 1 : 0;
     const content = typeof this.state === "string"
       ? formatPlanFinding(this.state, this.expanded, this.theme, Math.max(1, available - inset * 2))
-      : formatPlanSnapshot(this.state, this.expanded, this.theme, Math.max(1, available - inset * 2));
+      : formatPlanSnapshot(this.state, this.expanded, this.theme, Math.max(1, available - inset * 2), this.activity, this.followUps);
     return ["", ...content.split("\n"), ""].map((line) => {
       const padded = " ".repeat(inset) + line;
       const filled = padded + " ".repeat(Math.max(0, available - visibleWidth(padded)));
@@ -88,7 +93,7 @@ function findingText(result: AgentToolResult<TaskStateDetails>): string | undefi
 function successful(result: AgentToolResult<TaskStateDetails>, expanded: boolean, theme: PlanTheme): string {
   const details = result.details;
   if (!details) return "";
-  if (isSnapshot(details)) return formatPlanSnapshot(details.state ?? undefined, expanded, theme);
+  if (isSnapshot(details)) return formatPlanSnapshot(details.state ?? undefined, expanded, theme, 76, details.activity, details.followUps);
   const finding = findingText(result);
   return finding === undefined ? "" : formatPlanFinding(finding, expanded, theme);
 }

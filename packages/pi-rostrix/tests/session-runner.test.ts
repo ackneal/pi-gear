@@ -993,6 +993,7 @@ test("runner filters inherited and explicit skills and promptTemplates", async (
   const dir = await mkdtemp(join(tmpdir(), "rostrix-runner-skills-prompts-"));
   const agentDir = join(dir, "agent");
   const cwd = join(dir, "workspace");
+  const globalSkillDir = join(dir, ".agents", "skills", "global-skill");
   const userSkillDir = join(agentDir, "skills", "user-skill");
   const projectSkillDir = join(cwd, ".pi", "skills", "project-skill");
   const blockedSkillDir = join(cwd, ".pi", "skills", "blocked-skill");
@@ -1001,9 +1002,10 @@ test("runner filters inherited and explicit skills and promptTemplates", async (
   const projectPromptDir = join(cwd, ".pi", "prompts");
   const extraPromptFile = join(dir, "extra-template.md");
 
-  for (const d of [userSkillDir, projectSkillDir, blockedSkillDir, extraSkillDir, userPromptDir, projectPromptDir]) {
+  for (const d of [globalSkillDir, userSkillDir, projectSkillDir, blockedSkillDir, extraSkillDir, userPromptDir, projectPromptDir]) {
     await mkdir(d, { recursive: true });
   }
+  await writeFile(join(globalSkillDir, "SKILL.md"), "---\nname: global-skill\ndescription: Global skill\n---\nGlobal body\n");
   await writeFile(join(userSkillDir, "SKILL.md"), "---\nname: user-skill\ndescription: User skill\n---\nUser body\n");
   await writeFile(join(projectSkillDir, "SKILL.md"), "---\nname: project-skill\ndescription: Project skill\n---\nProject body\n");
   await writeFile(join(blockedSkillDir, "SKILL.md"), "---\nname: blocked-skill\ndescription: Blocked skill\n---\nBlocked body\n");
@@ -1025,7 +1027,7 @@ test("runner filters inherited and explicit skills and promptTemplates", async (
         skills: { inherit: "user" as const, paths: [], exclude: [] },
         promptTemplates: { inherit: "user" as const, paths: [], exclude: [], deny: [] },
       },
-      expectedSkills: ["user-skill"],
+      expectedSkills: ["global-skill", "user-skill"],
       expectedPrompts: ["user-tpl"],
     },
     {
@@ -1048,6 +1050,9 @@ test("runner filters inherited and explicit skills and promptTemplates", async (
     },
   ];
 
+  // Pi also discovers ~/.agents/skills independently of agentDir.
+  const previousHome = process.env.HOME;
+  process.env.HOME = dir;
   try {
     for (const row of cases) {
       await t.test(row.name, async () => {
@@ -1082,6 +1087,8 @@ test("runner filters inherited and explicit skills and promptTemplates", async (
       });
     }
   } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     await rm(dir, { recursive: true, force: true });
   }
 });

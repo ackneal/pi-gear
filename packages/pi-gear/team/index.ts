@@ -1,3 +1,4 @@
+import type { PlanActivity } from "../context/state/activity.ts";
 import { parseArgs, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { init, type ResolvedAgentDefinition, type Runtime } from "pi-rostrix";
 import { fileURLToPath } from "node:url";
@@ -126,6 +127,7 @@ export function setupSubagents(
   sharedSandboxController?: SandboxController,
   frozenModes?: FrozenSandboxModes,
   metrics?: SessionMetricsCollector,
+  plan?: PlanActivity,
 ): SubagentServices {
   const runtime = providedRuntime ?? init(pi, { autoRegisterTaskTools: false });
   const teams = buildTeamDefinitions(config?.teams);
@@ -232,13 +234,20 @@ export function setupSubagents(
         ...(modelRuntime ? { modelRuntime } : {}),
         ...(onEvent ? { onEvent } : {}),
         signal,
-      }).catch((error) => {
+      }, undefined, plan).catch((error) => {
         for (const detach of childDetaches.splice(0, childDetaches.length)) detach();
         throw error;
       });
     },
   });
   swarmRef = swarm;
+
+  plan?.setRun(() => swarm.currentRun(), (sequence, member) => swarm.getTurnForPost(sequence, member)?.run.status);
+
+  const statusWithPlan = async (ctx: ExtensionContext): Promise<SwarmStatusSnapshot> => {
+    const followUps = await plan?.followUps(ctx);
+    return { ...swarm.status(), ...(followUps?.length ? { planFollowUps: followUps } : {}) };
+  };
 
   const historyIndex = new TeamHistoryIndex();
   const anchoredTurnIds = new Set<string>();
@@ -408,7 +417,7 @@ export function setupSubagents(
       sessionContext = ctx;
       switch (input.action) {
         case "status": {
-          const snapshot = swarm.status();
+          const snapshot = await statusWithPlan(ctx);
           return { content: [{ type: "text", text: JSON.stringify(snapshot) }], details: snapshot };
         }
         case "start_workflow": {
@@ -444,7 +453,7 @@ export function setupSubagents(
     },
   });
 
-  const boardTools = createTeamBoardTools(() => swarm.currentRun(), "coordinator");
+  const boardTools = createTeamBoardTools(() => swarm.currentRun(), "coordinator", plan);
   pi.registerTool({
     ...boardTools.list,
     renderShell: "self",
@@ -479,8 +488,8 @@ export function setupSubagents(
   if (process.env.PI_GEAR_CHILD !== "1") {
     pi.registerCommand("gear:team", {
       description: "Show the current session team status and recent board posts",
-      handler: async () => {
-        const snapshot = swarm.status();
+      handler: async (_args, ctx) => {
+        const snapshot = await statusWithPlan(ctx);
         pi.sendMessage({
           customType: "gear:team",
           content: formatSwarmBoardReport(snapshot),

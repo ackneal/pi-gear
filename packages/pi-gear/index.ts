@@ -63,13 +63,14 @@ export async function setupExtension(
       ? { stallTimeoutMs: config.subagents.stallTimeoutSeconds * 1000 }
       : {}),
   });
-  for (const definition of builtinAgentDefinitions(child ? undefined : loadResearcherProfile())) {
+  const researcher = child ? undefined : loadResearcherProfile();
+  for (const definition of builtinAgentDefinitions(researcher, execution.frozenModes.enabled)) {
     if (!runtime.getAgent(definition.id)) {
       runtime.registerAgent(definition);
     }
   }
 
-  if (!child) setupTaskState(pi);
+  const plan = child ? undefined : setupTaskState(pi, execution.filesystem);
   setupPromptComposer(pi);
 
   setupThinkingDisplay(pi);
@@ -100,6 +101,7 @@ export async function setupExtension(
       execution.sandbox.controller,
       execution.frozenModes,
       metrics,
+      plan,
     );
     detachMainMetrics = metrics?.attachMain(pi);
     // Drain child sessions via swarm.dispose() before resetting the process-global SandboxManager.

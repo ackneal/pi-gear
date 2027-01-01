@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { builtinAgentDefinitions } from "./definitions.ts";
-import { AgentRegistry, AgentResolver } from "pi-rostrix";
+import { AgentRegistry, AgentResolver, isAgentToolAllowed } from "pi-rostrix";
 
 test("Gear profiles are valid and can be registered and resolved by Rostrix", () => {
   const registry = new AgentRegistry();
@@ -46,4 +46,17 @@ test("Gear profiles are valid and can be registered and resolved by Rostrix", ()
   assert.equal(resolvedResearcher.skills?.inherit, "user");
   assert.deepEqual([...resolvedResearcher.supervision.wakeOn], ["completed", "failed", "stalled"]);
   assert.equal(resolvedResearcher.extensions?.inherit, "user");
+});
+
+test("only sandboxed reviewers can run Bash, while workers retain Bash", () => {
+  for (const enabled of [false, true]) {
+    const registry = new AgentRegistry();
+    for (const profile of builtinAgentDefinitions(undefined, enabled)) registry.register(profile);
+    const resolver = new AgentResolver(registry);
+    const reviewer = resolver.resolve("gear:reviewer");
+    assert.equal(isAgentToolAllowed("bash", reviewer), enabled);
+    assert.ok(isAgentToolAllowed("read", reviewer));
+    assert.ok(isAgentToolAllowed("bash", resolver.resolve("gear:worker")));
+    assert.equal(isAgentToolAllowed("bash", resolver.resolve("gear:researcher")), false);
+  }
 });

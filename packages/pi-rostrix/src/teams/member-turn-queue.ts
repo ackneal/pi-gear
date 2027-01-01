@@ -90,6 +90,10 @@ export class MemberTurnQueue<Message> {
     else this.dispatch();
   }
 
+  pendingCount(member: string): number {
+    return this.pending.get(member)?.messages.length ?? 0;
+  }
+
   close(): void {
     this.pending.clear();
     this.controller.abort();

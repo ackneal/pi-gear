@@ -48,7 +48,8 @@ export interface SpawnTaskOptions {
 type TaskListener = (task: TaskRecord) => void;
 
 export function fileScopesOverlap(left: readonly string[], right: readonly string[]): boolean {
-  return left.some((a) => right.some((b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
+  const contains = (parent: string, child: string) => child.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
+  return left.some((a) => right.some((b) => a === b || contains(a, b) || contains(b, a)));
 }
 
 export class TaskController {

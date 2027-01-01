@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static, type TProperties } from "typebox";
 import { Value } from "typebox/value";
+import type { FilesystemAccessService } from "../../execution/filesystem/guard.ts";
+import { planStepRef, setupPlanActivity, type PlanFollowUp } from "./activity.ts";
 import { configureOutputPadding } from "../../ui/tools/padding.ts";
 import { PlanSnapshotComponent, renderCall, renderResult } from "../../ui/plan/renderer.ts";
 import { cloneTaskState, isTaskStateSnapshot, nextPlanStepId, snapshotTaskState } from "./core.ts";
@@ -133,8 +136,9 @@ export function formatTaskState(state: TaskState | undefined): string {
   ].join("\n");
 }
 
-export function setupTaskState(pi: ExtensionAPI): void {
+export function setupTaskState(pi: ExtensionAPI, filesystem?: FilesystemAccessService) {
   let state: TaskState | undefined;
+  const activity = filesystem && setupPlanActivity(pi, () => state, filesystem);
   const reconstruct = (ctx: ExtensionContext): void => {
     state = undefined;
     const branch = ctx.sessionManager.getBranch();
@@ -167,7 +171,6 @@ export function setupTaskState(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     configureOutputPadding(pi);
-    if (ctx.hasUI && ctx.mode === "tui") ctx.ui.setWidget("pi-gear.plan", undefined);
     reconstruct(ctx);
   });
   pi.on("session_tree", (_event, ctx) => reconstruct(ctx));
@@ -178,20 +181,23 @@ export function setupTaskState(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", (_event, ctx) => {
-    if (state === undefined || !isComplete(state)) return;
+    if (state === undefined || !isComplete(state) || activity?.hasActivity(state, ctx)) return;
 
+    // Each completed plan has a newer tool result than any prior clear entry.
     state = undefined;
-    persistIfChanged(ctx);
+    pi.appendEntry(TASK_STATE_ENTRY, snapshotTaskState(state));
   });
-  pi.registerMessageRenderer<ReturnType<typeof snapshotTaskState>>("pi-gear.plan", (message, options, theme) =>
-    new PlanSnapshotComponent(message.details?.state ?? undefined, options.expanded, theme));
+  pi.registerMessageRenderer<ReturnType<typeof snapshotTaskState> & { activity?: Record<number, string[]>; followUps?: PlanFollowUp[] }>("pi-gear.plan", (message, options, theme) =>
+    new PlanSnapshotComponent(message.details?.state ?? undefined, options.expanded, theme, message.details?.activity, message.details?.followUps));
   if (process.env.PI_GEAR_CHILD !== "1") pi.registerCommand("gear:plan", {
     description: "Show the current task plan",
-    handler: async () => {
+    handler: async (_args, ctx) => {
+      const snapshot = snapshotTaskState(state);
+      const progress = await activity?.describe(snapshot.state ?? undefined, ctx);
       pi.sendMessage({
         customType: "pi-gear.plan",
         content: "",
-        details: snapshotTaskState(state),
+        details: { ...snapshot, ...(progress ? { activity: progress.notes, followUps: progress.followUps } : {}) },
         display: true,
       }, { triggerTurn: false });
     },
@@ -212,8 +218,13 @@ export function setupTaskState(pi: ExtensionAPI): void {
         return invalidResult(rawParams, state, reason);
       }
 
-      const result = applyAction(state, params);
-      state = result.state;
+      const previous = params.action === "set_plan" && state && isComplete(state) && activity ? undefined : state;
+      const result = applyAction(previous, params);
+      if (result.error === undefined) state = result.state;
+      if (state && result.error === undefined && activity && (params.action === "set_plan" || !state.planId)) {
+        state = { ...state, planId: randomUUID() };
+      }
+      activity?.pruneCaptures();
 
       const details: TaskStateDetails = {
         tool: "task_state",
@@ -230,12 +241,29 @@ export function setupTaskState(pi: ExtensionAPI): void {
         };
       }
 
+      const progress = params.action === "show" ? await activity?.describe(details.state ?? undefined, _ctx) : undefined;
+      const plan = details.state;
+      const links = plan?.planId && (params.action === "show" || params.action === "set_plan")
+        ? plan.steps.map(step => {
+            const notes = progress?.notes[step.id];
+            return `#${step.id} ${planStepRef(plan, step)}${notes?.length ? ` · ${notes.join(" · ")}` : ""}`;
+          })
+        : [];
+      if (progress) {
+        details.activity = progress.notes;
+        details.followUps = progress.followUps;
+      }
+      const pending = progress?.followUps.flatMap(item => item.assignment
+        ? [`#${item.step} Reassign ${item.detail} with team_board_post reassign: ${item.assignment}`]
+        : []) ?? [];
+      const output = [formatSuccess(params.action, result.feedback!, plan ?? undefined), ...links, ...pending].join("\n");
       return {
-        content: [{ type: "text" as const, text: formatSuccess(params.action, result.feedback!, state) }],
+        content: [{ type: "text" as const, text: output }],
         details,
       };
     },
   });
+  return activity;
 }
 
 type SetPlanParams = Extract<TaskStateParams, { action: "set_plan" }>;
@@ -571,7 +599,8 @@ function sameSnapshot(left: ReturnType<typeof snapshotTaskState>, right: ReturnT
   if (right === undefined || left.version !== right.version || left.state === null || right.state === null) return left.state === right?.state;
   const leftState = left.state;
   const rightState = right.state;
-  return leftState.goal === rightState.goal
+  return leftState.planId === rightState.planId
+    && leftState.goal === rightState.goal
     && sameArray(leftState.steps, rightState.steps, (a, b) => a.id === b.id && a.outcome === b.outcome && a.doneWhen === b.doneWhen && a.status === b.status)
     && sameArray(leftState.constraints, rightState.constraints, (a, b) => a === b)
     && sameArray(leftState.findings, rightState.findings, (a, b) => a === b);

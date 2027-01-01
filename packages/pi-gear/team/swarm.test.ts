@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RetainedMemberSession, TeamRun } from "pi-rostrix";
@@ -695,4 +698,67 @@ test("SessionSwarm preserves long direct fallback detail without fake board refs
   assert.doesNotMatch(delivery.detail ?? "", /team_board_read/);
 
   await swarm.dispose();
+});
+
+test("declared worker scopes include aliases for existing and future files", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "gear-scopes-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "Source"));
+  symlinkSync("Source", join(root, "alias"));
+  symlinkSync("Source/future", join(root, "dangling"));
+  writeFileSync(join(root, "Source/file"), "");
+  mkdirSync(join(root, "Source/nested"));
+  symlinkSync("Source/nested", join(root, "nested-alias"));
+  symlinkSync("../next", join(root, "Source/nested/link"));
+  symlinkSync("nested-alias/../file", join(root, "via-parent"));
+  symlinkSync("nested-alias/../future", join(root, "via-parent-new"));
+  symlinkSync("unknown/../future", join(root, "ambiguous"));
+  const swarm = new SessionSwarm({
+    cwd: () => root,
+    async openMember() { throw new Error("unexpected startup"); },
+  });
+  t.after(() => swarm.dispose());
+  const assign = (worker: string, ...targetFiles: string[]) =>
+    swarm.currentRun().post("coordinator", { summary: "Edit", assign: [worker], targetFiles });
+  assign("worker-a", "alias/new/file", "Source/file", "dangling", "Source/other", "nested-alias/link");
+  linkSync(join(root, "Source/file"), join(root, "hardlink"));
+  for (const file of ["/", "via-parent", "via-parent-new", "Source/next", "Source/new", "alias/file", "hardlink", "Source/future", "@Source/other"]) {
+    assert.throws(() => assign("worker-b", file), /Target files overlap/, file);
+  }
+  assert.throws(() => assign("worker-b", "ambiguous"), /Cannot resolve target file/);
+  assert.throws(() => assign("worker-b", "Source/file/child"), { code: "ENOTDIR" });
+  if (existsSync(join(root, "SOURCE"))) {
+    assert.throws(() => assign("worker-b", "source/NEW/FILE"), /Target files overlap/);
+  } else {
+    assert.doesNotThrow(() => assign("worker-b", "Source/NEW/FILE"));
+  }
+});
+
+test("invalid batch retire preserves active and queued assignments", async (t) => {
+  let finish!: () => void;
+  const prompts: string[] = [];
+  const swarm = new SessionSwarm({
+    async openMember() {
+      return {
+        async prompt(text) {
+          prompts.push(text);
+          if (prompts.length === 1) await new Promise<void>((resolve) => { finish = resolve; });
+        },
+        async abort() { finish(); },
+        async close() {},
+      };
+    },
+  });
+  t.after(() => swarm.dispose());
+  const run = swarm.currentRun();
+  run.post("coordinator", { summary: "First", assign: ["worker"] });
+  await new Promise((resolve) => setImmediate(resolve));
+  run.post("coordinator", { summary: "Second", assign: ["worker"] });
+  assert.throws(() => swarm.retire(["worker", "typo"]), /Unknown team member/);
+  assert.throws(() => swarm.retire(["worker", "coordinator"]), /Cannot retire host/);
+  assert.equal(run.memberState("worker"), "active");
+  finish();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1]!, /Second/);
 });
